@@ -124,6 +124,20 @@ final class AppModel: ObservableObject {
     @Published var speechSettings: SpeechSettings {
         didSet { defaults.set(try? JSONEncoder().encode(speechSettings), forKey: "speechSettings") }
     }
+    /// The MCP server reads this key in its own process on each request.
+    @Published var allowsAssistantAudio: Bool {
+        didSet { defaults.set(allowsAssistantAudio, forKey: MeetingTools.audioAccessKey) }
+    }
+
+    nonisolated static var defaultOutputRoot: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Better Meetings", isDirectory: true)
+    }
+
+    /// The save folder that the app uses, for the MCP server.
+    nonisolated static func savedOutputRoot(in defaults: UserDefaults) -> URL {
+        defaults.url(forKey: "outputFolder") ?? defaultOutputRoot
+    }
 
     func speechModelChanged() {
         modelReady = Self.modelIsCached(speechSettings)
@@ -169,8 +183,7 @@ final class AppModel: ObservableObject {
             URL(fileURLWithPath: $0).standardizedFileURL
         })
         let savedRoot = defaults.url(forKey: "outputFolder")
-        let defaultRoot = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Better Meetings", isDirectory: true)
+        let defaultRoot = Self.defaultOutputRoot
         if savedRoot == nil { try? FileManager.default.createDirectory(at: defaultRoot, withIntermediateDirectories: true) }
         outputRoot = savedRoot ?? defaultRoot
         selectedDisplayID = CGDirectDisplayID(clamping: defaults.integer(forKey: "displayID"))
@@ -180,6 +193,7 @@ final class AppModel: ObservableObject {
         transcriptionLanguages = TranscriptionLanguage.candidates(from: defaults.stringArray(forKey: "transcriptionLanguages") ?? [])
         transcriptionHints = defaults.string(forKey: "transcriptionHints") ?? ""
         exportAfterRecording = defaults.bool(forKey: "exportAfterRecording")
+        allowsAssistantAudio = defaults.bool(forKey: MeetingTools.audioAccessKey)
         automaticUpdateChecks = defaults.bool(forKey: "checkUpdatesOnLaunch")
         betaUpdates = defaults.bool(forKey: "betaUpdates")
         menuBarRecordingTime = defaults.object(forKey: "menuBarRecordingTime") as? Bool ?? true

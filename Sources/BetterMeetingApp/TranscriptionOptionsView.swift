@@ -3,7 +3,7 @@ import SwiftUI
 
 struct CaptureOptionsView: View {
     enum Page {
-        case options, meetings, advanced, appSettings, about
+        case options, meetings, advanced, aiApps, appSettings, about
     }
 
     /// Cached and read off the main thread: each read is a slow login-items round trip and the view redraws often.
@@ -38,6 +38,9 @@ struct CaptureOptionsView: View {
                     modelSelectionDisabled: model.modelTransferInProgress
                 )
                 .disabled(model.processing.isProcessing)
+            case .aiApps:
+                OptionsPageHeader(title: "AI apps") { page = .options }
+                AIAppsOptionsView(allowsAudio: $model.allowsAssistantAudio)
             case .about:
                 OptionsPageHeader(title: "About", backTo: "App & updates") { page = .appSettings }
                 AboutView(version: version)
@@ -58,6 +61,10 @@ struct CaptureOptionsView: View {
                     OptionsNavigationRow(title: "Advanced transcription", systemImage: "waveform",
                                          help: "Engine, languages, speaker labels, model, vocabulary, decoding, and downloaded models") {
                         page = .advanced
+                    }
+                    OptionsNavigationRow(title: "AI apps", systemImage: "sparkles",
+                                         help: "Let Claude and Codex search and read your meetings through MCP") {
+                        page = .aiApps
                     }
                     OptionsNavigationRow(title: "App & updates", systemImage: "gearshape",
                                          help: "Launch at login, menu bar recording time, updates, and the installed version") {

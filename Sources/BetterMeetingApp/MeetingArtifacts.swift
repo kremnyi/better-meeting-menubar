@@ -345,13 +345,19 @@ enum MeetingArtifacts {
     static func meeting(in folder: URL) -> MeetingHistoryItem? {
         transcriptLock.lock()
         defer { transcriptLock.unlock() }
-        let values = try? folder.resourceValues(forKeys: [.isDirectoryKey, .creationDateKey])
-        guard values?.isDirectory == true else { return nil }
+        guard (try? folder.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true else { return nil }
         var recoveryFolder: URL?
         do { try recoverTranscript(in: folder) }
         catch MeetingActionError.transcriptRecovery(let backup) { recoveryFolder = backup }
         catch { recoveryFolder = folder }
+        return savedMeeting(in: folder, recoveryFolder: recoveryFolder, measuringSize: true)
+    }
 
+    /// Reads a meeting folder and changes nothing in it. The MCP server runs in its own process, so it must not
+    /// restore a transcript that the app may be replacing at that moment.
+    static func savedMeeting(in folder: URL, recoveryFolder: URL? = nil, measuringSize: Bool = false) -> MeetingHistoryItem? {
+        let values = try? folder.resourceValues(forKeys: [.isDirectoryKey, .creationDateKey])
+        guard values?.isDirectory == true else { return nil }
         let manifest = Self.manifest(in: folder)
         let hasMarkdown = FileManager.default.fileExists(atPath: folder.appendingPathComponent("transcript.md").path)
         let hasTranscripts = hasMarkdown
@@ -368,7 +374,7 @@ enum MeetingArtifacts {
             folderURL: folder,
             needsTranscription: !complete,
             titleWasProvided: manifest?.titleWasProvided ?? true,
-            totalBytes: LocalTranscriber.sizeOnDisk(of: folder),
+            totalBytes: measuringSize ? LocalTranscriber.sizeOnDisk(of: folder) : 0,
             recoveryFolder: recoveryFolder,
             hasTranscript: hasMarkdown
         )

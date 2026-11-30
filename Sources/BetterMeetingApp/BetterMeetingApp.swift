@@ -2,7 +2,16 @@ import FluidAudio
 import SwiftUI
 import UserNotifications
 
+/// `BetterMeeting mcp` runs the MCP server on stdin and stdout instead of the menu bar app.
 @main
+enum BetterMeetingMain {
+    static func main() {
+        let arguments = CommandLine.arguments.dropFirst()
+        if arguments.first == "mcp" { MCPServer.run(arguments: Array(arguments.dropFirst())) }
+        BetterMeetingApp.main()
+    }
+}
+
 struct BetterMeetingApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

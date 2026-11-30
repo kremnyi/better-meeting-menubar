@@ -103,7 +103,8 @@ or calendar details. Only two things use the network:
 
 **Open in** gives a meeting to Claude app, Claude Code, Codex app, or Codex CLI. The app
 sends nothing itself. The AI app uploads the transcript to Anthropic or OpenAI
-only when you send a message there.
+only when you send a message there. The same is true for the MCP server: it only
+reads your meeting folder, and the AI app sends what it reads.
 
 Models are stored in `~/Library/Application Support/BetterMeeting/models/`.
 **Options → Advanced transcription → Models** lists each model with its size,
@@ -150,6 +151,8 @@ recording runs, the Mac does not sleep from inactivity.
   empty conversation with the meeting attached, so you write the prompt there.
   The Claude app gets `transcript.md` as an attachment; the Codex app opens the
   meeting folder; the two CLIs start in Terminal in the meeting folder.
+- **MCP server** for Claude Code, the Claude app, Codex app, and Codex CLI: the AI
+  app can search and read all your meetings. See [Use with AI apps (MCP)](#use-with-ai-apps-mcp).
 - Retry or resume unfinished transcriptions, one at a time or all together.
 - Export bundles with screenshots, screen text, and a timeline for use with
   other tools.
@@ -165,8 +168,46 @@ Open **Options** in the bottom-left corner of the menu.
   recording suggestions.
 - **Advanced transcription**: engine, languages, model, vocabulary hints,
   decoding, speaker labels, and downloaded models.
+- **AI apps**: setup for the MCP server, and audio access for AI apps.
 - **App & updates**: launch at login, recording time in the menu bar, updates,
   beta releases, and **About Better Meeting**.
+
+## Use with AI apps (MCP)
+
+Better Meeting includes a local MCP server. It is the app's own binary started as
+`BetterMeeting mcp`. The AI app starts it when it needs it; the menu bar app does
+not have to run. The server reads your save folder and changes nothing in it.
+
+1. Open **Options → AI apps**.
+2. Click the button for your AI app to copy its setup:
+   - **Claude Code**: run the copied `claude mcp add` command in Terminal.
+   - **Claude app**: open Settings → Developer → Edit Config and add the copied
+     server to `mcpServers` in `claude_desktop_config.json`.
+   - **Codex app and Codex CLI**: add the copied lines to `~/.codex/config.toml`.
+3. Restart the AI app.
+
+Tools:
+
+| Tool | What it returns |
+|---|---|
+| `list_meetings` | Meetings, newest first, filtered by date |
+| `search_meetings` | Meetings whose title, transcript, or calendar event has the text, with matching lines and timecodes |
+| `get_meeting` | Metadata, calendar event, and file list |
+| `get_transcript` | `transcript.md` (with your edits) or timed segments, for the whole meeting or a time range |
+| `get_audio` | Up to 60 seconds of audio as a 16 kHz mono M4A clip, and its file path |
+| `get_audio_file` | Path, size, and duration of the full audio file |
+
+Each `transcript.md` is also an MCP resource that you can attach in the AI app.
+
+The audio tools are off by default. Turn on **Allow audio access** to use them.
+Clips are saved in `~/Library/Caches/Better Meeting/MCP clips/`. Clips older than a
+day are deleted the next time a clip is made. Screen recordings keep microphone
+and system audio in one mixed track, so clips cannot separate them. Some AI models
+cannot listen to audio; with those, the AI app can still use the clip's file path
+with its own tools.
+
+If you moved the app, copy the setup again: it contains the app's path. When your
+save folder is in Documents, macOS can ask the AI app for access to it.
 
 ## Saved meetings
 
