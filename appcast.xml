@@ -3,6 +3,17 @@
     <channel>
         <title>Better Meeting</title>
         <item>
+            <title>0.4.11b1</title>
+            <pubDate>Mon, 30 Nov 2026 21:03:49 +0100</pubDate>
+            <link>https://github.com/kremnyi/better-meeting-menubar/releases/tag/v0.4.11b1</link>
+            <sparkle:channel>beta</sparkle:channel>
+            <sparkle:version>149</sparkle:version>
+            <sparkle:shortVersionString>0.4.11b1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/kremnyi/better-meeting-menubar/releases/download/v0.4.11b1/Better-Meeting-0.4.11b1-arm64.zip" length="11241480" type="application/octet-stream" sparkle:edSignature="lnFtTt0NNabdRobN0eguf1r1ajXe6hCpgzc5ZSzylltpYb+F2TZ0uQOho0zTCF0F6DwcRHhnTEI1fx25wX/9Dw==" />
+        </item>
+        <item>
             <title>0.4.10</title>
             <pubDate>Mon, 30 Nov 2026 13:52:48 +0100</pubDate>
             <link>https://github.com/kremnyi/better-meeting-menubar/releases/tag/v0.4.10</link>
@@ -11,17 +22,6 @@
             <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
             <enclosure url="https://github.com/kremnyi/better-meeting-menubar/releases/download/v0.4.10/Better-Meeting-0.4.10-arm64.zip" length="11187814" type="application/octet-stream" sparkle:edSignature="L1+G4ZLf1XVzU1YEDPCfu3aqMHwQdjKRk8CryHioXruuWlitXaPZSKGedVVeN9hIqypiM26roE2Q4IH4rKLxAw==" />
-        </item>
-        <item>
-            <title>0.4.9b11</title>
-            <pubDate>Fri, 13 Nov 2026 13:43:47 +0100</pubDate>
-            <link>https://github.com/kremnyi/better-meeting-menubar/releases/tag/v0.4.9b11</link>
-            <sparkle:channel>beta</sparkle:channel>
-            <sparkle:version>146</sparkle:version>
-            <sparkle:shortVersionString>0.4.9b11</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://github.com/kremnyi/better-meeting-menubar/releases/download/v0.4.9b11/Better-Meeting-0.4.9b11-arm64.zip" length="11187908" type="application/octet-stream" sparkle:edSignature="s+y83Ax0Rq+3hq9rPRDbGAI+E9LxPJN0FFxlzHPC+h4iEQsxiCDgjirys8CpJVJc6oErAikZ3PnTAbZJgBP6Bg==" />
         </item>
     </channel>
 </rss>
