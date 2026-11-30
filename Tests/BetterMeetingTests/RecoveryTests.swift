@@ -118,8 +118,12 @@ final class RecoveryTests: XCTestCase {
             XCTFail("A recording that never finishes must still fail")
         } catch {}
 
+        // After a stop from the screen-sharing menu, macOS creates the file only after the stop is reported.
+        try FileManager.default.removeItem(at: recordingURL)
         let finish = Task {
-            try await Task.sleep(for: .milliseconds(300))
+            try await Task.sleep(for: .milliseconds(150))
+            try unfinished.write(to: recordingURL)
+            try await Task.sleep(for: .milliseconds(150))
             try Data(contentsOf: finishedURL).write(to: recordingURL)
         }
         try await AudioExtractor.waitUntilReadable(recordingURL, timeout: .seconds(10), interval: .milliseconds(50))
