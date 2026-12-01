@@ -26,11 +26,15 @@ struct MeetingTools {
 
     let root: URL
     let clipsFolder: URL
+    /// The longest text in one reply.
+    let textLimit: Int
     let allowed: () -> Bool
 
-    init(root: URL, clipsFolder: URL = Self.defaultClipsFolder, allowed: @escaping () -> Bool) {
+    init(root: URL, clipsFolder: URL = Self.defaultClipsFolder, textLimit: Int = Self.maxTextCharacters,
+         allowed: @escaping () -> Bool) {
         self.root = root
         self.clipsFolder = clipsFolder
+        self.textLimit = textLimit
         self.allowed = allowed
     }
 
@@ -132,7 +136,8 @@ struct MeetingTools {
         let matches = try meetings().filter { meeting in
             since.map { meeting.recordedAt >= $0 } ?? true && until.map { meeting.recordedAt <= $0 } ?? true
         }
-        return ["total": .int(matches.count), "meetings": .array(matches.prefix(limit).map(summary))]
+        return fitting(matches.prefix(limit).map(summary), total: matches.count,
+                       note: "Ask with since and until, or with a smaller limit.")
     }
 
     func searchMeetings(_ arguments: JSON) throws -> JSON {
@@ -151,7 +156,22 @@ struct MeetingTools {
             fields["matching_lines"] = .array(Array(lines))
             return .object(fields)
         }
-        return ["total": .int(matches.count), "meetings": .array(results)]
+        return fitting(results, total: matches.count, note: "Ask with a smaller limit or a more exact query.")
+    }
+
+    /// Keeps the meetings that fit in one reply, so a long list does not pass the AI app's limit for a tool result.
+    private func fitting(_ meetings: [JSON], total: Int, note: String) -> JSON {
+        var kept: [JSON] = []
+        var size = 0
+        for meeting in meetings {
+            size += meeting.encoded().count + 1
+            if size > textLimit {
+                return ["total": .int(total), "meetings": .array(kept), "truncated": true,
+                        "note": .string("Only \(kept.count) meetings fit in one reply. " + note)]
+            }
+            kept.append(meeting)
+        }
+        return ["total": .int(total), "meetings": .array(kept)]
     }
 
     func meetingDetails(_ arguments: JSON) throws -> JSON {
@@ -184,13 +204,13 @@ struct MeetingTools {
             guard let markdown = try? String(contentsOf: meeting.folderURL.appendingPathComponent("transcript.md"), encoding: .utf8) else {
                 throw ToolError("This meeting has no transcript yet.")
             }
-            return ["type": "text", "text": .string(Self.markdown(markdown, from: from, to: to))]
+            return ["type": "text", "text": .string(Self.markdown(markdown, from: from, to: to, limit: textLimit))]
         case "segments":
             guard let data = try? Data(contentsOf: meeting.folderURL.appendingPathComponent("transcript.json")),
                   let segments = try? JSONDecoder().decode([TranscriptSegment].self, from: data) else {
                 throw ToolError("This meeting has no transcript yet.")
             }
-            return Self.text(Self.segments(segments, id: Self.id(of: meeting), from: from, to: to))
+            return Self.text(Self.segments(segments, id: Self.id(of: meeting), from: from, to: to, limit: textLimit))
         default:
             throw ToolError("format must be markdown or segments.")
         }
@@ -199,16 +219,24 @@ struct MeetingTools {
     /// Keeps the header and the lines in the range. A line without a timecode, such as an edited paragraph,
     /// belongs to the timecode above it.
     static func markdown(_ text: String, from: TimeInterval, to: TimeInterval, limit: Int = maxTextCharacters) -> String {
+        let lines = text.components(separatedBy: "\n")
         var output: [String] = []
         var size = 0
         var current: TimeInterval?
         var timedLines = 0
         var cut: TimeInterval??
-        for line in text.components(separatedBy: "\n") {
+        for (index, line) in lines.enumerated() {
             if let time = timecode(atStartOf: line) { current = time }
             if let current, current < from || current > to { continue }
             if size + line.utf16.count + 1 > limit {
-                cut = .some(current)
+                if timedLines == 0, let time = current {
+                    // One timed part is longer than a reply. Send its start and continue at the next timecode,
+                    // or a request from this timecode would get the same cut again.
+                    output.append(String(line.prefix(max(0, limit - size - 4))) + " […]")
+                    cut = .some(lines[(index + 1)...].lazy.compactMap(timecode(atStartOf:)).first { $0 > time && $0 <= to })
+                } else {
+                    cut = .some(current)
+                }
                 break
             }
             output.append(line)

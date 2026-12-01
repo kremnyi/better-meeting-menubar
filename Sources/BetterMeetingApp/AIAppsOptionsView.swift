@@ -1,9 +1,13 @@
 import AppKit
 import SwiftUI
 
-enum AIAppSetup {
+struct AIAppsOptionsView: View {
+    @Binding var allowed: Bool
+    var executable = Bundle.main.executablePath ?? ""
+    @State private var copied = false
+
     /// A prompt for the AI app itself: it adds the server in its own config. The app's binary is the server.
-    static func prompt(executable: String) -> String {
+    static func setupPrompt(executable: String) -> String {
         let quoted = AssistantHandoff.shellQuoted(executable)
         return """
             Add the Better Meeting MCP server to this AI app at user level, so that it works in every project.
@@ -17,12 +21,6 @@ enum AIAppSetup {
             Then tell me to restart the app.
             """
     }
-}
-
-struct AIAppsOptionsView: View {
-    @Binding var allowed: Bool
-    var executable = Bundle.main.executablePath ?? ""
-    @State private var copied = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
@@ -34,7 +32,7 @@ struct AIAppsOptionsView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Button {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(AIAppSetup.prompt(executable: executable), forType: .string)
+                    NSPasteboard.general.setString(Self.setupPrompt(executable: executable), forType: .string)
                     copied = true
                 } label: {
                     Label(copied ? "Copied" : "Copy setup prompt", systemImage: copied ? "checkmark" : "doc.on.doc")

@@ -181,6 +181,33 @@ final class MCPServerTests: XCTestCase {
         XCTAssertFalse(cut.contains("Budget"))
 
         XCTAssertTrue(MeetingTools.markdown(markdown, from: 600, to: 700).hasSuffix("[No transcript lines in this time range.]"))
+
+        // An edited part longer than one reply must not send the AI app back to the same timecode forever.
+        let pasted = "# Notes\n[00:00:05] Short\n[00:00:10] " + String(repeating: "word ", count: 100)
+            + "\nMore of the same paste\n[00:00:20] After"
+        let first = MeetingTools.markdown(pasted, from: 10, to: .infinity, limit: 100)
+        XCTAssertTrue(first.contains("[00:00:10] word"), first)
+        XCTAssertTrue(first.hasSuffix("Call get_transcript with from \"00:00:20\" to read more.]"), first)
+        XCTAssertTrue(MeetingTools.markdown(pasted, from: 20, to: .infinity, limit: 100).hasSuffix("[00:00:20] After"))
+    }
+
+    /// Lists and searches grow with every meeting; past the AI app's limit for a tool result, it cuts or refuses the reply.
+    func testLongListsAndSearchesFitInOneReply() async throws {
+        for index in 0..<12 {
+            _ = try makeMeeting("Budget review \(index)", at: Date(timeIntervalSince1970: 1_790_000_000 + Double(index) * 3_600),
+                                segments: [TranscriptSegment(start: 0, end: 2, text: "The budget is approved", language: nil)])
+        }
+        let tools = MeetingTools(root: root, clipsFolder: clips, textLimit: 1_500) { true }
+
+        for (name, arguments) in [("list_meetings", ["limit": 50]), ("search_meetings", ["query": "budget", "limit": 50])] as [(String, JSON)] {
+            let result = try object(try await call(tools, name, arguments).text)
+            guard case .array(let meetings)? = result["meetings"] else { return XCTFail(name) }
+            XCTAssertEqual(result["total"], 12, name)
+            XCTAssertEqual(result["truncated"], true, name)
+            XCTAssertFalse(meetings.isEmpty, name)
+            XCTAssertLessThan(meetings.count, 12, name)
+            XCTAssertLessThanOrEqual(JSON.array(meetings).encoded().count, 1_500, name)
+        }
     }
 
     func testTimeArgumentsAcceptSecondsAndTimecodes() throws {
@@ -275,7 +302,7 @@ final class MCPServerTests: XCTestCase {
     /// spaces must reach the server command as one argument.
     func testSetupPromptKeepsPathsWithQuotesAndSpaces() throws {
         let path = "/Applications/My \"Better\" Meeting\\.app/Contents/MacOS/BetterMeeting"
-        let prompt = AIAppSetup.prompt(executable: path)
+        let prompt = AIAppsOptionsView.setupPrompt(executable: path)
         XCTAssertTrue(prompt.contains("- Command: \(path)\n"))
 
         for tool in ["claude", "codex"] {
