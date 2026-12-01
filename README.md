@@ -88,7 +88,7 @@ recognizes the app after updates.
   edits events.
 
 If access is blocked, the menu shows **Open System Settings**. Automatic meeting
-detection needs no extra permission: macOS only reports that some app uses the
+detection needs no extra permission: macOS only reports which app uses the
 microphone, not what it records.
 
 ## Privacy and model storage
@@ -132,18 +132,25 @@ recording runs, the Mac does not sleep from inactivity.
 - Screen recording or audio-only recording, with live microphone and
   system-audio meters.
 - Warnings for silent or disconnected sources and low disk space, also as
-  notifications when the menu is closed.
+  notifications when the menu is closed. A built-in microphone that goes almost
+  silent also gets a warning that stays until the recording ends: a call app that
+  opens it with voice processing can lower what other apps hear by about 35 dB.
 - Local transcription with Parakeet v3 (25 European languages, automatic
   language detection) or Whisper (more languages, one pass per selected
   language).
 - Optional speaker labels (**Speaker 1**, **Speaker 2**) from SpeakerKit. They
-  are on by default and describe voices in one meeting, not real names.
+  are on by default and describe voices in one meeting, not real names. Your own
+  voice is labeled **You** when the microphone alone shows it: on a call, your
+  voice is on the microphone at full level and the other side is not. A meeting in
+  one room has every voice on the microphone, so it gets no **You** label.
 - Automatic meeting titles from the transcript, with Apple's `NaturalLanguage`
   framework.
 - Calendar integration: upcoming meetings in the menu, one-click recording named
   after the event, and links to join Google Meet, Zoom, or Teams calls.
 - Recording suggestions when a calendar meeting starts, or when another app uses
-  the microphone. Both are off by default.
+  the microphone. Both are off by default. Zoom, Teams, FaceTime and Webex are
+  suggested after 5 seconds; other apps, messengers and browsers included, after
+  30 seconds. The suggestion names the app when macOS tells which one it is.
 - Search across meeting titles and transcript text, including your own edits.
 - Rename, re-transcribe with other settings, copy the transcript, show in
   Finder, or move a meeting to the Trash.
@@ -193,10 +200,10 @@ Tools:
 
 | Tool | What it returns |
 |---|---|
-| `list_meetings` | Meetings, newest first, filtered by date |
+| `list_meetings` | Meetings, newest first, filtered by date (`2026-11-30`, `today`, `yesterday`, `7d`, `36h`) |
 | `search_meetings` | Meetings whose title, transcript, or calendar event has the text, with matching lines and timecodes |
 | `get_meeting` | Metadata, calendar event, and file list |
-| `get_transcript` | `transcript.md` (with your edits) or timed segments, for the whole meeting or a time range |
+| `get_transcript` | `transcript.md` (with your edits) or timed segments, for the whole meeting or a time range. Markdown joins a speaker's consecutive lines into turns of up to a minute; `turns: false` keeps one line per segment |
 | `get_audio` | Up to 60 seconds of audio as a 16 kHz mono M4A clip, and its file path |
 | `get_audio_file` | Path, size, and duration of the full audio file |
 
@@ -204,7 +211,8 @@ Each `transcript.md` is also an MCP resource that you can attach in the AI app.
 
 Clips are saved in `~/Library/Caches/Better Meeting/MCP clips/`. Clips older than a
 day are deleted the next time a clip is made. Screen recordings keep microphone
-and system audio in one mixed track, so clips cannot separate them. Some AI models
+and system audio in one mixed track, so clips cannot separate them. Newer screen
+recordings also keep the microphone alone in `microphone.mov`. Some AI models
 cannot listen to audio; with those, the AI app can still use the clip's file path
 with its own tools.
 
@@ -219,6 +227,7 @@ in **Options → Files**. Each meeting has its own folder:
 ```text
 2026-09-04 14.30.00 — Product sync/
 ├── recording.mp4       screen recording (recording.mov for audio-only)
+├── microphone.mov      screen recordings: the microphone alone, for the You label
 ├── audio.m4a           audio used for transcription
 ├── transcript.md       transcript with timestamps
 ├── transcript.json     timed segments, language tags, speaker IDs

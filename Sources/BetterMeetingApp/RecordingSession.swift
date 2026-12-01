@@ -10,9 +10,12 @@ final class RecordingSession: ObservableObject {
     private static let noAudioTitle = "No audio detected yet"
     @Published private(set) var audioWarningTitle = RecordingSession.noAudioTitle
     var audioWarningDetail: String {
-        audioWarningTitle == Self.noAudioTitle
-            ? "Check your microphone and meeting audio."
-            : "Check the source if audio is expected."
+        switch audioWarningTitle {
+        case Self.noAudioTitle: "Check your microphone and meeting audio."
+        case RecordingAudioHealth.quietMicrophoneTitle:
+            "A call app may be holding it with voice processing, so your voice can be missing. Try headphones with a microphone."
+        default: "Check the source if audio is expected."
+        }
     }
     @Published private(set) var diskSpace: RecordingDiskSpace?
     private(set) var captureMode: CaptureMode = .screen

@@ -1,5 +1,6 @@
 import AVFoundation
 import Accelerate
+import CoreAudio
 import CoreGraphics
 import CoreMedia
 import Foundation
@@ -9,17 +10,22 @@ import ScreenCaptureKit
 enum CaptureMode {
     case screen, audioOnly
     var filename: String { self == .screen ? "recording.mp4" : "recording.mov" }
+    /// ScreenCaptureKit mixes the microphone into the MP4's one audio track, so a screen recording also keeps the
+    /// microphone alone here. Transcription compares it with the mix to find which speaker is the user.
+    static let microphoneFilename = "microphone.mov"
 }
 
 struct RecordingAudioHealth {
+    static let quietMicrophoneTitle = "Microphone is almost silent"
     let microphoneMissing: Bool
     let systemMissing: Bool
+    var microphoneQuiet = false
     var warning: String? {
         switch (microphoneMissing, systemMissing) {
         case (true, true): "Audio sources stopped sending data"
         case (true, false): "Microphone stopped sending audio"
         case (false, true): "System audio stopped sending data"
-        case (false, false): nil
+        case (false, false): microphoneQuiet ? Self.quietMicrophoneTitle : nil
         }
     }
 }
@@ -30,6 +36,11 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
         var stream: ObjectIdentifier?
         var levels: [SCStreamOutputType: Level] = [:]
         var detected = false
+        /// When the microphone last fell below the meter's floor and stayed there.
+        var microphoneQuietSince: ContinuousClock.Instant?
+        /// The microphone was silent past the limit once. Voice processing lets loud speech through now and then, so a
+        /// heard frame does not prove the microphone is back; the warning stays until the recording ends.
+        var microphoneWasQuiet = false
     }
 
     private struct Level: Sendable {
@@ -38,11 +49,17 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
     }
 
     var onUnexpectedStop: ((Error?) -> Void)?
+    /// A built-in microphone never falls below -60 dBFS in a room, but a call app that opens it with voice processing
+    /// lowers what other apps hear by about 35 dB. Other microphones can have a lower floor, so only this one is watched.
+    var watchesQuietMicrophone = false
+    nonisolated static let quietMicrophoneLimit: Duration = .seconds(10)
     nonisolated var hasDetectedAudio: Bool { meter.withLock { $0.detected } }
 
     private var stream: SCStream?
     private(set) var recordingOutput: SCRecordingOutput?
     private nonisolated let audioRecording = OSAllocatedUnfairLock<AudioOnlyRecording?>(initialState: nil)
+    /// The screen recording's microphone file. Its failure never stops the recording; the meeting only loses the You label.
+    private nonisolated let microphoneRecording = OSAllocatedUnfairLock<AudioOnlyRecording?>(initialState: nil)
     private var finalizingAudio = false
     private var microphone: AVCaptureDevice?
     private var startContinuation: CheckedContinuation<Void, Error>?
@@ -82,9 +99,12 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
         let missing = { (type: SCStreamOutputType) in
             levels[type].map { $0.time.duration(to: time) >= .seconds(10) } ?? true
         }
+        let (quietSince, wasQuiet) = meter.withLock { ($0.microphoneQuietSince, $0.microphoneWasQuiet) }
         return RecordingAudioHealth(
             microphoneMissing: missing(.microphone) || microphone?.isConnected == false,
-            systemMissing: missing(.audio)
+            systemMissing: missing(.audio),
+            microphoneQuiet: watchesQuietMicrophone
+                && (wasQuiet || quietSince.map { $0.duration(to: time) >= Self.quietMicrophoneLimit } == true)
         )
     }
 
@@ -155,6 +175,7 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
             configuration.height = 2
             configuration.minimumFrameInterval = CMTime(seconds: 1, preferredTimescale: 1)
         }
+        watchesQuietMicrophone = microphone.transportType == Int32(bitPattern: kAudioDeviceTransportTypeBuiltIn)
         try await begin(SCStream(filter: filter, configuration: configuration, delegate: self),
                         to: outputURL, microphone: microphone, mode: mode)
     }
@@ -173,6 +194,9 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
             let output = SCRecordingOutput(configuration: outputConfiguration, delegate: self)
             try stream.addRecordingOutput(output)
             recordingOutput = output
+            let microphoneURL = outputURL.deletingLastPathComponent().appendingPathComponent(CaptureMode.microphoneFilename)
+            let microphoneFile = try? AudioOnlyRecording(to: microphoneURL, queue: audioQueue, types: [.microphone]) { _ in }
+            microphoneRecording.withLock { $0 = microphoneFile }
         } else {
             let recording = try AudioOnlyRecording(to: outputURL, queue: audioQueue) { [weak self] error in
                 Task { @MainActor [weak self] in
@@ -272,6 +296,7 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
               sampleBuffer.isValid, CMSampleBufferDataIsReady(sampleBuffer),
               sampleBuffer.formatDescription != nil else { return }
         audioRecording.withLock { $0 }?.append(sampleBuffer, type: type)
+        if type == .microphone { microphoneRecording.withLock { $0 }?.append(sampleBuffer, type: type) }
         guard meter.withLock({ state in
             state.levels[type].map { $0.time.duration(to: now) >= .milliseconds(100) } ?? true
         }) else { return }
@@ -283,6 +308,12 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
         meter.withLock { state in
             state.levels[type] = Level(value: level, time: time)
             state.detected = state.detected || level > 0
+            if type == .microphone {
+                if level > 0, let since = state.microphoneQuietSince, since.duration(to: time) >= Self.quietMicrophoneLimit {
+                    state.microphoneWasQuiet = true
+                }
+                state.microphoneQuietSince = level > 0 ? nil : state.microphoneQuietSince ?? time
+            }
         }
     }
 
@@ -482,6 +513,17 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
 
     private func cleanUp() {
         let previousStream = captureStopped ? nil : stream
+        if let microphoneFile = microphoneRecording.withLock({ $0.take() }) {
+            // A recording that started keeps what its microphone file holds; one that never started leaves no file.
+            if recordingStarted != nil {
+                Task { [audioQueue] in
+                    await withCheckedContinuation { continuation in audioQueue.async { continuation.resume() } }
+                    try? await microphoneFile.finish()
+                }
+            } else {
+                microphoneFile.cancel()
+            }
+        }
         captureStopped = false
         recordingStarted = nil
         startTimeoutTask?.cancel()

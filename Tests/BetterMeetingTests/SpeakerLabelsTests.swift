@@ -43,6 +43,41 @@ final class SpeakerLabelsTests: XCTestCase {
         XCTAssertEqual(SpeakerLabels.assign(long, to: segments).map(\.speaker), [1, 1, 1, 1])
     }
 
+    /// The user's voice is on the microphone at the mix's level; a remote voice leaks in through the speakers 25 dB down.
+    /// The You label must follow the microphone across the sidecar's start offset, and stay off when the microphone
+    /// cannot tell voices apart (a meeting in one room) or carries nothing (a muted microphone).
+    func testYouIsTheSpeakerTheMicrophoneCarries() throws {
+        // Alternating 4-second turns over 2 minutes: speaker 0 is remote, speaker 1 is local.
+        var segments: [TranscriptSegment] = []
+        var mix = [Float](repeating: 1e-8, count: 6_000)
+        var local = [Float](repeating: 1e-8, count: 6_000)
+        for turn in 0..<30 {
+            let start = Double(turn) * 4, speaker = turn % 2
+            segments.append(TranscriptSegment(start: start + 0.5, end: start + 3.5, text: "Turn \(turn)", language: nil, speaker: speaker))
+            for frame in Int((start + 0.5) * 50)..<Int((start + 3.5) * 50) {
+                let loudness = Float(0.01 + 0.005 * sin(Double(frame)))
+                mix[frame] = loudness
+                local[frame] = speaker == 1 ? loudness : loudness * 0.003
+            }
+        }
+        let lag = 7
+        let microphone = Array(local.dropFirst(lag)) // The sidecar started 7 frames after the MP4.
+
+        XCTAssertEqual(OwnVoice.lag(of: microphone, in: mix), lag)
+        let silence = [Float](repeating: 1e-8, count: 6_000)
+        XCTAssertEqual(OwnVoice.lag(of: silence + microphone, in: silence + mix, frames: 3_000), lag,
+                       "The user speaks only after the compared window would end at the start")
+        let labeled = OwnVoice.label(segments, microphone: microphone, mix: mix)
+        XCTAssertEqual(labeled.map(\.speakerLabel), segments.map { $0.speaker == 1 ? "You" : "Speaker 1" })
+        XCTAssertEqual(labeled.map(\.text), segments.map(\.text))
+        let saved = try XCTUnwrap(String(data: JSONEncoder().encode(Array(labeled.prefix(2))), encoding: .utf8))
+        XCTAssertEqual(saved.components(separatedBy: "\"you\":true").count, 2, "Only the You segment saves the flag: \(saved)")
+        XCTAssertEqual(try JSONDecoder().decode([TranscriptSegment].self, from: Data(saved.utf8)), Array(labeled.prefix(2)))
+
+        XCTAssertEqual(OwnVoice.label(segments, microphone: mix, mix: mix), segments, "One room: every voice is on the microphone")
+        XCTAssertEqual(OwnVoice.label(segments, microphone: [Float](repeating: 0, count: 6_000), mix: mix), segments)
+    }
+
     func testCacheReuseInvalidationAndFailedDetection() async throws {
         let folder = makeTempRoot()
         defer { removeTempRoot(folder) }
@@ -100,6 +135,28 @@ final class SpeakerLabelsTests: XCTestCase {
             XCTFail("Cancelled detection must not publish a cache")
         } catch is CancellationError {}
         XCTAssertFalse(FileManager.default.fileExists(atPath: cache.path))
+    }
+
+    /// Runs Parakeet, SpeakerKit, and the You label on a meeting folder in the order ProcessingQueue does. The folder holds a
+    /// screen recording with its microphone file, or an audio-only recording; prints each line with its label.
+    func testRealOwnVoiceLabel() async throws {
+        guard let path = ProcessInfo.processInfo.environment["BETTER_MEETING_OWN_VOICE_CHECK"] else {
+            throw XCTSkip("Set BETTER_MEETING_OWN_VOICE_CHECK to a disposable meeting folder for local model verification")
+        }
+        let folder = URL(fileURLWithPath: path)
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(".build/speaker-check")
+        let transcriber = LocalTranscriber(downloadBase: root)
+        let recording = MeetingArtifacts.recordingURL(in: folder)
+        let audio = MeetingAudio(url: recording)
+        let segments = try await transcriber.transcribe(
+            audioURL: folder.appendingPathComponent("audio.m4a"), audio: audio, languages: ["en"], hints: "",
+            settings: SpeechSettings(engine: .parakeet), audioReady: nil) { _ in }
+        let turns = try await transcriber.detectSpeakers(audio: audio) { _ in }
+        let labeled = try await OwnVoice.label(SpeakerLabels.assign(turns, to: segments), folder: folder) { try await audio.load() }
+        for segment in labeled {
+            print(String(format: "Own voice check: %6.2f %@: %@", segment.start, segment.speakerLabel ?? "-", segment.text))
+        }
+        XCTAssertTrue(labeled.contains { $0.you == true }, "No speaker was labeled You")
     }
 
     func testRealSpeakerDetection() async throws {

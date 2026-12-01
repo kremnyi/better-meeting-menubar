@@ -6,10 +6,12 @@ struct TranscriptSegment: Codable, Equatable, Sendable {
     let text: String
     let language: String?
     var speaker: Int? = nil
+    /// The speaker is the user: the microphone alone carries this voice. Saved only when true.
+    var you: Bool? = nil
 
     var speakerLabel: String? {
         guard let speaker, speaker >= 0 else { return nil }
-        return "Speaker \(speaker + 1)"
+        return you == true ? "You" : "Speaker \(speaker + 1)"
     }
 }
 

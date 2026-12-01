@@ -25,7 +25,7 @@ final class AudioOnlyRecording: @unchecked Sendable {
     private let isReady: @Sendable (AVAssetWriterInput) -> Bool
     private let stallLimit: Duration
 
-    init(to url: URL, queue: DispatchQueue,
+    init(to url: URL, queue: DispatchQueue, types: [SCStreamOutputType] = [.audio, .microphone],
          isReady: @escaping @Sendable (AVAssetWriterInput) -> Bool = { $0.isReadyForMoreMediaData },
          stallLimit: Duration = .seconds(30),
          onFailure: @escaping @Sendable (Error) -> Void) throws {
@@ -36,7 +36,7 @@ final class AudioOnlyRecording: @unchecked Sendable {
         writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         writer.movieFragmentInterval = CMTime(seconds: 5, preferredTimescale: 600)
         var inputs: [SCStreamOutputType: AVAssetWriterInput] = [:]
-        for type: SCStreamOutputType in [.audio, .microphone] {
+        for type in types {
             let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
                 AVSampleRateKey: 48_000,

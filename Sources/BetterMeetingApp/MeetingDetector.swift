@@ -1,3 +1,4 @@
+import AppKit
 import CoreAudio
 import Foundation
 import UserNotifications
@@ -13,10 +14,12 @@ enum MicrophoneMeeting {
         ], intentIdentifiers: [])
     }
 
-    static var request: UNNotificationRequest {
+    /// Names the app when Core Audio says which one holds the microphone.
+    static func request(app: String?) -> UNNotificationRequest {
         let content = UNMutableNotificationContent()
         content.title = "A call seems to be running"
-        content.body = "Another app has been using the microphone. Record it?"
+        content.body = app.map { "\($0) is using the microphone. Record the call?" }
+            ?? "Another app has been using the microphone. Record it?"
         content.categoryIdentifier = categoryID
         content.sound = .default
         return UNNotificationRequest(identifier: requestID, content: content, trigger: nil)
@@ -27,6 +30,53 @@ enum MicrophoneMeeting {
 protocol MicrophoneUse: AnyObject {
     func start(_ onChange: @escaping (Bool) -> Void)
     func stop()
+    /// Other apps recording from an input now, as bundle IDs or process names. Empty when Core Audio cannot tell.
+    func apps() -> [String]
+}
+
+extension MicrophoneUse {
+    func apps() -> [String] { [] }
+}
+
+/// Apps that hold the microphone, by the bundle ID of the process that holds it.
+enum CallApps {
+    /// These hold the microphone only for calls, so they are offered sooner. Messengers (Telegram, WhatsApp, Slack) also
+    /// record voice notes and wait the full delay like any other app.
+    private static let callOnly: [(prefix: String, name: String)] = [
+        ("us.zoom.", "Zoom"),
+        ("com.microsoft.teams", "Microsoft Teams"),
+        ("com.apple.FaceTime", "FaceTime"),
+        ("com.apple.avconferenced", "FaceTime"),
+        ("com.cisco.webex", "Webex"),
+        ("com.webex.", "Webex"),
+    ]
+    /// Safari records the microphone in WebKit's GPU process, which is no app NSWorkspace can name.
+    private static let names = callOnly + [("com.apple.WebKit", "Safari")]
+
+    static func isCall(_ app: String) -> Bool {
+        callOnly.contains { app.hasPrefix($0.prefix) }
+    }
+
+    /// A known name, else the installed app's name, else the bundle ID or process name itself.
+    static func name(of app: String) -> String {
+        if let match = names.first(where: { app.hasPrefix($0.prefix) }) { return match.name }
+        // A helper such as `com.example.App.helper` belongs to the app its ID starts with.
+        var parts = app.split(separator: ".").map(String.init)
+        while parts.count >= 2 {
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: parts.joined(separator: ".")) {
+                return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+            }
+            parts.removeLast()
+        }
+        return app
+    }
+
+    /// The app to name in an offer: a call app first, else the only other app on the microphone.
+    static func offered(_ apps: [String]) -> String? {
+        if let call = apps.first(where: isCall) { return name(of: call) }
+        let names = Set(apps.map(name(of:)))
+        return names.count == 1 ? names.first : nil
+    }
 }
 
 /// Core Audio says only whether a device is recording somewhere, so this needs no microphone access.
@@ -88,6 +138,37 @@ final class SystemMicrophoneUse: MicrophoneUse {
         report?(Self.isRecording(device))
     }
 
+    func apps() -> [String] {
+        var address = Self.address(kAudioHardwarePropertyProcessObjectList)
+        var size = UInt32(0)
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr, size > 0 else { return [] }
+        var processes = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &processes) == noErr else { return [] }
+        let own = ProcessInfo.processInfo.processIdentifier
+        return processes.compactMap { process in
+            var running = UInt32(0)
+            var runningSize = UInt32(MemoryLayout<UInt32>.size)
+            var runningAddress = Self.address(kAudioProcessPropertyIsRunningInput)
+            guard AudioObjectGetPropertyData(process, &runningAddress, 0, nil, &runningSize, &running) == noErr,
+                  running != 0 else { return nil }
+            var pid = pid_t(0)
+            var pidSize = UInt32(MemoryLayout<pid_t>.size)
+            var pidAddress = Self.address(kAudioProcessPropertyPID)
+            guard AudioObjectGetPropertyData(process, &pidAddress, 0, nil, &pidSize, &pid) == noErr, pid != own else { return nil }
+            var bundle: Unmanaged<CFString>?
+            var bundleSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            var bundleAddress = Self.address(kAudioProcessPropertyBundleID)
+            if AudioObjectGetPropertyData(process, &bundleAddress, 0, nil, &bundleSize, &bundle) == noErr,
+               let id = bundle?.takeRetainedValue() as String?, !id.isEmpty {
+                return id
+            }
+            // A command-line tool has no bundle ID; its process name is all there is to show.
+            return NSRunningApplication(processIdentifier: pid)?.localizedName
+                ?? ProcessInfo.processName(of: pid)
+        }
+    }
+
     private static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(
             mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain
@@ -116,6 +197,8 @@ final class SystemMicrophoneUse: MicrophoneUse {
 @MainActor
 final class MeetingDetector {
     var delay: TimeInterval = 30
+    /// A known call app keeps the microphone for the whole call, so it needs less time to tell a call from a voice note.
+    var callAppDelay: TimeInterval = 5
     /// Core Audio reports only changes, so a call that starts while the app is busy is re-checked at this interval.
     var busyRecheckInterval: TimeInterval = 5
     private(set) var enabled = false
@@ -150,8 +233,9 @@ final class MeetingDetector {
         guard enabled else { return }
         guard inUse else { return withdraw(stopping: false) }
         guard waiting == nil, !suggested else { return }
-        waiting = Task { [delay, busyRecheckInterval] in
-            try? await Task.sleep(for: .seconds(delay))
+        let wait = source.apps().contains(where: CallApps.isCall) ? min(callAppDelay, delay) : delay
+        waiting = Task { [busyRecheckInterval] in
+            try? await Task.sleep(for: .seconds(wait))
             // Our own recording and a pending transcription also hold the microphone; wait them out.
             while !Task.isCancelled, isBusy() {
                 try? await Task.sleep(for: .seconds(busyRecheckInterval))
@@ -173,7 +257,7 @@ final class MeetingDetector {
     private func suggest() async {
         guard enabled, !isBusy() else { return }
         suggested = true
-        await post(MicrophoneMeeting.request)
+        await post(MicrophoneMeeting.request(app: CallApps.offered(source.apps())))
     }
 
     private func withdraw(stopping: Bool) {
@@ -182,5 +266,14 @@ final class MeetingDetector {
         if suggested { remove(MicrophoneMeeting.requestID) }
         suggested = false
         if stopping { source.stop() }
+    }
+}
+
+extension ProcessInfo {
+    /// The short name the kernel keeps for a process, for one with no bundle.
+    static func processName(of pid: pid_t) -> String? {
+        var buffer = [CChar](repeating: 0, count: 256)
+        guard proc_name(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
+        return String(cString: buffer)
     }
 }

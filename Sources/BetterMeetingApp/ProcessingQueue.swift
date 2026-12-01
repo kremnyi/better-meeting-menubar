@@ -255,6 +255,14 @@ final class ProcessingQueue: ObservableObject {
                 try Task.checkCancellation()
                 speakerWarning = "Transcript saved without speaker labels: \(error.localizedDescription)"
             }
+            if speakerWarning == nil, run.settings.speakerLabels == true {
+                do {
+                    segments = try await OwnVoice.label(segments, folder: folder) { try await meetingAudio.load() }
+                } catch {
+                    // The You label is extra; a microphone file that cannot be read leaves the numbered speakers.
+                    try Task.checkCancellation()
+                }
+            }
             meetingAudio.discard()
             // The folder can be renamed below, so the export must be done first.
             try await audioReady?()

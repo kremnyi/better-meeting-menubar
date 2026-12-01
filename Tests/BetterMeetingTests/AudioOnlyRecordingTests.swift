@@ -309,6 +309,53 @@ final class AudioOnlyRecordingTests: XCTestCase {
         XCTAssertNotNil(recorder.recordingOutput)
     }
 
+    /// ScreenCaptureKit mixes the microphone into the MP4's only audio track, so the You label needs the microphone kept
+    /// alone beside it. Only microphone buffers may reach that file, and it must be complete after the stop.
+    @MainActor
+    func testScreenRecordingKeepsTheMicrophoneAloneBesideTheMP4() async throws {
+        let root = makeTempRoot()
+        defer { removeTempRoot(root) }
+        let recorder = MeetingRecorder()
+        recorder.startCapture = { _ in
+            recorder.recordingOutputDidStartRecording(try XCTUnwrap(recorder.recordingOutput))
+        }
+        recorder.stopCapture = { _ in }
+        let stream = SCStream(filter: SCContentFilter(), configuration: SCStreamConfiguration(), delegate: nil)
+        try await recorder.begin(stream, to: root.appendingPathComponent("recording.mp4"), microphone: nil, mode: .screen)
+        let output = try XCTUnwrap(recorder.recordingOutput)
+        for index in 0..<50 {
+            let microphone = try sample(at: Double(index) * 0.02, frequency: 440, channels: 1)
+            let system = try sample(at: Double(index) * 0.02, frequency: 880, channels: 2)
+            recorder.audioQueue.sync {
+                recorder.stream(stream, didOutputSampleBuffer: microphone, of: .microphone)
+                recorder.stream(stream, didOutputSampleBuffer: system, of: .audio)
+            }
+        }
+        let stopping = Task { try await recorder.stop().value }
+        try await Task.sleep(for: .milliseconds(50))
+        recorder.recordingOutputDidFinishRecording(output)
+        try await stopping.value
+
+        let file = root.appendingPathComponent(CaptureMode.microphoneFilename)
+        var tracks: [AVAssetTrack] = []
+        for _ in 0..<40 where tracks.isEmpty {
+            tracks = (try? await AVURLAsset(url: file).loadTracks(withMediaType: .audio)) ?? []
+            if tracks.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+        }
+        XCTAssertEqual(tracks.count, 1)
+        let track = try XCTUnwrap(tracks.first)
+        let formats = try await track.load(.formatDescriptions)
+        let format = try XCTUnwrap(formats.first?.audioStreamBasicDescription)
+        XCTAssertEqual(format.mChannelsPerFrame, 1, "System audio must not reach the microphone file")
+        let range = try await track.load(.timeRange)
+        XCTAssertEqual(range.duration.seconds, 1, accuracy: 0.1)
+        // The You label reads this file in 20 ms frames.
+        let found = try await OwnVoice.microphoneTrack(in: root)
+        let source = try XCTUnwrap(found)
+        let energies = try await OwnVoice.energies(of: source.track, in: source.asset)
+        XCTAssertEqual(Double(energies.count), 50, accuracy: 3)
+    }
+
     @MainActor
     func testRecordingKeepsTheMacAwakeUntilItStops() async throws {
         let root = makeTempRoot()

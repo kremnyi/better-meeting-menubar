@@ -54,8 +54,9 @@ struct MeetingTools {
             Self.tool("list_meetings", title: "List meetings",
                       description: "Lists saved meetings, newest first, with title, date, duration, and calendar event.",
                       properties: [
-                          "since": ["type": "string", "description": "Only meetings on or after this date, such as 2026-11-01 or 2026-11-01T09:00:00Z."],
-                          "until": ["type": "string", "description": "Only meetings on or before this date, such as 2026-11-30."],
+                          "since": ["type": "string", "description": .string("Only meetings on or after this date, such as 2026-11-01, "
+                              + "2026-11-01T09:00:00Z, today, yesterday, or a time ago such as 7d or 36h.")],
+                          "until": ["type": "string", "description": "Only meetings on or before this date, such as 2026-11-30, today, or yesterday."],
                           "limit": ["type": "integer", "minimum": 1, "maximum": 500, "description": "Most meetings to return. The default is 50."],
                       ]),
             Self.tool("search_meetings", title: "Search meetings",
@@ -69,7 +70,8 @@ struct MeetingTools {
                       description: "Returns a meeting's saved metadata, calendar event, and file list.",
                       properties: ["id": id], required: ["id"]),
             Self.tool("get_transcript", title: "Get transcript",
-                      description: "Returns a meeting transcript. Markdown is transcript.md, with the user's edits. "
+                      description: "Returns a meeting transcript. Markdown is transcript.md, with the user's edits; "
+                          + "a speaker's consecutive lines are joined into one turn. "
                           + "Segments are timed JSON from transcript.json, without the user's edits. "
                           + "Long transcripts are cut at about 80,000 characters; the reply says where to continue.",
                       properties: [
@@ -77,6 +79,7 @@ struct MeetingTools {
                           "format": ["type": "string", "enum": ["markdown", "segments"], "description": "The default is markdown."],
                           "from": time("Start of the time range."),
                           "to": time("End of the time range."),
+                          "turns": ["type": "boolean", "description": "Markdown only. Set to false to get one line per transcript segment. The default is true."],
                       ], required: ["id"]),
             Self.tool("get_audio", title: "Get audio clip",
                       description: "Returns up to 60 seconds of a meeting's audio as an M4A clip (16 kHz mono; microphone and system audio mixed), "
@@ -204,7 +207,9 @@ struct MeetingTools {
             guard let markdown = try? String(contentsOf: meeting.folderURL.appendingPathComponent("transcript.md"), encoding: .utf8) else {
                 throw ToolError("This meeting has no transcript yet.")
             }
-            return ["type": "text", "text": .string(Self.markdown(markdown, from: from, to: to, limit: textLimit))]
+            // Cut the range first: a turn keeps only its first timecode, so a turn that starts before `from` would drop its later lines.
+            let text = Self.markdown(markdown, from: from, to: to, limit: textLimit)
+            return ["type": "text", "text": .string(arguments["turns"]?.bool == false ? text : Self.turns(text))]
         case "segments":
             guard let data = try? Data(contentsOf: meeting.folderURL.appendingPathComponent("transcript.json")),
                   let segments = try? JSONDecoder().decode([TranscriptSegment].self, from: data) else {
@@ -251,6 +256,49 @@ struct MeetingTools {
             output.append("\n[No transcript lines in this time range.]")
         }
         return output.joined(separator: "\n")
+    }
+
+    /// The longest turn, so a monologue still has timecodes to cut and continue at.
+    static let maxTurnSeconds: TimeInterval = 60
+    static let maxTurnCharacters = 1_000
+
+    /// Joins a speaker's consecutive transcript lines into one line at the first line's timecode. A line per segment repeats
+    /// the timecode, language, and speaker every few words; turns cut 13% of the characters in real transcripts. Edited lines that do
+    /// not start with a timecode end a turn and stay as they are.
+    static func turns(_ text: String) -> String {
+        var output: [String] = []
+        var turn: (start: TimeInterval, speaker: String?, length: Int)?
+        for line in text.components(separatedBy: "\n") {
+            guard let time = timecode(atStartOf: line), let close = line.firstIndex(of: "]") else {
+                turn = nil
+                output.append(line)
+                continue
+            }
+            var body = line[line.index(after: close)...].drop(while: { $0 == " " })
+            // A language tag such as "[uk]" names the segment's language; the turn keeps its first one.
+            if body.hasPrefix("["), let end = body.firstIndex(of: "]"), body.distance(from: body.startIndex, to: end) <= 6 {
+                body = body[body.index(after: end)...].drop(while: { $0 == " " })
+            }
+            let speaker = speakerLabel(atStartOf: body)
+            let words = speaker.map { body.dropFirst($0.count + 1).drop(while: { $0 == " " }) } ?? body
+            if let current = turn, current.speaker == speaker, time - current.start <= maxTurnSeconds,
+               current.length + words.count < maxTurnCharacters, !words.isEmpty, let last = output.indices.last {
+                output[last] += " " + words
+                turn?.length += words.count + 1
+            } else {
+                output.append(line)
+                turn = (time, speaker, line.count)
+            }
+        }
+        return output.joined(separator: "\n")
+    }
+
+    /// The name before the first colon: "Speaker 2" or "You" as the app writes them, or a name the user typed in.
+    private static func speakerLabel(atStartOf text: Substring) -> String? {
+        guard let colon = text.firstIndex(of: ":") else { return nil }
+        let label = text[..<colon]
+        guard label.count <= 40, (1...3).contains(label.split(separator: " ").count) else { return nil }
+        return String(label)
     }
 
     static func segments(_ segments: [TranscriptSegment], id: String, from: TimeInterval, to: TimeInterval,
@@ -516,9 +564,19 @@ struct MeetingTools {
         return try? seconds(.string(inside), name: "")
     }
 
-    private static func date(_ value: JSON?, name: String, endOfDay: Bool) throws -> Date? {
+    static func date(_ value: JSON?, name: String, endOfDay: Bool, now: Date = Date()) throws -> Date? {
         guard let value, value != .null else { return nil }
-        if let text = value.string {
+        if let text = value.string?.trimmingCharacters(in: .whitespaces) {
+            let calendar = Calendar.current
+            let word = text.lowercased()
+            let days = ["today": 0, "yesterday": -1]
+            if let offset = days[word], let day = calendar.date(byAdding: .day, value: offset, to: calendar.startOfDay(for: now)) {
+                return endOfDay ? calendar.date(byAdding: .day, value: 1, to: day)?.addingTimeInterval(-0.001) : day
+            }
+            if let unit = word.last, let hours = ["d": 24.0, "h": 1.0][String(unit)],
+               let count = Double(word.dropLast()), count >= 0, count.isFinite {
+                return now.addingTimeInterval(-count * hours * 3_600)
+            }
             let full = ISO8601DateFormatter()
             if let date = full.date(from: text) { return date }
             full.formatOptions.insert(.withFractionalSeconds)
@@ -531,7 +589,8 @@ struct MeetingTools {
                 return Calendar.current.date(byAdding: .day, value: 1, to: start)?.addingTimeInterval(-0.001)
             }
         }
-        throw ToolError("\(name) must be a date, such as 2026-11-30, or a date and time, such as 2026-11-30T09:00:00Z.")
+        throw ToolError("\(name) must be a date, such as 2026-11-30, a date and time, such as 2026-11-30T09:00:00Z, "
+            + "today, yesterday, or a time ago, such as 7d or 36h.")
     }
 
     private static func limit(_ value: JSON?, default fallback: Int, maximum: Int) throws -> Int {

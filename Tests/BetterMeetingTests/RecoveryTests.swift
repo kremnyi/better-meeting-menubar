@@ -951,6 +951,45 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(model.state, .recording)
     }
 
+    /// A call app that opens the built-in microphone with voice processing leaves other apps a near-silent signal (measured: -44 to
+    /// -79 dBFS). Buffers keep arriving, so only the level shows it; the warning must come after a short quiet and leave with speech.
+    @MainActor
+    func testQuietBuiltInMicrophoneWarnsUntilTheRecordingEnds() throws {
+        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingQuietMicrophone")
+        let model = makeModel(defaults)
+        defer {
+            model.fail(AppError.missingRecording)
+            removeTempDefaults(defaults, suite: suite, root: root)
+        }
+        let recorder = MeetingRecorder()
+        recorder.watchesQuietMicrophone = true
+        let ducked = try meterSample(0.0001), tone = try meterSample(0.1)
+        let start = ContinuousClock.now
+        model.recording.didStart(at: Date())
+        func check(_ seconds: Double) {
+            let time = start.advanced(by: .seconds(seconds))
+            try? recordLevel(of: tone, on: recorder, type: .audio, at: time)
+            model.recording.checkAudio(elapsed: 30 + seconds, audioDetected: true, health: recorder.audioHealth(at: time))
+        }
+        try recordLevel(of: tone, on: recorder, type: .microphone, at: start)
+        try recordLevel(of: ducked, on: recorder, type: .microphone, at: start.advanced(by: .seconds(1)))
+        try recordLevel(of: ducked, on: recorder, type: .microphone, at: start.advanced(by: .seconds(10.5)))
+        check(10.5)
+        XCTAssertFalse(model.recording.audioWarning, "A pause in speech is not a silent microphone")
+        try recordLevel(of: ducked, on: recorder, type: .microphone, at: start.advanced(by: .seconds(11.5)))
+        check(11.5)
+        XCTAssertEqual(model.recording.audioWarningTitle, RecordingAudioHealth.quietMicrophoneTitle)
+        XCTAssertTrue(model.recording.audioWarning)
+        try recordLevel(of: tone, on: recorder, type: .microphone, at: start.advanced(by: .seconds(12)))
+        check(12)
+        XCTAssertTrue(model.recording.audioWarning, "Voice processing lets loud speech through, so one heard frame keeps the warning")
+
+        recorder.watchesQuietMicrophone = false
+        try recordLevel(of: ducked, on: recorder, type: .microphone, at: start.advanced(by: .seconds(59.5)))
+        check(60)
+        XCTAssertFalse(model.recording.audioWarning, "An external microphone can have a floor below the meter")
+    }
+
     @MainActor
     func testRecordingDiskPreflightAndWarningRecovery() throws {
         let (defaults, suite, root) = try makeTempDefaults("BetterMeetingDiskSpace")

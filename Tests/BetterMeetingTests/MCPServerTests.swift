@@ -191,6 +191,64 @@ final class MCPServerTests: XCTestCase {
         XCTAssertTrue(MeetingTools.markdown(pasted, from: 20, to: .infinity, limit: 100).hasSuffix("[00:00:20] After"))
     }
 
+    /// One line per segment repeats the timecode and speaker every few words; turns must join only a speaker's own
+    /// consecutive lines, keep edited lines apart, and keep a timecode at least each minute so a range can still start there.
+    func testTurnsJoinASpeakersLinesAndKeepEditsApart() {
+        let markdown = """
+            ## Transcript
+            [00:00:10] [uk] Speaker 1: Hello.
+            [00:00:12] [uk] Speaker 1: Shall we start?
+            [00:00:14] Speaker 2: Yes.
+            My note
+            [00:00:20] Speaker 2: The budget.
+            [00:00:25] Speaker 2: It is approved.
+            [00:01:30] Speaker 2: Later point.
+            [00:01:31] No speaker.
+            [00:01:32] Also none.
+            [00:01:40] Anna: Names typed in by hand.
+            [00:01:41] Bob: Stay apart.
+            [00:01:42] Bob: But Bob's lines join.
+            """
+        XCTAssertEqual(MeetingTools.turns(markdown), """
+            ## Transcript
+            [00:00:10] [uk] Speaker 1: Hello. Shall we start?
+            [00:00:14] Speaker 2: Yes.
+            My note
+            [00:00:20] Speaker 2: The budget. It is approved.
+            [00:01:30] Speaker 2: Later point.
+            [00:01:31] No speaker. Also none.
+            [00:01:40] Anna: Names typed in by hand.
+            [00:01:41] Bob: Stay apart. But Bob's lines join.
+            """)
+    }
+
+    /// A turn keeps only its first timecode, so a range that starts inside a turn must still get the turn's later lines.
+    func testTranscriptRangeKeepsLinesInsideATurnThatStartedEarlier() async throws {
+        let folder = try makeMeeting("Call", segments: [50, 55, 65, 75].map {
+            TranscriptSegment(start: $0, end: $0 + 2, text: "Line at \(Int($0))", language: nil, speaker: 0)
+        })
+        let id = JSON.string(folder.lastPathComponent)
+        let text = try await call(tools(), "get_transcript", ["id": id, "from": "00:01:00", "to": "00:01:10"]).text
+        XCTAssertTrue(text.contains("[00:01:05] Speaker 1: Line at 65"), text)
+        XCTAssertFalse(text.contains("Line at 55"), text)
+        XCTAssertFalse(text.contains("Line at 75"), text)
+    }
+
+    func testDatesAcceptDayNamesAndTimeAgo() throws {
+        let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-11-30T15:00:00Z"))
+        let startOfToday = Calendar.current.startOfDay(for: now)
+        XCTAssertEqual(try MeetingTools.date("today", name: "since", endOfDay: false, now: now), startOfToday)
+        XCTAssertEqual(try MeetingTools.date("Yesterday", name: "since", endOfDay: false, now: now), startOfToday.addingTimeInterval(-86_400))
+        XCTAssertEqual(try MeetingTools.date("yesterday", name: "until", endOfDay: true, now: now), startOfToday.addingTimeInterval(-0.001))
+        XCTAssertEqual(try MeetingTools.date("7d", name: "since", endOfDay: false, now: now), now.addingTimeInterval(-7 * 86_400))
+        XCTAssertEqual(try MeetingTools.date("36h", name: "since", endOfDay: false, now: now), now.addingTimeInterval(-36 * 3_600))
+        XCTAssertEqual(try MeetingTools.date("2026-11-30T09:00:00Z", name: "since", endOfDay: false, now: now),
+                       ISO8601DateFormatter().date(from: "2026-11-30T09:00:00Z"))
+        for bad: JSON in ["soon", "-3d", "d", 5] {
+            XCTAssertThrowsError(try MeetingTools.date(bad, name: "since", endOfDay: false, now: now), "\(bad)")
+        }
+    }
+
     /// Lists and searches grow with every meeting; past the AI app's limit for a tool result, it cuts or refuses the reply.
     func testLongListsAndSearchesFitInOneReply() async throws {
         for index in 0..<12 {

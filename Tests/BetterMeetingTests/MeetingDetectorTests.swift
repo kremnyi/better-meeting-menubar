@@ -9,6 +9,9 @@ final class MeetingDetectorTests: XCTestCase {
         private(set) var started = 0
         private(set) var stopped = 0
         private var report: ((Bool) -> Void)?
+        var holders: [String] = []
+
+        func apps() -> [String] { holders }
 
         func start(_ onChange: @escaping (Bool) -> Void) {
             started += 1
@@ -62,6 +65,29 @@ final class MeetingDetectorTests: XCTestCase {
 
         microphone.send(true)
         XCTAssertEqual(notifications.posted.count, 1, "The suggestion stands until the call ends")
+    }
+
+    /// A call app on the microphone is offered sooner than an unknown app, and the offer names it. A messenger also
+    /// records voice notes, so it waits the full delay.
+    func testKnownCallAppIsOfferedSoonerByName() async throws {
+        let (detector, microphone, notifications) = makeDetector()
+        detector.delay = 10
+        detector.callAppDelay = 0.01
+        let quiet = expectation(description: "a voice note is not offered early")
+        quiet.isInverted = true
+        notifications.onPost = { quiet.fulfill() }
+        detector.setEnabled(true)
+        microphone.holders = ["ru.keepcoder.Telegram"]
+        microphone.send(true)
+        await fulfillment(of: [quiet], timeout: 0.3)
+        microphone.send(false)
+
+        let suggested = expectation(description: "suggested")
+        notifications.onPost = { suggested.fulfill() }
+        microphone.holders = ["us.zoom.xos"]
+        microphone.send(true)
+        await fulfillment(of: [suggested], timeout: 2)
+        XCTAssertEqual(notifications.posted.first?.content.body, "Zoom is using the microphone. Record the call?")
     }
 
     func testEndingTheCallWithdrawsTheSuggestionAndArmsTheNext() async throws {
