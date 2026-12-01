@@ -125,8 +125,8 @@ final class AppModel: ObservableObject {
         didSet { defaults.set(try? JSONEncoder().encode(speechSettings), forKey: "speechSettings") }
     }
     /// The MCP server reads this key in its own process on each request.
-    @Published var allowsAssistantAudio: Bool {
-        didSet { defaults.set(allowsAssistantAudio, forKey: MeetingTools.audioAccessKey) }
+    @Published var allowsAIApps: Bool {
+        didSet { defaults.set(allowsAIApps, forKey: MeetingTools.accessKey) }
     }
 
     nonisolated static var defaultOutputRoot: URL {
@@ -193,7 +193,7 @@ final class AppModel: ObservableObject {
         transcriptionLanguages = TranscriptionLanguage.candidates(from: defaults.stringArray(forKey: "transcriptionLanguages") ?? [])
         transcriptionHints = defaults.string(forKey: "transcriptionHints") ?? ""
         exportAfterRecording = defaults.bool(forKey: "exportAfterRecording")
-        allowsAssistantAudio = defaults.bool(forKey: MeetingTools.audioAccessKey)
+        allowsAIApps = MeetingTools.isAllowed(in: defaults)
         automaticUpdateChecks = defaults.bool(forKey: "checkUpdatesOnLaunch")
         betaUpdates = defaults.bool(forKey: "betaUpdates")
         menuBarRecordingTime = defaults.object(forKey: "menuBarRecordingTime") as? Bool ?? true

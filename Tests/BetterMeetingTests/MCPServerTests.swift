@@ -15,8 +15,8 @@ final class MCPServerTests: XCTestCase {
         removeTempRoot(root)
     }
 
-    private func tools(audio: @escaping () -> Bool = { false }) -> MeetingTools {
-        MeetingTools(root: root, clipsFolder: clips, audioAllowed: audio)
+    private func tools(allowed: @escaping () -> Bool = { true }) -> MeetingTools {
+        MeetingTools(root: root, clipsFolder: clips, allowed: allowed)
     }
 
     private func makeMeeting(_ title: String, at date: Date = Date(timeIntervalSince1970: 1_790_000_000),
@@ -74,32 +74,46 @@ final class MCPServerTests: XCTestCase {
 
     /// Audio is off by default: the tools are hidden and refuse to run. The setting is read on each request,
     /// so the app's switch applies without restarting the server.
-    func testAudioToolsFollowTheAudioSetting() async throws {
-        let folder = try makeMeeting("Call")
+    /// The switch is read on each request: turning it off stops a running server at once, for every tool and
+    /// resource, and turning it on again needs no restart.
+    func testAccessSwitchStopsEveryReadAtOnce() async throws {
+        let folder = try makeMeeting("Call", segments: [TranscriptSegment(start: 0, end: 1, text: "Hello", language: nil)])
         try writeTone(to: folder.appendingPathComponent("audio.m4a"), seconds: 2)
+        let id: JSON = .string(folder.lastPathComponent)
         var allowed = false
         let server = MCPServer(tools: tools { allowed })
-        func toolNames() async -> [String] {
-            guard case .array(let tools)? = await server.handle(["jsonrpc": "2.0", "id": 1, "method": "tools/list"])?["result"]?["tools"]
-            else { return [] }
-            return tools.compactMap { $0["name"]?.string }
+        let calls: [(String, JSON)] = [
+            ("list_meetings", [:]), ("search_meetings", ["query": "Hello"]), ("get_meeting", ["id": id]),
+            ("get_transcript", ["id": id]), ("get_audio", ["id": id, "from": 0, "to": 1]), ("get_audio_file", ["id": id]),
+        ]
+        func resources() async -> JSON? {
+            await server.handle(["jsonrpc": "2.0", "id": 1, "method": "resources/list"])?["result"]?["resources"]
+        }
+        let uri = JSON.string(MeetingTools.resourceURI(of: try XCTUnwrap(MeetingArtifacts.savedMeeting(in: folder))))
+        func readResource() async -> JSON? {
+            await server.handle(["jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": ["uri": uri]])
         }
 
-        var names = await toolNames()
-        XCTAssertFalse(names.contains("get_audio"))
-        XCTAssertFalse(names.contains("get_audio_file"))
-        for name in ["get_audio", "get_audio_file"] {
-            let refused = try await call(server.tools, name, ["id": .string(folder.lastPathComponent), "from": 0, "to": 1])
+        for (name, arguments) in calls {
+            let refused = try await call(server.tools, name, arguments)
             XCTAssertTrue(refused.isError, name)
-            XCTAssertTrue(refused.text.contains("Audio access is off"), name)
+            XCTAssertEqual(refused.text, MeetingTools.accessOffMessage, name)
         }
+        let hiddenResources = await resources()
+        XCTAssertEqual(hiddenResources, [])
+        let refusedRead = await readResource()
+        XCTAssertNil(refusedRead?["result"])
+        XCTAssertNotNil(refusedRead?["error"])
 
         allowed = true
-        names = await toolNames()
-        XCTAssertTrue(names.contains("get_audio"))
-        XCTAssertTrue(names.contains("get_audio_file"))
-        let file = try await call(server.tools, "get_audio_file", ["id": .string(folder.lastPathComponent)])
-        XCTAssertFalse(file.isError, file.text)
+        for (name, arguments) in calls {
+            let result = try await call(server.tools, name, arguments)
+            XCTAssertFalse(result.isError, "\(name): \(result.text)")
+        }
+        guard case .array(let listed)? = await resources() else { return XCTFail("No resources") }
+        XCTAssertEqual(listed.count, 1)
+        let read = await readResource()
+        XCTAssertNotNil(read?["result"])
     }
 
     func testProtocolNegotiationAndErrors() async throws {
@@ -219,7 +233,7 @@ final class MCPServerTests: XCTestCase {
     func testAudioClipCoversTheRangeAsSmallMonoAudio() async throws {
         let folder = try makeMeeting("Call")
         try writeTone(to: folder.appendingPathComponent("audio.m4a"), seconds: 5)
-        let tools = tools { true }
+        let tools = tools()
         let id = JSON.string(folder.lastPathComponent)
 
         let clip = try await call(tools, "get_audio", ["id": id, "from": "1", "to": "00:03"])
@@ -257,36 +271,38 @@ final class MCPServerTests: XCTestCase {
         XCTAssertEqual(older.content.count, 1)
     }
 
-    func testSetupTextKeepsPathsWithQuotesAndSpaces() throws {
+    /// The prompt goes to an AI app that runs its commands in a shell, so a path with quotes, a backslash and
+    /// spaces must reach the server command as one argument.
+    func testSetupPromptKeepsPathsWithQuotesAndSpaces() throws {
         let path = "/Applications/My \"Better\" Meeting\\.app/Contents/MacOS/BetterMeeting"
+        let prompt = AIAppSetup.prompt(executable: path)
+        XCTAssertTrue(prompt.contains("- Command: \(path)\n"))
 
-        let config = try JSONSerialization.jsonObject(with: Data(AIAppSetup.claudeApp.text(executable: path).utf8)) as? [String: Any]
-        let server = (config?["mcpServers"] as? [String: Any])?["better-meeting"] as? [String: Any]
-        XCTAssertEqual(server?["command"] as? String, path)
-        XCTAssertEqual(server?["args"] as? [String], ["mcp"])
-        XCTAssertTrue(AIAppSetup.codex.text(executable: path)
-            .contains(#"command = "/Applications/My \"Better\" Meeting\\.app/Contents/MacOS/BetterMeeting""#))
-
-        let shell = Process()
-        shell.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        let command = AIAppSetup.claudeCode.text(executable: path)
-        shell.arguments = ["-f", "-c", "claude() { print -rl -- \"$@\" }; " + command]
-        let pipe = Pipe()
-        shell.standardOutput = pipe
-        try shell.run()
-        shell.waitUntilExit()
-        let words = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).split(separator: "\n").map(String.init)
-        XCTAssertEqual(words.suffix(2), [path, "mcp"])
+        for tool in ["claude", "codex"] {
+            let command = try XCTUnwrap(prompt.components(separatedBy: "`").first { $0.hasPrefix(tool + " mcp add") })
+            let shell = Process()
+            shell.executableURL = URL(fileURLWithPath: "/bin/zsh")
+            shell.arguments = ["-f", "-c", "\(tool)() { print -rl -- \"$@\" }; " + command]
+            let pipe = Pipe()
+            shell.standardOutput = pipe
+            try shell.run()
+            shell.waitUntilExit()
+            let words = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).split(separator: "\n").map(String.init)
+            XCTAssertEqual(words.suffix(3), ["--", path, "mcp"], tool)
+        }
     }
 
-    /// The long setup help must wrap inside the fixed 360-point panel, after a copy and with audio on.
+    /// The switch is on for a new install and saves its change; the page wraps inside the fixed 360-point panel.
     @MainActor
     func testAIAppsPageKeepsThePanelWidth() throws {
         let (defaults, suite, tempRoot) = try makeTempDefaults("MCPOptions")
         defer { removeTempDefaults(defaults, suite: suite, root: tempRoot) }
         let model = makeModel(defaults)
-        model.allowsAssistantAudio = true
-        XCTAssertTrue(defaults.bool(forKey: MeetingTools.audioAccessKey))
+        XCTAssertTrue(model.allowsAIApps)
+        XCTAssertTrue(MeetingTools.isAllowed(in: defaults))
+        model.allowsAIApps = false
+        XCTAssertFalse(MeetingTools.isAllowed(in: defaults))
+        XCTAssertFalse(makeModel(defaults).allowsAIApps)
 
         let view = hostingView(CaptureOptionsView(page: .aiApps), model: model)
         XCTAssertEqual(view.fittingSize.width, 360)

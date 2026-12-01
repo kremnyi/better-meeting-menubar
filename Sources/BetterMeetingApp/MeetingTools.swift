@@ -9,7 +9,9 @@ struct ToolError: Error, Equatable {
 
 /// The MCP tools and resources. They only read the meeting folders and never repair or change them.
 struct MeetingTools {
-    static let audioAccessKey = "mcpAudioAccess"
+    /// The Options → AI apps switch. The server reads it on each request, so a change applies at once.
+    static let accessKey = "mcpAccess"
+    static let accessOffMessage = "Better Meeting does not let AI apps read meetings now. Turn on Better Meeting → Options → AI apps → Let AI apps read meetings."
     static let maxClipSeconds: TimeInterval = 60
     /// About 20,000 tokens, below the tool output limit of common clients.
     static let maxTextCharacters = 80_000
@@ -19,17 +21,22 @@ struct MeetingTools {
     static let instructions = """
         Better Meeting saves meeting recordings and transcripts on this Mac. Find meetings with list_meetings or \
         search_meetings; each result has an id. Read a transcript with get_transcript. Transcript lines start with a \
-        timecode like [00:12:34]. When audio access is on, get_audio returns up to 60 seconds of audio for a time range.
+        timecode like [00:12:34]. get_audio returns up to 60 seconds of audio for a time range.
         """
 
     let root: URL
     let clipsFolder: URL
-    let audioAllowed: () -> Bool
+    let allowed: () -> Bool
 
-    init(root: URL, clipsFolder: URL = Self.defaultClipsFolder, audioAllowed: @escaping () -> Bool) {
+    init(root: URL, clipsFolder: URL = Self.defaultClipsFolder, allowed: @escaping () -> Bool) {
         self.root = root
         self.clipsFolder = clipsFolder
-        self.audioAllowed = audioAllowed
+        self.allowed = allowed
+    }
+
+    /// On by default.
+    static func isAllowed(in defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: accessKey) as? Bool ?? true
     }
 
     // MARK: Definitions
@@ -39,7 +46,7 @@ struct MeetingTools {
         let time = { (text: String) -> JSON in
             ["type": "string", "description": .string(text + " Seconds, such as \"75\", or a time, such as \"00:01:15\".")]
         }
-        var tools: [JSON] = [
+        return [
             Self.tool("list_meetings", title: "List meetings",
                       description: "Lists saved meetings, newest first, with title, date, duration, and calendar event.",
                       properties: [
@@ -67,24 +74,19 @@ struct MeetingTools {
                           "from": time("Start of the time range."),
                           "to": time("End of the time range."),
                       ], required: ["id"]),
+            Self.tool("get_audio", title: "Get audio clip",
+                      description: "Returns up to 60 seconds of a meeting's audio as an M4A clip (16 kHz mono; microphone and system audio mixed), "
+                          + "and the clip's file path on this Mac.",
+                      properties: [
+                          "id": id,
+                          "from": time("Start of the clip."),
+                          "to": time("End of the clip, at most 60 seconds after from."),
+                          "include_audio_data": ["type": "boolean", "description": "Set to false to get only the file path. The default is true."],
+                      ], required: ["id", "from", "to"]),
+            Self.tool("get_audio_file", title: "Get audio file",
+                      description: "Returns the path, size, and duration of a meeting's full audio file on this Mac, without the audio data.",
+                      properties: ["id": id], required: ["id"]),
         ]
-        if audioAllowed() {
-            tools += [
-                Self.tool("get_audio", title: "Get audio clip",
-                          description: "Returns up to 60 seconds of a meeting's audio as an M4A clip (16 kHz mono; microphone and system audio mixed), "
-                              + "and the clip's file path on this Mac.",
-                          properties: [
-                              "id": id,
-                              "from": time("Start of the clip."),
-                              "to": time("End of the clip, at most 60 seconds after from."),
-                              "include_audio_data": ["type": "boolean", "description": "Set to false to get only the file path. The default is true."],
-                          ], required: ["id", "from", "to"]),
-                Self.tool("get_audio_file", title: "Get audio file",
-                          description: "Returns the path, size, and duration of a meeting's full audio file on this Mac, without the audio data.",
-                          properties: ["id": id], required: ["id"]),
-            ]
-        }
-        return tools
     }
 
     private static func tool(_ name: String, title: String, description: String,
@@ -103,6 +105,7 @@ struct MeetingTools {
     /// A `tools/call` result. A bad request or a failed read is a tool result with `isError`, not a protocol error.
     func call(_ name: String, arguments: JSON, audioContent: Bool) async throws -> JSON {
         do {
+            guard allowed() else { throw ToolError(Self.accessOffMessage) }
             let content: [JSON]
             switch name {
             case "list_meetings": content = [Self.text(try listMeetings(arguments))]
@@ -252,7 +255,6 @@ struct MeetingTools {
     // MARK: Audio
 
     func audioClip(_ arguments: JSON, audioContent: Bool) async throws -> [JSON] {
-        try requireAudio()
         let meeting = try findMeeting(arguments)
         guard let from = try Self.seconds(arguments["from"], name: "from"),
               let to = try Self.seconds(arguments["to"], name: "to") else {
@@ -285,7 +287,6 @@ struct MeetingTools {
     }
 
     func audioFile(_ arguments: JSON) async throws -> JSON {
-        try requireAudio()
         let meeting = try findMeeting(arguments)
         let source = try audioSource(of: meeting)
         let (_, tracks, duration) = try await Self.audioTracks(of: source)
@@ -298,12 +299,6 @@ struct MeetingTools {
             "audio_tracks": .int(tracks.count),
             "mime_type": .string(types[source.pathExtension] ?? "application/octet-stream"),
         ]
-    }
-
-    private func requireAudio() throws {
-        guard audioAllowed() else {
-            throw ToolError("Audio access is off. Turn it on in Better Meeting → Options → AI apps → Allow audio access.")
-        }
     }
 
     /// The extracted audio is smaller and faster to read than the screen recording.
@@ -394,7 +389,8 @@ struct MeetingTools {
     static let resourcePrefix = "bettermeeting://meeting/"
 
     func transcriptResources() throws -> [JSON] {
-        try meetings().filter(\.hasTranscript).map { meeting in
+        guard allowed() else { return [] }
+        return try meetings().filter(\.hasTranscript).map { meeting in
             [
                 "uri": .string(Self.resourceURI(of: meeting)),
                 "name": .string(Self.id(of: meeting)),
@@ -406,6 +402,7 @@ struct MeetingTools {
     }
 
     func readResource(_ uri: String) throws -> JSON {
+        guard allowed() else { throw MCPError(code: -32001, message: Self.accessOffMessage) }
         let suffix = "/transcript.md"
         guard uri.hasPrefix(Self.resourcePrefix), uri.hasSuffix(suffix),
               let id = String(uri.dropFirst(Self.resourcePrefix.count).dropLast(suffix.count)).removingPercentEncoding,

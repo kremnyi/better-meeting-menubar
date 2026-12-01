@@ -40,7 +40,7 @@ struct CaptureOptionsView: View {
                 .disabled(model.processing.isProcessing)
             case .aiApps:
                 OptionsPageHeader(title: "AI apps") { page = .options }
-                AIAppsOptionsView(allowsAudio: $model.allowsAssistantAudio)
+                AIAppsOptionsView(allowed: $model.allowsAIApps)
             case .about:
                 OptionsPageHeader(title: "About", backTo: "App & updates") { page = .appSettings }
                 AboutView(version: version)

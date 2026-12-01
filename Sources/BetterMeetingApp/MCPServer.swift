@@ -144,27 +144,23 @@ final class MCPServer {
         ["jsonrpc": "2.0", "id": id, "error": ["code": .int(error.code), "message": .string(error.message)]]
     }
 
-    /// Serves one client until stdin closes. Arguments: `--root <folder>` reads another save folder,
-    /// `--allow-audio` turns on the audio tools without the app's setting.
+    /// Serves one client until stdin closes. `--root <folder>` reads another save folder.
     static func run(arguments: [String]) -> Never {
         var root: URL?
-        var allowsAudio = false
         var remaining = arguments[...]
         while let argument = remaining.popFirst() {
             switch argument {
             case "--root":
                 guard let path = remaining.popFirst() else { fail("--root needs a folder path.") }
                 root = URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true)
-            case "--allow-audio":
-                allowsAudio = true
             default:
-                fail("Unknown argument \(argument). Use: BetterMeeting mcp [--root <folder>] [--allow-audio]")
+                fail("Unknown argument \(argument). Use: BetterMeeting mcp [--root <folder>]")
             }
         }
         // A client that quits must not stop this process with SIGPIPE before stdin closes.
         signal(SIGPIPE, SIG_IGN)
         let tools = MeetingTools(root: root ?? AppModel.savedOutputRoot(in: .standard)) {
-            allowsAudio || UserDefaults.standard.bool(forKey: MeetingTools.audioAccessKey)
+            MeetingTools.isAllowed(in: .standard)
         }
         Task {
             try? await serve(FileHandle.standardInput.bytes, with: MCPServer(tools: tools)) {

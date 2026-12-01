@@ -168,7 +168,8 @@ Open **Options** in the bottom-left corner of the menu.
   recording suggestions.
 - **Advanced transcription**: engine, languages, model, vocabulary hints,
   decoding, speaker labels, and downloaded models.
-- **AI apps**: setup for the MCP server, and audio access for AI apps.
+- **AI apps**: a setup prompt for the MCP server, and a switch that lets AI apps
+  read meetings.
 - **App & updates**: launch at login, recording time in the menu bar, updates,
   beta releases, and **About Better Meeting**.
 
@@ -178,13 +179,15 @@ Better Meeting includes a local MCP server. It is the app's own binary started a
 `BetterMeeting mcp`. The AI app starts it when it needs it; the menu bar app does
 not have to run. The server reads your save folder and changes nothing in it.
 
-1. Open **Options → AI apps**.
-2. Click the button for your AI app to copy its setup:
-   - **Claude Code**: run the copied `claude mcp add` command in Terminal.
-   - **Claude app**: open Settings → Developer → Edit Config and add the copied
-     server to `mcpServers` in `claude_desktop_config.json`.
-   - **Codex app and Codex CLI**: add the copied lines to `~/.codex/config.toml`.
+1. Open **Options → AI apps** and click **Copy setup prompt**.
+2. Paste the prompt into Claude Code, Codex, or the Claude app's Code tab. The
+   AI app adds the server to its own settings. All of them use the same command:
+   the app's binary with the argument `mcp`.
 3. Restart the AI app.
+
+**Let AI apps read meetings** is on by default. When you turn it off, the server
+answers every tool and resource request with an error, at once and without a
+restart of the AI app. The switch includes audio.
 
 Tools:
 
@@ -199,14 +202,13 @@ Tools:
 
 Each `transcript.md` is also an MCP resource that you can attach in the AI app.
 
-The audio tools are off by default. Turn on **Allow audio access** to use them.
 Clips are saved in `~/Library/Caches/Better Meeting/MCP clips/`. Clips older than a
 day are deleted the next time a clip is made. Screen recordings keep microphone
 and system audio in one mixed track, so clips cannot separate them. Some AI models
 cannot listen to audio; with those, the AI app can still use the clip's file path
 with its own tools.
 
-If you moved the app, copy the setup again: it contains the app's path. When your
+If you moved the app, copy the setup prompt again: it contains the app's path. When your
 save folder is in Documents, macOS can ask the AI app for access to it.
 
 ## Saved meetings
