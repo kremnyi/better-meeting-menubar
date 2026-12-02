@@ -358,6 +358,30 @@ final class MCPServerTests: XCTestCase {
 
     /// The prompt goes to an AI app that runs its commands in a shell, so a path with quotes, a backslash and
     /// spaces must reach the server command as one argument.
+    /// Options → AI apps shows which app connected and which last read meetings. A request the switch refuses is not a read.
+    func testConnectionAndReadsAreLoggedForTheAIAppsPage() async throws {
+        let (log, suite, tempRoot) = try makeTempDefaults("MCPUseLog")
+        defer { removeTempDefaults(log, suite: suite, root: tempRoot) }
+        _ = try makeMeeting("Call", segments: [TranscriptSegment(start: 0, end: 1, text: "Hello", language: nil)])
+        var allowed = false
+        let server = MCPServer(tools: tools { allowed }, log: log)
+        _ = await server.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                 "params": ["protocolVersion": "2025-06-18", "clientInfo": ["name": "claude-code", "version": "2"]]])
+        XCTAssertEqual(AIAppUse.last(AIAppUse.connectedKey, in: log)?.app, "Claude Code")
+        let list: JSON = ["jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": ["name": "list_meetings"]]
+        _ = await server.handle(list)
+        XCTAssertNil(AIAppUse.last(AIAppUse.readKey, in: log), "A refused request is not a read")
+        XCTAssertEqual(AIAppsOptionsView.status(connected: AIAppUse.last(AIAppUse.connectedKey, in: log), read: nil, now: Date()),
+                       "Claude Code connected just now and has not read meetings yet.")
+
+        allowed = true
+        _ = await server.handle(list)
+        let read = try XCTUnwrap(AIAppUse.last(AIAppUse.readKey, in: log))
+        XCTAssertEqual(read.app, "Claude Code")
+        XCTAssertEqual(AIAppsOptionsView.status(connected: nil, read: read, now: read.date.addingTimeInterval(7_200)),
+                       "Claude Code last read your meetings 2 hours ago.")
+    }
+
     func testSetupPromptKeepsPathsWithQuotesAndSpaces() throws {
         let path = "/Applications/My \"Better\" Meeting\\.app/Contents/MacOS/BetterMeeting"
         let prompt = AIAppsOptionsView.setupPrompt(executable: path)

@@ -21,7 +21,10 @@ struct MeetingTools {
     static let instructions = """
         Better Meeting saves meeting recordings and transcripts on this Mac. Find meetings with list_meetings or \
         search_meetings; each result has an id. Read a transcript with get_transcript. Transcript lines start with a \
-        timecode like [00:12:34]. get_audio returns up to 60 seconds of audio for a time range.
+        timecode like [00:12:34]. get_audio returns up to 60 seconds of audio for a time range. \
+        In transcripts, You is the person who recorded the meeting. Speaker 1, Speaker 2, and so on are the other \
+        voices, numbered again in each meeting, so they are not names and do not match across meetings. A name in \
+        place of a label was typed in by the user.
         """
 
     let root: URL

@@ -151,7 +151,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private let defaults: UserDefaults
+    let defaults: UserDefaults
     let transcriber = LocalTranscriber()
     private let library = MeetingLibrary()
     private(set) var modelUnloadTask: Task<Void, Never>?

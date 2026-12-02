@@ -77,16 +77,57 @@ struct MCPError: Error, Equatable {
     static func invalidParams(_ message: String) -> MCPError { MCPError(code: -32602, message: message) }
 }
 
+/// The last AI app that connected to the server, and the last one that read meetings, for Options → AI apps.
+/// The server process writes them; the menu bar app reads them from the same defaults.
+struct AIAppUse: Equatable {
+    static let connectedKey = "mcpLastConnection"
+    static let readKey = "mcpLastRead"
+
+    let app: String
+    let date: Date
+
+    static func record(_ app: String, at date: Date = Date(), as key: String, in defaults: UserDefaults) {
+        defaults.set(["app": app, "date": date], forKey: key)
+    }
+
+    static func last(_ key: String, in defaults: UserDefaults) -> AIAppUse? {
+        guard let fields = defaults.dictionary(forKey: key), let app = fields["app"] as? String,
+              let date = fields["date"] as? Date else { return nil }
+        return AIAppUse(app: app, date: date)
+    }
+
+    /// The name the client gives in `initialize`, with common clients spelled as their apps.
+    static func name(of clientInfo: JSON?) -> String {
+        switch clientInfo?["title"]?.string ?? clientInfo?["name"]?.string ?? "" {
+        case "": "An AI app"
+        case "claude-code": "Claude Code"
+        case "codex-mcp-client": "Codex"
+        case "claude-ai": "Claude"
+        case let name: name
+        }
+    }
+}
+
 /// The MCP server: JSON-RPC 2.0, one message per line on stdin and stdout. It only reads the meeting folders.
 final class MCPServer {
     /// Newest first. Audio content in a tool result needs 2025-03-26 or newer.
     static let supportedVersions = ["2025-06-18", "2025-03-26", "2024-11-05"]
 
     let tools: MeetingTools
+    /// Where connections and reads are logged for Options → AI apps; nil keeps no log.
+    let log: UserDefaults?
     private(set) var protocolVersion = supportedVersions[0]
+    private var client = AIAppUse.name(of: nil)
 
-    init(tools: MeetingTools) {
+    init(tools: MeetingTools, log: UserDefaults? = nil) {
         self.tools = tools
+        self.log = log
+    }
+
+    /// Only a read the switch allows is logged, so the page never shows a refused request as a read.
+    private func logRead() {
+        guard let log, tools.allowed() else { return }
+        AIAppUse.record(client, as: AIAppUse.readKey, in: log)
     }
 
     /// The reply to one message, or nil for a notification or a response.
@@ -114,6 +155,8 @@ final class MCPServer {
         case "initialize":
             let requested = params["protocolVersion"]?.string ?? ""
             protocolVersion = Self.supportedVersions.contains(requested) ? requested : Self.supportedVersions[0]
+            client = AIAppUse.name(of: params["clientInfo"])
+            if let log { AIAppUse.record(client, as: AIAppUse.connectedKey, in: log) }
             let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
             return [
                 "protocolVersion": .string(protocolVersion),
@@ -127,6 +170,7 @@ final class MCPServer {
             return ["tools": .array(tools.definitions())]
         case "tools/call":
             guard let name = params["name"]?.string else { throw MCPError.invalidParams("Give the tool name.") }
+            logRead()
             return try await tools.call(name, arguments: params["arguments"] ?? [:], audioContent: protocolVersion >= "2025-03-26")
         case "resources/list":
             return ["resources": .array(try tools.transcriptResources())]
@@ -134,6 +178,7 @@ final class MCPServer {
             return ["resourceTemplates": []]
         case "resources/read":
             guard let uri = params["uri"]?.string else { throw MCPError.invalidParams("Give the resource URI.") }
+            logRead()
             return ["contents": [try tools.readResource(uri)]]
         default:
             throw MCPError(code: -32601, message: "Method not found: \(method)")
@@ -163,7 +208,7 @@ final class MCPServer {
             MeetingTools.isAllowed(in: .standard)
         }
         Task {
-            try? await serve(FileHandle.standardInput.bytes, with: MCPServer(tools: tools)) {
+            try? await serve(FileHandle.standardInput.bytes, with: MCPServer(tools: tools, log: .standard)) {
                 try FileHandle.standardOutput.write(contentsOf: $0)
             }
             exit(0)
