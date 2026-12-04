@@ -401,14 +401,17 @@ final class MCPServerTests: XCTestCase {
         }
     }
 
-    /// The switch is on for a new install and saves its change; the page wraps inside the fixed 360-point panel.
+    /// The switch is off for a new install and saves its change; the page wraps inside the fixed 360-point panel.
     @MainActor
     func testAIAppsPageKeepsThePanelWidth() throws {
         let (defaults, suite, tempRoot) = try makeTempDefaults("MCPOptions")
         defer { removeTempDefaults(defaults, suite: suite, root: tempRoot) }
         let model = makeModel(defaults)
-        XCTAssertTrue(model.allowsAIApps)
+        XCTAssertFalse(model.allowsAIApps)
+        XCTAssertFalse(MeetingTools.isAllowed(in: defaults))
+        model.allowsAIApps = true
         XCTAssertTrue(MeetingTools.isAllowed(in: defaults))
+        XCTAssertTrue(makeModel(defaults).allowsAIApps)
         model.allowsAIApps = false
         XCTAssertFalse(MeetingTools.isAllowed(in: defaults))
         XCTAssertFalse(makeModel(defaults).allowsAIApps)

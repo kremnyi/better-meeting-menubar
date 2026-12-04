@@ -41,9 +41,9 @@ struct MeetingTools {
         self.allowed = allowed
     }
 
-    /// On by default.
+    /// Off by default: the user turns it on in Options → AI apps.
     static func isAllowed(in defaults: UserDefaults) -> Bool {
-        defaults.object(forKey: accessKey) as? Bool ?? true
+        defaults.object(forKey: accessKey) as? Bool ?? false
     }
 
     // MARK: Definitions
