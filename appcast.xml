@@ -3,6 +3,16 @@
     <channel>
         <title>Better Meeting</title>
         <item>
+            <title>0.4.11</title>
+            <pubDate>Fri, 04 Dec 2026 16:35:29 +0100</pubDate>
+            <link>https://github.com/kremnyi/better-meeting-menubar/releases/tag/v0.4.11</link>
+            <sparkle:version>154</sparkle:version>
+            <sparkle:shortVersionString>0.4.11</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/kremnyi/better-meeting-menubar/releases/download/v0.4.11/Better-Meeting-0.4.11-arm64.zip" length="11267551" type="application/octet-stream" sparkle:edSignature="oXjRwqIqyXiix+ucJ9dWxzLzvzMKkicX2MJGeT9q0AITCIcHRUiETbcwwtz7xv29GVBUsWZrS8hTYtGUDlIDDw==" />
+        </item>
+        <item>
             <title>0.4.11b5</title>
             <pubDate>Wed, 02 Dec 2026 20:31:58 +0100</pubDate>
             <link>https://github.com/kremnyi/better-meeting-menubar/releases/tag/v0.4.11b5</link>
@@ -12,16 +22,6 @@
             <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
             <enclosure url="https://github.com/kremnyi/better-meeting-menubar/releases/download/v0.4.11b5/Better-Meeting-0.4.11b5-arm64.zip" length="11267552" type="application/octet-stream" sparkle:edSignature="yMmaM+4B+QQ2uv5uxgGztNpiY55Hyg4VvM01nPw9RNj/AGFAhC5+m9vUQuOuLR8pP0VCmTheW5YnQAGAPlycCA==" />
-        </item>
-        <item>
-            <title>0.4.10</title>
-            <pubDate>Mon, 30 Nov 2026 13:52:48 +0100</pubDate>
-            <link>https://github.com/kremnyi/better-meeting-menubar/releases/tag/v0.4.10</link>
-            <sparkle:version>148</sparkle:version>
-            <sparkle:shortVersionString>0.4.10</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://github.com/kremnyi/better-meeting-menubar/releases/download/v0.4.10/Better-Meeting-0.4.10-arm64.zip" length="11187814" type="application/octet-stream" sparkle:edSignature="L1+G4ZLf1XVzU1YEDPCfu3aqMHwQdjKRk8CryHioXruuWlitXaPZSKGedVVeN9hIqypiM26roE2Q4IH4rKLxAw==" />
         </item>
     </channel>
 </rss>
