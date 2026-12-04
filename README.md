@@ -186,8 +186,8 @@ Better Meeting includes a local MCP server. It is the app's own binary started a
 `BetterMeeting mcp`. The AI app starts it when it needs it; the menu bar app does
 not have to run. The server reads your save folder and changes nothing in it.
 
-1. Open **Options → AI apps**, turn on **Let AI apps read meetings**, and click
-   **Copy setup prompt**.
+1. Open **Options → AI apps**, click **Copy setup prompt**, and turn on
+   **Let AI apps read meetings**.
 2. Paste the prompt into Claude Code (also the Claude app's Code tab) or Codex.
    Each one adds the server only to its own settings. All of them use the same
    command: the app's binary with the argument `mcp`. Run Better Meeting from

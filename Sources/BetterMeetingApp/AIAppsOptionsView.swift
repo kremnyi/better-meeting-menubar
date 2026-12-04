@@ -47,19 +47,8 @@ struct AIAppsOptionsView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            Text("Claude and Codex can search and read your saved meetings, transcripts and audio through MCP.")
-                .wrappingCaption()
-            Toggle("Let AI apps read meetings", isOn: $allowed)
-                .setting(help: "When this is off, AI apps get an error for every request. A change applies at once.",
-                         caption: "This includes audio, which holds the voice of everyone in the meeting. The AI app sends what it reads to its own service; Better Meeting sends nothing itself.")
-            TimelineView(.periodic(from: .now, by: 30)) { context in
-                // The MCP server is another process; it writes these defaults, so they are read again on each tick.
-                Label(Self.status(connected: AIAppUse.last(AIAppUse.connectedKey, in: defaults),
-                                  read: AIAppUse.last(AIAppUse.readKey, in: defaults), now: context.date),
-                      systemImage: "clock")
-                    .wrappingCaption()
-            }
+        VStack(alignment: .leading, spacing: 14) {
+            // Setup comes first: it is the first step, and the switch below is what makes it work.
             VStack(alignment: .leading, spacing: 6) {
                 Button {
                     NSPasteboard.general.clearContents()
@@ -75,13 +64,22 @@ struct AIAppsOptionsView: View {
                     try? await Task.sleep(for: .seconds(2))
                     copied = false
                 }
-                Text("Paste it into Claude Code (also the Claude app's Code tab) or Codex. Each adds Better Meeting only for itself; restart it after.")
+                Text("Paste it into Claude Code or Codex, then restart that app.")
                     .wrappingCaption()
                 if let folder = Self.outsideApplications(executable: executable) {
-                    Label("Better Meeting runs from \(folder). Move it to Applications first: the AI app keeps this path.",
+                    Label("Move Better Meeting to Applications first. It now runs from \(folder), and the AI app keeps this path.",
                           systemImage: "exclamationmark.triangle")
                         .wrappingCaption()
                 }
+            }
+            Toggle("Let AI apps read meetings", isOn: $allowed)
+                .setting(help: "When this is off, AI apps get an error for every request. A change applies at once.",
+                         caption: "Includes meeting audio. The AI app sends what it reads to its own service.")
+            TimelineView(.periodic(from: .now, by: 30)) { context in
+                // The MCP server is another process; it writes these defaults, so they are read again on each tick.
+                Text(Self.status(connected: AIAppUse.last(AIAppUse.connectedKey, in: defaults),
+                                 read: AIAppUse.last(AIAppUse.readKey, in: defaults), now: context.date))
+                    .wrappingCaption()
             }
         }
     }
