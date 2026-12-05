@@ -1,0 +1,27 @@
+# 4ceb61f, 38ad2c9, c012f7c: a cancel reached the job queued after the cancelled one.
+# expect: QueueModelCheckTests
+diff --git a/Sources/BetterMeetingApp/JobSchedule.swift b/Sources/BetterMeetingApp/JobSchedule.swift
+index 7a8dbed..e3740ef 100644
+--- a/Sources/BetterMeetingApp/JobSchedule.swift
++++ b/Sources/BetterMeetingApp/JobSchedule.swift
+@@ -42,7 +42,7 @@ struct JobSchedule<Job: ScheduledJob> {
+     }
+ 
+     mutating func takeNext() -> Job? {
+-        precondition(current == nil && !cancelRequested)
++        precondition(current == nil)
+         current = pending.isEmpty ? nil : pending.removeFirst()
+         return current
+     }
+@@ -54,10 +54,7 @@ struct JobSchedule<Job: ScheduledJob> {
+     /// `processed` is the job's own result: a recording whose export the user cancelled still saved its transcript.
+     mutating func finish(processed: Bool) -> Ending {
+         guard let job = current else { preconditionFailure("No job is running") }
+-        defer {
+-            current = nil
+-            cancelRequested = false
+-        }
++        defer { current = nil }
+         guard job.isBatchItem else {
+             return Ending(outcome: processed ? .succeeded : cancelRequested ? .cancelled : .failed, batch: nil)
+         }

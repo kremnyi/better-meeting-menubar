@@ -32,6 +32,8 @@ jobs:
         run: |
           swift test
           xcrun swift scripts/test-update-signature.swift
+      - name: Check that the tests catch past bugs
+        run: scripts/check-past-bugs.sh
       # This step also runs after a test failure, so one run reports both results.
       - name: Build the app bundle
         if: ${{ !cancelled() }}

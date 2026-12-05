@@ -1,0 +1,15 @@
+# 24bf5c7: Wait and quit quit after a failed job when more jobs followed it.
+# expect: QueueModelCheckTests|testRecordingQueuedBehindAFailedJobStillRuns
+diff --git a/Sources/BetterMeetingApp/JobSchedule.swift b/Sources/BetterMeetingApp/JobSchedule.swift
+index 7a8dbed..ca795df 100644
+--- a/Sources/BetterMeetingApp/JobSchedule.swift
++++ b/Sources/BetterMeetingApp/JobSchedule.swift
+@@ -18,7 +18,7 @@ struct JobSchedule<Job: ScheduledJob> {
+         /// Set when this job ends its batch.
+         let batch: BatchReport?
+         /// A failed or cancelled job drops a pending Wait and quit, even when a later job succeeds.
+-        var keepsAppOpen: Bool { outcome != .succeeded }
++        var keepsAppOpen: Bool { outcome == .cancelled }
+     }
+ 
+     private(set) var pending: [Job] = []

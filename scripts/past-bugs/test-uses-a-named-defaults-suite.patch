@@ -1,0 +1,15 @@
+# ed2d85f, 38ad2c9: tests wrote to ~/Library/Preferences and ~/Documents/Better Meetings.
+# expect: testTestsUseTempDefaultsAndStoppedModels
+diff --git a/Tests/BetterMeetingTests/MeetingActionTests.swift b/Tests/BetterMeetingTests/MeetingActionTests.swift
+index 3e2eaff..cb88e38 100644
+--- a/Tests/BetterMeetingTests/MeetingActionTests.swift
++++ b/Tests/BetterMeetingTests/MeetingActionTests.swift
+@@ -2,6 +2,8 @@ import AppKit
+ import SwiftUI
+ import UserNotifications
+ import XCTest
++
++private let sharedDefaults = UserDefaults(suiteName: "BetterMeetingTests")
+ @testable import BetterMeetingApp
+ 
+ @MainActor

@@ -1,0 +1,15 @@
+# 24bf5c7, efb76de: a failed or cancelled job dropped the recordings queued behind it.
+# expect: QueueModelCheckTests|testRecordingStoppedDuringACancelledBatchRunsAsItsOwnJob
+diff --git a/Sources/BetterMeetingApp/JobSchedule.swift b/Sources/BetterMeetingApp/JobSchedule.swift
+index 7a8dbed..0ff6497 100644
+--- a/Sources/BetterMeetingApp/JobSchedule.swift
++++ b/Sources/BetterMeetingApp/JobSchedule.swift
+@@ -66,7 +66,7 @@ struct JobSchedule<Job: ScheduledJob> {
+         guard outcome != .succeeded || !pending.contains(where: \.isBatchItem) else {
+             return Ending(outcome: outcome, batch: nil)
+         }
+-        pending.removeAll(where: \.isBatchItem)
++        pending.removeAll()
+         let report = BatchReport(completed: batchCompleted, total: batchTotal, cancelled: outcome == .cancelled)
+         batchTotal = 0
+         batchCompleted = 0

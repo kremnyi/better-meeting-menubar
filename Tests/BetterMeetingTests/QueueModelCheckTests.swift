@@ -198,6 +198,6 @@ final class QueueModelCheckTests: XCTestCase {
             }
         }
         XCTAssertEqual(failures, [])
-        XCTAssertGreaterThan(seen.count, 1_000, "The bounds explore too few states to mean anything")
+        if failures.isEmpty { XCTAssertGreaterThan(seen.count, 10_000, "The bounds explore too few states to mean anything") }
     }
 }
