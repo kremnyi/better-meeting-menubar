@@ -55,9 +55,7 @@ final class ProcessingQueue: ObservableObject {
     @Published private(set) var title = ""
     @Published private(set) var folder: URL?
     @Published private var schedule = JobSchedule<QueuedJob>()
-    /// Runs until the queue is empty; await it to wait for every queued job.
     private(set) var task: Task<Void, Never>?
-    /// The running job's own task, so a cancel cannot reach the jobs queued after it.
     private var jobTask: Task<Bool, Never>?
     private var failedOptions: (folder: URL, options: TranscriptionOptions)?
     var trash = FileManager.moveToTrash
@@ -74,7 +72,6 @@ final class ProcessingQueue: ObservableObject {
     var canCancel: Bool { isProcessing && phase != .finalizingRecording && phase != .writingFiles && !cancelling }
     var isExportingBundle: Bool { phase == .extractingScreens || phase == .exportingBundle }
 
-    /// The options of the last job that failed in this folder; a capture or recording-file failure never ran one.
     func retryOptions(for folder: URL) -> TranscriptionOptions? {
         guard let failedOptions, failedOptions.folder.standardizedFileURL == folder.standardizedFileURL else { return nil }
         return failedOptions.options
@@ -120,7 +117,6 @@ final class ProcessingQueue: ObservableObject {
         jobTask?.cancel()
     }
 
-    /// Takes the first job at once, so a cancel made before the queue's task runs still reaches it.
     private func startIfIdle() {
         guard task == nil, let first = schedule.takeNext() else { return }
         task = Task { [model] in await model.processing.runQueue(from: first) }
@@ -159,7 +155,6 @@ final class ProcessingQueue: ObservableObject {
         case .recording(let run):
             folder = run.folder
             title = run.title
-            // Replace the previous job's step while this capture's file finishes.
             if run.stopTask != nil { setPhase(.finalizingRecording) }
             do { try await run.stopTask?.value } catch { return false }
             return await finishRecording(run)

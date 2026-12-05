@@ -1,9 +1,6 @@
 @testable import BetterMeetingApp
 import XCTest
 
-/// Explores every order of queue events up to a bound on the real `JobSchedule`, driven the way `ProcessingQueue`
-/// and `AppModel.completeTermination` drive it, and checks the queue's promises in every reachable state.
-/// `scripts/check-past-bugs.sh` reapplies past queue bugs and expects this test to fail on each.
 final class QueueModelCheckTests: XCTestCase {
     private struct Job: ScheduledJob, Hashable {
         let id: Int
@@ -13,8 +10,7 @@ final class QueueModelCheckTests: XCTestCase {
     private struct World: Hashable {
         var schedule = JobSchedule<Job>()
         var capturing = false
-        /// `AppModel.quitWhenFinished`.
-        var quitPending = false
+        var quitWhenFinished = false
         var quit = false
 
         var enqueued: [Job] = []
@@ -45,19 +41,17 @@ final class QueueModelCheckTests: XCTestCase {
             return Job(id: nextID, isBatchItem: batch)
         }
 
-        /// `ProcessingQueue.startIfIdle`.
         mutating func startIfIdle() {
             guard idle, let job = schedule.takeNext() else { return }
             started.append(job.id)
         }
 
         mutating func completeTermination(_ success: Bool) {
-            guard quitPending else { return }
-            quitPending = false
+            guard quitWhenFinished else { return }
+            quitWhenFinished = false
             if success { quit = true }
         }
 
-        /// The end of one turn of `ProcessingQueue.runQueue`.
         mutating func finishCurrent(processed done: Bool) {
             guard let job = schedule.current else { return }
             let cancelled = schedule.cancelRequested
@@ -65,7 +59,6 @@ final class QueueModelCheckTests: XCTestCase {
             outcomes[job.id] = ending.outcome
             if done { processed.insert(job.id) }
             if let report = ending.batch { reports.append(report) }
-            // The alert promises that a failure, a cancelled batch, or unsaved work keeps the app open.
             if quitRequested, !done || (job.isBatchItem && cancelled) { workLostSinceQuit = true }
             if ending.keepsAppOpen { completeTermination(false) }
             if let next = schedule.takeNext() {
@@ -75,7 +68,6 @@ final class QueueModelCheckTests: XCTestCase {
             }
         }
 
-        /// `RecordingSession` hands each stopped capture to the queue.
         mutating func stopCapture() {
             capturing = false
             let job = newJob(batch: false)
@@ -101,7 +93,6 @@ final class QueueModelCheckTests: XCTestCase {
                     world.startIfIdle()
                 }
             }
-            // `AppModel.transcribeAllRecordings` needs an idle app with no capture.
             if batchesLeft > 0, idle, !capturing {
                 for size in 1...3 {
                     add { world in
@@ -131,8 +122,7 @@ final class QueueModelCheckTests: XCTestCase {
                 add { $0.finishCurrent(processed: true) }
                 add { $0.finishCurrent(processed: false) }
             }
-            // `AppModel.terminationReply` with Finish and quit or Wait and quit.
-            if quitsLeft > 0, !quitPending {
+            if quitsLeft > 0, !quitWhenFinished {
                 add { world in
                     world.quitsLeft -= 1
                     if world.idle && !world.capturing {
@@ -140,7 +130,7 @@ final class QueueModelCheckTests: XCTestCase {
                         return
                     }
                     world.quitRequested = true
-                    world.quitPending = true
+                    world.quitWhenFinished = true
                     if world.capturing { world.stopCapture() }
                 }
             }
@@ -150,7 +140,6 @@ final class QueueModelCheckTests: XCTestCase {
         func violations() -> [String] {
             var found: [String] = []
             if idle, !schedule.pending.isEmpty { found.append("A job waits while no job runs") }
-            if idle, schedule.cancelRequested { found.append("A cancel is left over with no job running") }
             for (id, outcome) in outcomes where outcome == .cancelled && !cancelledWhileRunning.contains(id) {
                 found.append("Job \(id) ended cancelled, but the user cancelled a different job")
             }

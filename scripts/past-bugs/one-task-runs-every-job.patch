@@ -1,0 +1,27 @@
+# 4ceb61f, 38ad2c9, c012f7c: one task ran every queued job, so a cancel reached the job after the cancelled one.
+# expect: testCancellingAnExportDoesNotCancelTheNextQueuedRecording|testRecordingStoppedDuringACancelledBatchRunsAsItsOwnJob
+diff --git a/Sources/BetterMeetingApp/ProcessingQueue.swift b/Sources/BetterMeetingApp/ProcessingQueue.swift
+index cd24307..8e123a6 100644
+--- a/Sources/BetterMeetingApp/ProcessingQueue.swift
++++ b/Sources/BetterMeetingApp/ProcessingQueue.swift
+@@ -114,7 +114,7 @@ final class ProcessingQueue: ObservableObject {
+         guard canCancel else { return }
+         schedule.requestCancel()
+         statusText = isExportingBundle ? "Cancelling export…" : "Cancelling transcription…"
+-        jobTask?.cancel()
++        task?.cancel()
+     }
+ 
+     private func startIfIdle() {
+@@ -125,10 +125,7 @@ final class ProcessingQueue: ObservableObject {
+     private func runQueue(from first: QueuedJob) async {
+         var job = first
+         while true {
+-            let work = Task { await self.run(job) }
+-            jobTask = work
+-            if schedule.cancelRequested { work.cancel() }
+-            let processed = await work.value
++            let processed = await run(job)
+             jobTask = nil
+             let wasCancelling = cancelling
+             jobEnded(schedule.finish(processed: processed))

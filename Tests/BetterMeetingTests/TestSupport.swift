@@ -154,7 +154,6 @@ func cacheEnglishTranscript(in folder: URL, settings: SpeechSettings, text: Stri
     }
 }
 
-/// Waits up to five seconds for a condition that a running queue job makes true.
 @MainActor
 func waitUntil(_ condition: () -> Bool) async {
     for _ in 0..<500 where !condition() { try? await Task.sleep(for: .milliseconds(10)) }

@@ -1,0 +1,20 @@
+# d527cb8: a cancel made before the queue's task ran must still stop the first job.
+# expect: testCancellationStopsBeforeNextMeetingAndKeepsFiles
+diff --git a/Sources/BetterMeetingApp/ProcessingQueue.swift b/Sources/BetterMeetingApp/ProcessingQueue.swift
+index cd24307..f9e4401 100644
+--- a/Sources/BetterMeetingApp/ProcessingQueue.swift
++++ b/Sources/BetterMeetingApp/ProcessingQueue.swift
+@@ -118,8 +118,11 @@ final class ProcessingQueue: ObservableObject {
+     }
+ 
+     private func startIfIdle() {
+-        guard task == nil, let first = schedule.takeNext() else { return }
+-        task = Task { [model] in await model.processing.runQueue(from: first) }
++        guard task == nil else { return }
++        task = Task { [model] in
++            guard let first = model.processing.schedule.takeNext() else { return }
++            await model.processing.runQueue(from: first)
++        }
+     }
+ 
+     private func runQueue(from first: QueuedJob) async {
