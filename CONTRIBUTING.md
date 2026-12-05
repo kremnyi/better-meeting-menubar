@@ -10,6 +10,24 @@ BETTER_MEETING_SIGNING_IDENTITY="Better Meeting Release Signing" \
     ./scripts/build-app.sh
 ```
 
+## Optional checks
+
+These checks use real models and disposable local audio. Each one skips unless its variable is set:
+
+```bash
+BETTER_MEETING_MODEL_CHECK=prepare swift test --filter testModelPreparationAcrossColdLaunches
+BETTER_MEETING_MODEL_CHECK=offline swift test --filter testModelPreparationAcrossColdLaunches
+BETTER_MEETING_TRANSCRIPTION_CHECK=/path/to/mixed.wav swift test --filter testRealMultilingualRecording
+BETTER_MEETING_MODEL_SWITCH_CHECK=/path/to/pricing.wav swift test --filter testActualModelSwitching
+BETTER_MEETING_SPEAKER_CHECK=/path/to/speech.wav swift test --filter testRealSpeakerDetection
+BETTER_MEETING_ENGINE_CHECK=/path/to/meeting.wav swift test --filter testCompareEnginesOnRealAudio
+```
+
+The engine check needs `/path/to/meeting.wav.expected.json`: a list of
+`{"start": 0, "end": 5, "phrases": ["план запуску"]}` windows in seconds. An empty
+`phrases` list marks silence. Keep silent windows away from speech boundaries,
+because segment times can cross them.
+
 ## Publish a release
 
 This repository is also the `kremnyi/better-meeting` Homebrew tap.

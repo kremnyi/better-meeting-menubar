@@ -30,13 +30,13 @@ final class RepositoryRulesTests: XCTestCase {
         let networkUses = [
             "URLSession", "URLRequest", "NWConnection", "NWListener", "NWBrowser", "NWPathMonitor", "import Network",
             "WebSocket", "CFStream", "getStreamsToHost", "http://", "https://",
-            "WhisperKit.download(", "AsrModels.download(", "PyannoteConfig(",
+            "WhisperKit.download(", "AsrModels.download(", "AsrModels.downloadAndLoad(", "PyannoteConfig(",
         ]
         let allowed: [String: Set<String>] = [
             "AppUpdater.swift": ["import Network", "NWPathMonitor", "URLRequest", "https://"],
             "AboutView.swift": ["https://"],
             "UpdateOptionsView.swift": ["https://"],
-            "LocalTranscriber.swift": ["WhisperKit.download(", "AsrModels.download(", "PyannoteConfig("],
+            "LocalTranscriber.swift": ["WhisperKit.download(", "AsrModels.download(", "AsrModels.downloadAndLoad(", "PyannoteConfig("],
         ]
         var found: [String] = []
         for path in try files(in: "Sources/BetterMeetingApp", withExtension: "swift") {
@@ -55,7 +55,7 @@ final class RepositoryRulesTests: XCTestCase {
         let forbidden = [
             "EKSpan", "span:", "saveCalendar(", "removeCalendar(", ".commit()", "saveReminder(", "removeReminder(",
             "EKEvent(eventStore:", "EKCalendar(for:", "requestWriteOnlyAccessToEvents", "requestFullAccessToReminders",
-            "ASWebAuthenticationSession", "OAuth", "webcal:",
+            "ASWebAuthenticationSession", "OAuth",
         ]
         let prompts: [String: String] = [
             "requestFullAccessToEvents": "CalendarIntegration.swift",
@@ -64,8 +64,11 @@ final class RepositoryRulesTests: XCTestCase {
         var found: [String] = []
         for path in try files(in: "Sources/BetterMeetingApp", withExtension: "swift") {
             let name = (path as NSString).lastPathComponent
-            let code = String(SwiftSource.blankingComments(try read(path)))
+            let source = try read(path)
+            // Words in UI text are fine, but a subscription URL lives in a string literal.
+            let code = String(SwiftSource.blankingCommentsAndStrings(source))
             found += forbidden.filter(code.contains).map { "\(name): \($0)" }
+            if String(SwiftSource.blankingComments(source)).contains("webcal:") { found.append("\(name): webcal:") }
             found += prompts.filter { code.contains($0.key) && $0.value != name }.map { "\(name): \($0.key)" }
         }
         XCTAssertEqual(found.sorted(), [], "Calendar access stays read-only, and only the Allow calendar access button asks for it.")
@@ -178,7 +181,6 @@ final class RepositoryRulesTests: XCTestCase {
     /// always has a higher build number, so Sparkle moves beta users on to the series-ending stable release.
     func testReleaseVersionsAndBuildNumbersOnlyMoveForward() throws {
         func rank(_ version: String) -> [Int] {
-            XCTAssertEqual(matches(of: #"^(\d+\.\d+\.\d+(b\d+)?)$"#, in: version), [version], "\(version) is not N.N.N or N.N.NbK")
             let parts = version.split(separator: "b")
             return parts[0].split(separator: ".").compactMap { Int($0) } + [parts.count > 1 ? Int(parts[1]) ?? 0 : Int.max]
         }
@@ -198,6 +200,9 @@ final class RepositoryRulesTests: XCTestCase {
             from: Data(contentsOf: Self.root.appendingPathComponent("App/Info.plist")), format: nil) as? [String: Any])
         builds.append((try XCTUnwrap(plist["CFBundleShortVersionString"] as? String),
                        try XCTUnwrap((plist["CFBundleVersion"] as? String).flatMap { Int($0) })))
+        for version in Set([stable, beta] + builds.map(\.0)) {
+            XCTAssertEqual(matches(of: #"^(\d+\.\d+\.\d+(b\d+)?)$"#, in: version), [version], "\(version) is not N.N.N or N.N.NbK")
+        }
         for a in builds {
             for b in builds where rank(b.0).lexicographicallyPrecedes(rank(a.0)) {
                 XCTAssertGreaterThan(a.1, b.1, "\(a.0) needs a higher build number than \(b.0)")
@@ -275,6 +280,7 @@ final class RepositoryRulesTests: XCTestCase {
 /// words inside them neither count nor match.
 enum SwiftSource {
     static func blankingComments(_ text: String) -> [Character] { blank(text, strings: false) }
+    static func blankingCommentsAndStrings(_ text: String) -> [Character] { blank(text, strings: true) }
 
     /// Names written as calls, such as `check` in `check(value)`.
     static func calledNames(in body: String) -> [String] {
