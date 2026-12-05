@@ -294,7 +294,7 @@ Uninstalling never deletes saved meetings.
 
 ## Build from source
 
-Source builds require Xcode 16 or newer. Build with `./scripts/build-app.sh` and test with
+Source builds require Xcode 26 or newer (Swift 6.2). Install `oxipng` (`brew install oxipng`) to get the smaller app icon. Build with `./scripts/build-app.sh` and test with
 `swift test`. [CONTRIBUTING.md](CONTRIBUTING.md) covers signing and releases.
 
 ## Project origin and license

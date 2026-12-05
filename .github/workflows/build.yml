@@ -17,6 +17,9 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
+      # Package.swift needs Swift 6.2 for the FluidAudio trait opt-out; the image's default Xcode can be older.
+      - name: Select Xcode 26
+        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
       - name: Cache SwiftPM dependencies
         uses: actions/cache@v6
         with:
