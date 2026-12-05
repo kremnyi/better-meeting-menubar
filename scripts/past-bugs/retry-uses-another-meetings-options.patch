@@ -1,0 +1,15 @@
+# 24bf5c7, 8005b09, 35d9423: Retry reused the options of a job that failed in another meeting.
+# expect: testRecordingFileThatNeverFinishesFailsOnlyThatMeeting
+diff --git a/Sources/BetterMeetingApp/ProcessingQueue.swift b/Sources/BetterMeetingApp/ProcessingQueue.swift
+index b84b774..7c09606 100644
+--- a/Sources/BetterMeetingApp/ProcessingQueue.swift
++++ b/Sources/BetterMeetingApp/ProcessingQueue.swift
+@@ -76,7 +76,7 @@ final class ProcessingQueue: ObservableObject {
+ 
+     /// The options of the last job that failed in this folder; a capture or recording-file failure never ran one.
+     func retryOptions(for folder: URL) -> TranscriptionOptions? {
+-        guard let failedOptions, failedOptions.folder.standardizedFileURL == folder.standardizedFileURL else { return nil }
++        guard let failedOptions else { return nil }
+         return failedOptions.options
+     }
+ 
