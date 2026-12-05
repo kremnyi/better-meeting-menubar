@@ -104,6 +104,21 @@ final class RepositoryRulesTests: XCTestCase {
         XCTAssertEqual(silent, [], "These tests check nothing")
     }
 
+    /// Tests once wrote to ~/Documents/Better Meetings (38ad2c9), left a plist per run in ~/Library/Preferences (ed2d85f),
+    /// and left model timers running after they ended (274b3ae). Only TestSupport.swift may make models and defaults.
+    func testTestsUseTempDefaultsAndStoppedModels() throws {
+        let fixes = [
+            "AppModel(": "makeModel(_:)", "UserDefaults(suiteName:": "makeTempDefaults(_:)", "UserDefaults.standard": "makeTempDefaults(_:)",
+            ".documentDirectory": "makeTempRoot(_:)", "homeDirectoryForCurrentUser": "makeTempRoot(_:)", "NSHomeDirectory(": "makeTempRoot(_:)",
+        ]
+        var found: [String] = []
+        for path in try files(in: "Tests/BetterMeetingTests", withExtension: "swift") where !path.hasSuffix("/TestSupport.swift") {
+            let code = String(SwiftSource.blankingCommentsAndStrings(try read(path)))
+            found += fixes.filter { code.contains($0.key) }.map { "\((path as NSString).lastPathComponent): use \($0.value), not \($0.key)" }
+        }
+        XCTAssertEqual(found.sorted(), [], "Tests must not touch the user's meetings, preferences or running timers")
+    }
+
     // MARK: Website
 
     /// The landing page loads nothing from other hosts: no web fonts, scripts, styles, icons, or analytics.

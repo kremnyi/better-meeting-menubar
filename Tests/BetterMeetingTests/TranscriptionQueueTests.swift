@@ -96,8 +96,8 @@ final class TranscriptionQueueTests: XCTestCase {
         // The unreadable file fails the retry too, and the failed job records the options it ran with.
         model.retryFailedTranscription()
         await model.processing.task?.value
-        let retried = try XCTUnwrap(model.processing.lastOptions)
-        XCTAssertEqual(retried.folder.standardizedFileURL, folder.standardizedFileURL)
+        let retried = try XCTUnwrap(model.processing.retryOptions(for: folder))
+        XCTAssertNil(model.processing.retryOptions(for: earlier), "Only the last failed job's folder has options to reuse")
         XCTAssertEqual(retried.languages, ["en"], "Retry must not use the earlier meeting's languages")
         XCTAssertEqual(retried.hints, "", "Retry must not use the earlier meeting's vocabulary")
         XCTAssertEqual(retried.settings.speakerLabels, true, "Retry must not use the earlier meeting's settings")
@@ -344,8 +344,7 @@ final class TranscriptionQueueTests: XCTestCase {
         model.processing.enqueue(ProcessingRun(folder: queued, recordedAt: date, title: "Budget review", titleWasProvided: true,
                                     replacing: nil, languages: ["en"], hints: "", settings: settings,
                                     stopTask: Task<Void, Error> { for await _ in stopped {} }, folderTitle: "Untitled"))
-        await model.processing.task?.value
-        for _ in 0..<100 where model.processing.folder != queued { await Task.yield() }
+        await waitUntil { model.processing.folder == queued }
         XCTAssertEqual(model.processing.folder, queued, "The recording behind the failed job must still run")
         XCTAssertEqual(model.processing.title, "Budget review", "The menu must not show the failed job's title while capture stops")
         XCTAssertEqual(model.processing.phase, .finalizingRecording, "The menu must not show the failed job's step while capture stops")
@@ -385,8 +384,8 @@ final class TranscriptionQueueTests: XCTestCase {
 
             model.cancelTranscription()
             try XCTUnwrap(release).resume(returning: true)
-            await batch.value
-            let queue = try XCTUnwrap(model.processing.task, "The stopped recording still runs after the batch is cancelled")
+            await waitUntil { model.processing.folder == recording }
+            XCTAssertEqual(model.processing.folder, recording, "The stopped recording still runs after the batch is cancelled")
             XCTAssertFalse(model.processing.cancelling, "The batch's cancellation must not carry over to the next job")
             for _ in 0..<100 where model.processing.phase != .finalizingRecording { await Task.yield() }
             XCTAssertEqual(model.processing.phase, .finalizingRecording)
@@ -395,7 +394,7 @@ final class TranscriptionQueueTests: XCTestCase {
 
             for _ in 0..<100 where finishStop == nil { await Task.yield() }
             try XCTUnwrap(finishStop).resume()
-            await queue.value
+            await batch.value
             XCTAssertEqual(model.state, .idle)
             XCTAssertFalse(model.processing.isProcessing)
             XCTAssertEqual(model.completedFolder, recording)
