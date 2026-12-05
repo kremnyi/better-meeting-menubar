@@ -367,6 +367,8 @@ final class TranscriptionQueueTests: XCTestCase {
 
     func testRecordingStoppedDuringACancelledBatchRunsAsItsOwnJob() async throws {
         try await withMeetings { model in
+            // The stopped recording has no media; do not wait the real 300 s for ScreenCaptureKit to write it.
+            model.processing.readableTimeout = { _ in .zero }
             let batchFolder = try XCTUnwrap(model.unfinishedRecordings.first).folderURL
             var release: CheckedContinuation<Bool, Never>?
             model.transcribeAllRecordings { _ in await withCheckedContinuation { release = $0 } }

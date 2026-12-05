@@ -51,6 +51,7 @@ final class ProcessingQueue: ObservableObject {
     /// The options of the last failed job, with its folder as it was when the job failed.
     private(set) var lastOptions: (folder: URL, languages: [String], hints: String, settings: SpeechSettings)?
     var trash = FileManager.moveToTrash
+    var readableTimeout = AudioExtractor.readableTimeout(recorded:)
     unowned let model: AppModel
 
     init(model: AppModel) { self.model = model }
@@ -367,7 +368,7 @@ final class ProcessingQueue: ObservableObject {
         if needsAudio, run.folderTitle != nil {
             setPhase(.finalizingRecording)
             try await AudioExtractor.waitUntilReadable(
-                recordingURL, timeout: AudioExtractor.readableTimeout(recorded: run.captureLength))
+                recordingURL, timeout: readableTimeout(run.captureLength))
         }
         setPhase(.preparingAudio, fraction: 0)
         guard needsAudio else { return (MeetingAudio(url: audioURL), try Self.audioDuration(audioURL), nil) }
