@@ -15,7 +15,13 @@ for patch in "${patches[@]}"; do
         continue
     fi
     expected=$(sed -n 's/^# expect: //p' "$patch")
+    if [ -z "$expected" ]; then
+        echo "FAIL $patch has no # expect: line, so no test checks it"
+        missed=1
+        continue
+    fi
     git apply "$patch"
+    trap 'git apply -R "$patch"' EXIT
     IFS='|' read -ra tests <<< "$expected"
     for test in "${tests[@]}"; do
         output=$(swift test --filter "$test" 2>&1)
@@ -28,6 +34,7 @@ for patch in "${patches[@]}"; do
         fi
     done
     git apply -R "$patch"
+    trap - EXIT
 done
 
 exit $missed
