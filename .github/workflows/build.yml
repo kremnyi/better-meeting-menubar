@@ -15,6 +15,7 @@ concurrency:
 jobs:
   check:
     runs-on: macos-15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       # Package.swift needs Swift 6.2 for the FluidAudio trait opt-out; the image's default Xcode can be older, and build-app.sh keeps a DEVELOPER_DIR that is already set.
