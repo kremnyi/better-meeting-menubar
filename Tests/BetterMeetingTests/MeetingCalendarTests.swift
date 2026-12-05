@@ -252,7 +252,7 @@ final class MeetingCalendarTests: XCTestCase {
         _ = NSApplication.shared
         let (defaults, suite, root) = try makeTempDefaults("StartFromEvent")
         defer { removeTempDefaults(defaults, suite: suite, root: root) }
-        let event = try calendarEventFixture(id: "started-from-this")
+        let event = try calendarEventFixture(id: "started-from-this", date: Date().addingTimeInterval(-1200))
         let reader = CalendarReaderFixture()
         reader.authorizationStatus = .fullAccess
         reader.events = [event]
@@ -266,7 +266,38 @@ final class MeetingCalendarTests: XCTestCase {
         model.startRecording(calendarEvent: event)
         try await waitForStart(of: model)
         XCTAssertEqual(model.state, .recording)
-        XCTAssertEqual(try savedOccurrenceID(in: try XCTUnwrap(model.recording.activeFolder)), "started-from-this")
+        let folder = try XCTUnwrap(model.recording.activeFolder)
+        XCTAssertEqual(try savedOccurrenceID(in: folder), "started-from-this")
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let saved = try decoder.decode(MeetingManifest.self, from: Data(contentsOf: folder.appendingPathComponent("metadata.json")))
+        XCTAssertLessThan(abs(saved.recordedAt.timeIntervalSinceNow), 60, "The recording keeps its own start time, not the scheduled one")
+        model.recording.stopTimer()
+    }
+
+    @MainActor
+    func testManualRecordingDoesNotReadTheCalendar() async throws {
+        _ = NSApplication.shared
+        let (defaults, suite, root) = try makeTempDefaults("ManualStart")
+        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let reader = CalendarReaderFixture()
+        reader.authorizationStatus = .fullAccess
+        reader.events = [try calendarEventFixture(date: Date().addingTimeInterval(120))]
+        let model = makeModel(defaults)
+        model.setOutputFolder(root)
+        model.calendar = CalendarIntegration(defaults: defaults, reader: reader, reminders: CalendarReminders(center: ReminderCenterFixture()))
+        model.calendar.setEnabled(true)
+        model.calendar.select("fixture-calendar", enabled: true)
+        await model.calendar.refresh()
+        let loads = reader.loads
+        model.recording.requestCapturePermissions = {}
+        model.recording.startCapture = { _, _ in }
+        model.startRecording()
+        try await waitForStart(of: model)
+        let folder = try XCTUnwrap(model.recording.activeFolder)
+        XCTAssertEqual(reader.loads, loads, "A manual recording must not read the calendar")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("calendar.json").path),
+                       "Only a recording started from a meeting saves calendar data")
         model.recording.stopTimer()
     }
 
@@ -381,6 +412,7 @@ final class MeetingCalendarTests: XCTestCase {
             try invalid.write(to: url, atomically: true, encoding: .utf8)
             XCTAssertTrue(MeetingCalendar.searchFields(in: root).isEmpty)
             XCTAssertTrue(MeetingLibrary().search([item], query: "Portfolio").isEmpty)
+            XCTAssertEqual(MeetingLibrary().search([item], query: "Recording"), [item], "A bad calendar.json must not hide the meeting")
         }
     }
 
@@ -407,7 +439,9 @@ final class MeetingCalendarTests: XCTestCase {
         let (defaults, suite, root) = try makeTempDefaults("CalendarOptIn")
         defer { removeTempDefaults(defaults, suite: suite, root: root) }
         let reader = CalendarReaderFixture()
-        let calendar = CalendarIntegration(defaults: defaults, reader: reader)
+        let center = ReminderCenterFixture()
+        let calendar = CalendarIntegration(defaults: defaults, reader: reader, reminders: CalendarReminders(center: center))
+        XCTAssertFalse(calendar.enabled, "Calendar access is off until the user turns it on")
         await calendar.refresh()
         XCTAssertEqual(reader.loads, 0)
         XCTAssertEqual(reader.requests, 0)
@@ -422,6 +456,16 @@ final class MeetingCalendarTests: XCTestCase {
         reader.events = [try calendarEventFixture()]
         await calendar.refresh()
         XCTAssertEqual(calendar.events.count, 1)
+        await calendar.setNotifyAtStart(true)
+        await calendar.reminders.task?.value
+        XCTAssertEqual(center.pending.count, 1)
+        calendar.select("fixture-calendar", enabled: false)
+        await calendar.reminders.task?.value
+        XCTAssertTrue(center.pending.isEmpty, "Deselecting a calendar removes its meeting alerts")
+        calendar.select("fixture-calendar", enabled: true)
+        await calendar.refresh()
+        await calendar.reminders.task?.value
+        XCTAssertEqual(center.pending.count, 1)
         XCTAssertEqual(reader.selectedIDs, ["fixture-calendar"])
         XCTAssertEqual(CalendarIntegration(defaults: defaults, reader: reader).selectedIDs, ["fixture-calendar"])
         let selectedEvent = try await calendar.eventForRecording(id: reader.events[0].id)
@@ -429,6 +473,8 @@ final class MeetingCalendarTests: XCTestCase {
 
         reader.authorizationStatus = .denied
         await calendar.refresh()
+        await calendar.reminders.task?.value
+        XCTAssertTrue(center.pending.isEmpty, "Revoked calendar access removes meeting alerts")
         XCTAssertTrue(calendar.events.isEmpty)
         XCTAssertFalse(calendar.hasLoaded)
         XCTAssertNil(calendar.lastSuccessfulRefresh)
@@ -444,6 +490,11 @@ final class MeetingCalendarTests: XCTestCase {
         await calendar.refresh()
         XCTAssertEqual(reader.loads, loads)
         reader.beforeReturn = nil
+        calendar.setEnabled(true)
+        await calendar.refresh()
+        XCTAssertEqual(calendar.events.count, 1)
+        calendar.setEnabled(false)
+        XCTAssertTrue(calendar.events.isEmpty, "Turning calendar access off clears loaded meetings at once")
     }
 
     @MainActor

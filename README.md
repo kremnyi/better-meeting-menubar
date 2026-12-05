@@ -245,8 +245,7 @@ in **Options → Files**. Each meeting has its own folder:
 
 Some meetings also have `speaker_turns.json` (speaker labels), `calendar.json`
 (started from a calendar event), or `artifacts/` (export bundle). The `pass_*.json`
-files are safe to delete. See [docs/calendar-data.md](docs/calendar-data.md) for
-calendar data.
+files are safe to delete.
 
 You can edit `transcript.md`. Search and **Copy Transcript** use your edits.
 **Re-transcribe…** replaces the transcript, including your edits.
@@ -295,8 +294,8 @@ Uninstalling never deletes saved meetings.
 
 ## Build from source
 
-Source builds require Xcode 16 or newer. See [CONTRIBUTING.md](CONTRIBUTING.md)
-for building, testing, signing, publishing releases, and updating the website.
+Source builds require Xcode 16 or newer. Build with `./scripts/build-app.sh` and test with
+`swift test`. [CONTRIBUTING.md](CONTRIBUTING.md) covers signing and releases.
 
 ## Project origin and license
 

@@ -81,14 +81,13 @@ website credit the maintainer, Bohdan Kremnyi, alongside the original project.
 
 ## Evidence on Hand
 
-README.md documents user-facing behavior; CONTRIBUTING.md covers build, test,
-release, and the website; `site/` is the public landing page;
-`docs/calendar-data.md` the calendar data model; `appcast.xml` and
+README.md documents user-facing behavior; CONTRIBUTING.md covers signing and
+releases; `site/` is the public landing page;
+`appcast.xml` and
 `dist/` hold live release artifacts; `ThirdPartyNotices.md` and `NOTICE` carry
 licenses. The test suite includes opt-in checks against real audio and models.
-CONTRIBUTING.md records a limited comparison on Russian and Ukrainian audio,
-including transcription time after model preparation. It is not a general quality
-or speed benchmark. There are no testimonials, customer claims, or press to cite;
+An earlier CONTRIBUTING.md (in git history) recorded a limited comparison on Russian and
+Ukrainian audio; it is not a general quality or speed benchmark. There are no testimonials, customer claims, or press to cite;
 future work must not fabricate them.
 
 ## Product Principles
