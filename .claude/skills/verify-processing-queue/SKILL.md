@@ -28,7 +28,7 @@ A cancel cannot outlive its job: `JobSchedule` keeps the cancel flag inside the 
 - `Sources/BetterMeetingApp/ProcessingQueue.swift`: `startIfIdle`, `runQueue(from:)`, `jobEnded`, `cancel`, `retryOptions(for:)`.
 - `AppModel.completeTermination` and `AppModel.terminationReply` (Wait and quit).
 
-Last confirmed against the code at commit 299a5eb. Move this commit forward only after you confirm that `World` in `QueueModelCheckTests` still drives `JobSchedule` the way `ProcessingQueue` does.
+Last confirmed against the code at commit 18e0f2b. Move this commit forward only after you confirm that `World` in `QueueModelCheckTests` still drives `JobSchedule` the way `ProcessingQueue` does.
 
 ## Run it
 
