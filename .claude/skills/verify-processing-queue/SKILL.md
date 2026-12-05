@@ -9,7 +9,7 @@ description: Check a change to the transcription queue (JobSchedule, ProcessingQ
 
 `QueueModelCheckTests` explores every order of these events on the real `JobSchedule`: a recording is queued (up to 2), a batch of 1 to 3 recordings starts, a capture starts and stops, the user cancels (up to 2 times), the running job ends with or without saving its work, and the user picks Wait and quit or Finish and quit. In every reachable state (more than 10,000) it checks that:
 
-- no job waits while no job runs, and no cancel is left over after its job ends;
+- no job waits while no job runs;
 - a job ends cancelled only if the user cancelled that job;
 - only batch items are dropped, and only after an earlier item failed or was cancelled;
 - jobs start in the order they were queued;
@@ -20,7 +20,7 @@ The harm when one breaks: a recording is never transcribed, a cancel stops the w
 
 ## What is not verified
 
-The model treats each job as one step that saves its work or not. It does not check transcription itself, the progress text, `finishRecording`'s file handling, or real Swift task scheduling. `TranscriptionQueueTests` checks those against the real `ProcessingQueue`.
+A cancel cannot outlive its job: `JobSchedule` keeps the cancel flag inside the running job. The model treats each job as one step that saves its work or not. It does not check transcription itself, the progress text, `finishRecording`'s file handling, or real Swift task scheduling. `TranscriptionQueueTests` checks those against the real `ProcessingQueue`.
 
 ## Coverage
 

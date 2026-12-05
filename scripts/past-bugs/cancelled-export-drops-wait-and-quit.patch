@@ -1,12 +1,12 @@
 # c012f7c: cancelling the export after a recording's transcript was saved dropped a pending Wait and quit.
 # expect: QueueModelCheckTests|testCancellingAnExportDoesNotCancelTheNextQueuedRecording
 diff --git a/Sources/BetterMeetingApp/JobSchedule.swift b/Sources/BetterMeetingApp/JobSchedule.swift
-index 7a8dbed..4ea1e7b 100644
+index 50784dc..37ce27b 100644
 --- a/Sources/BetterMeetingApp/JobSchedule.swift
 +++ b/Sources/BetterMeetingApp/JobSchedule.swift
-@@ -59,7 +59,7 @@ struct JobSchedule<Job: ScheduledJob> {
-             cancelRequested = false
-         }
+@@ -57,7 +57,7 @@ struct JobSchedule<Job: ScheduledJob> {
+         let cancelRequested = cancelRequested
+         running = nil
          guard job.isBatchItem else {
 -            return Ending(outcome: processed ? .succeeded : cancelRequested ? .cancelled : .failed, batch: nil)
 +            return Ending(outcome: cancelRequested ? .cancelled : processed ? .succeeded : .failed, batch: nil)

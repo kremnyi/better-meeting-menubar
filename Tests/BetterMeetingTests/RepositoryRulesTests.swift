@@ -104,8 +104,6 @@ final class RepositoryRulesTests: XCTestCase {
         XCTAssertEqual(silent, [], "These tests check nothing")
     }
 
-    /// Tests once wrote to ~/Documents/Better Meetings (38ad2c9), left a plist per run in ~/Library/Preferences (ed2d85f),
-    /// and left model timers running after they ended (274b3ae). Only TestSupport.swift may make models and defaults.
     func testTestsUseTempDefaultsAndStoppedModels() throws {
         let fixes = [
             "AppModel(": "makeModel(_:)", "UserDefaults(suiteName:": "makeTempDefaults(_:)", "UserDefaults.standard": "makeTempDefaults(_:)",

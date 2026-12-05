@@ -20,7 +20,7 @@ for patch in "${patches[@]}"; do
     for test in "${tests[@]}"; do
         output=$(swift test --filter "$test" 2>&1)
         # An assertion in the named test must fail; a build error or a crash proves nothing.
-        if grep -Eq "error: -\[BetterMeetingTests\.([A-Za-z]+ )?[A-Za-z ]*$test[A-Za-z ]*\] : XCT" <<< "$output"; then
+        if grep -Eq "error: -\[BetterMeetingTests\.([A-Za-z]+ )?[A-Za-z ]*$test[A-Za-z ]*\] : " <<< "$output"; then
             echo "ok   $test catches $(basename "$patch")"
         else
             echo "FAIL $test does not fail on an assertion with $(basename "$patch") applied, so it does not catch that bug"

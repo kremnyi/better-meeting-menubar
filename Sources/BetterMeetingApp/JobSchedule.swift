@@ -2,8 +2,6 @@ protocol ScheduledJob {
     var isBatchItem: Bool { get }
 }
 
-/// Which queued job runs next, which job a cancel reaches, and whether a job's end keeps the app open.
-/// `ProcessingQueue` runs each job in its own task; `QueueModelCheckTests` explores every order of events on this type.
 struct JobSchedule<Job: ScheduledJob> {
     enum Outcome: Hashable { case succeeded, failed, cancelled }
 
@@ -15,16 +13,19 @@ struct JobSchedule<Job: ScheduledJob> {
 
     struct Ending: Hashable {
         let outcome: Outcome
-        /// Set when this job ends its batch.
         let batch: BatchReport?
-        /// A failed or cancelled job drops a pending Wait and quit, even when a later job succeeds.
         var keepsAppOpen: Bool { outcome != .succeeded }
     }
 
+    fileprivate struct Running {
+        let job: Job
+        var cancelRequested = false
+    }
+
     private(set) var pending: [Job] = []
-    private(set) var current: Job?
-    /// True only while `current` is the job the user cancelled.
-    private(set) var cancelRequested = false
+    private var running: Running?
+    var current: Job? { running?.job }
+    var cancelRequested: Bool { running?.cancelRequested == true }
     private(set) var batchTotal = 0
     private var batchCompleted = 0
 
@@ -42,22 +43,19 @@ struct JobSchedule<Job: ScheduledJob> {
     }
 
     mutating func takeNext() -> Job? {
-        precondition(current == nil && !cancelRequested)
-        current = pending.isEmpty ? nil : pending.removeFirst()
+        precondition(running == nil)
+        running = pending.isEmpty ? nil : Running(job: pending.removeFirst())
         return current
     }
 
     mutating func requestCancel() {
-        if current != nil { cancelRequested = true }
+        running?.cancelRequested = true
     }
 
-    /// `processed` is the job's own result: a recording whose export the user cancelled still saved its transcript.
     mutating func finish(processed: Bool) -> Ending {
         guard let job = current else { preconditionFailure("No job is running") }
-        defer {
-            current = nil
-            cancelRequested = false
-        }
+        let cancelRequested = cancelRequested
+        running = nil
         guard job.isBatchItem else {
             return Ending(outcome: processed ? .succeeded : cancelRequested ? .cancelled : .failed, batch: nil)
         }
@@ -76,3 +74,5 @@ struct JobSchedule<Job: ScheduledJob> {
 
 extension JobSchedule: Equatable where Job: Equatable {}
 extension JobSchedule: Hashable where Job: Hashable {}
+extension JobSchedule.Running: Equatable where Job: Equatable {}
+extension JobSchedule.Running: Hashable where Job: Hashable {}
