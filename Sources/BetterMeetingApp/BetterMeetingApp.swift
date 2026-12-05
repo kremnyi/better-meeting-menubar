@@ -21,7 +21,7 @@ struct BetterMeetingApp: App {
     init() {
         AppLogger.minimumLevel = .warning
         AppLogger.mirrorsToConsole = false
-        let model = AppModel()
+        let model = AppModel(defaults: .standard)
         _model = StateObject(wrappedValue: model)
         appDelegate.model = model
         model.calendar.startMonitoring()

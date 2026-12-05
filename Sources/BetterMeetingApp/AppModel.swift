@@ -177,7 +177,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults) {
         self.defaults = defaults
         failedTranscriptionFolders = Set((defaults.stringArray(forKey: failedTranscriptionFoldersKey) ?? []).map {
             URL(fileURLWithPath: $0).standardizedFileURL
@@ -429,12 +429,9 @@ final class AppModel: ObservableObject {
         ))
     }
 
-    /// Reuses the options of a job that failed in this meeting's folder; a capture or recording-file failure never ran one.
     func retryFailedTranscription() {
         guard let item = retryableMeeting else { return }
-        let options = processing.lastOptions.flatMap {
-            $0.folder.standardizedFileURL == item.folderURL.standardizedFileURL ? $0 : nil
-        }
+        let options = processing.retryOptions(for: item.folderURL)
         retryTranscription(item, languages: options?.languages, hints: options?.hints, settings: options?.settings)
     }
 

@@ -18,10 +18,22 @@ struct ProcessingRun {
     var captureLength: TimeInterval = 0
 }
 
-private enum QueuedJob {
-    case recording(ProcessingRun), batch(MeetingHistoryItem, process: (MeetingHistoryItem) async -> Bool)
-    var folder: URL { switch self { case .recording(let run): run.folder; case .batch(let item, _): item.folderURL } }
-    var isBatch: Bool { if case .batch = self { true } else { false } }
+private enum QueuedJob: ScheduledJob {
+    case recording(ProcessingRun), batchItem(MeetingHistoryItem, process: (MeetingHistoryItem) async -> Bool)
+    case export(MeetingHistoryItem)
+    var folder: URL {
+        switch self {
+        case .recording(let run): run.folder
+        case .batchItem(let item, _), .export(let item): item.folderURL
+        }
+    }
+    var isBatchItem: Bool { if case .batchItem = self { true } else { false } }
+}
+
+struct TranscriptionOptions {
+    let languages: [String]
+    let hints: String
+    let settings: SpeechSettings
 }
 
 extension LocalTranscriptionProgress {
@@ -42,31 +54,51 @@ final class ProcessingQueue: ObservableObject {
     @Published private(set) var statusText = ""
     @Published private(set) var title = ""
     @Published private(set) var folder: URL?
-    @Published private(set) var queuedFolders: [URL] = []
-    @Published private(set) var cancelling = false
-    @Published private(set) var batchTotal = 0
-    @Published private(set) var batchIndex = 0
+    @Published private var schedule = JobSchedule<QueuedJob>()
+    /// Runs until the queue is empty; await it to wait for every queued job.
     private(set) var task: Task<Void, Never>?
-    private var pendingJobs: [QueuedJob] = [] { didSet { queuedFolders = pendingJobs.map(\.folder) } }
-    /// The options of the last failed job, with its folder as it was when the job failed.
-    private(set) var lastOptions: (folder: URL, languages: [String], hints: String, settings: SpeechSettings)?
+    /// The running job's own task, so a cancel cannot reach the jobs queued after it.
+    private var jobTask: Task<Bool, Never>?
+    private var failedOptions: (folder: URL, options: TranscriptionOptions)?
     var trash = FileManager.moveToTrash
     var readableTimeout = AudioExtractor.readableTimeout(recorded:)
     unowned let model: AppModel
 
     init(model: AppModel) { self.model = model }
 
+    var queuedFolders: [URL] { schedule.pending.map(\.folder) }
+    var cancelling: Bool { schedule.cancelRequested }
+    var batchTotal: Int { schedule.batchTotal }
+    var batchIndex: Int { schedule.batchIndex }
     var isProcessing: Bool { phase != nil }
     var canCancel: Bool { isProcessing && phase != .finalizingRecording && phase != .writingFiles && !cancelling }
     var isExportingBundle: Bool { phase == .extractingScreens || phase == .exportingBundle }
 
+    /// The options of the last job that failed in this folder; a capture or recording-file failure never ran one.
+    func retryOptions(for folder: URL) -> TranscriptionOptions? {
+        guard let failedOptions, failedOptions.folder.standardizedFileURL == folder.standardizedFileURL else { return nil }
+        return failedOptions.options
+    }
+
     func startBatch(_ recordings: [MeetingHistoryItem], process: @escaping (MeetingHistoryItem) async -> Bool) {
         model.cancelModelUnload()
-        batchTotal = recordings.count
-        batchIndex = 1
         model.prepareSavedTranscription(recordings[0])
-        pendingJobs = recordings.map { .batch($0, process: process) }
-        task = Task { [model] in await model.processing.runQueue() }
+        schedule.startBatch(recordings.map { .batchItem($0, process: process) })
+        startIfIdle()
+    }
+
+    func enqueue(_ run: ProcessingRun) {
+        model.cancelModelUnload()
+        schedule.enqueue(.recording(run))
+        startIfIdle()
+    }
+
+    func export(_ meeting: MeetingHistoryItem) {
+        folder = meeting.folderURL
+        model.elapsed = meeting.duration
+        setPhase(.extractingScreens, fraction: 0)
+        schedule.enqueue(.export(meeting))
+        startIfIdle()
     }
 
     func show(_ item: MeetingHistoryItem) {
@@ -83,30 +115,87 @@ final class ProcessingQueue: ObservableObject {
 
     func cancel() {
         guard canCancel else { return }
-        cancelling = true
+        schedule.requestCancel()
         statusText = isExportingBundle ? "Cancelling export…" : "Cancelling transcription…"
-        task?.cancel()
+        jobTask?.cancel()
     }
 
-    func export(_ meeting: MeetingHistoryItem) {
-        folder = meeting.folderURL
-        model.elapsed = meeting.duration
-        setPhase(.extractingScreens, fraction: 0)
-        task = Task { [model] in
-            var succeeded = false
-            do {
-                let destination = try await createBundle(for: meeting)
-                model.completionMessage = "Export bundle saved in the meeting folder."
-                NSWorkspace.shared.open(destination)
-                succeeded = true
-            } catch {
-                model.completionMessage = Task.isCancelled
-                    ? "Export cancelled. Existing meeting files and bundle are kept."
-                    : "Export failed: \(error.localizedDescription)"
-            }
-            model.showJobResult(in: meeting.folderURL)
-            queueFinished(succeeded: succeeded)
+    /// Takes the first job at once, so a cancel made before the queue's task runs still reaches it.
+    private func startIfIdle() {
+        guard task == nil, let first = schedule.takeNext() else { return }
+        task = Task { [model] in await model.processing.runQueue(from: first) }
+    }
+
+    private func runQueue(from first: QueuedJob) async {
+        var job = first
+        while true {
+            let work = Task { await self.run(job) }
+            jobTask = work
+            if schedule.cancelRequested { work.cancel() }
+            let processed = await work.value
+            jobTask = nil
+            let wasCancelling = cancelling
+            jobEnded(schedule.finish(processed: processed))
+            if wasCancelling, let phase { statusText = phase.statusText }
+            guard let next = schedule.takeNext() else { break }
+            job = next
         }
+        phase = nil
+        fraction = nil
+        title = ""
+        folder = nil
+        statusText = ""
+        model.processingDidFinish()
+        task = nil
+        model.scheduleModelUnload()
+        if !model.isCapturing { model.completeTermination(true) }
+    }
+
+    private func run(_ job: QueuedJob) async -> Bool {
+        switch job {
+        case .batchItem(let item, let process):
+            if batchIndex > 1, !Task.isCancelled { model.prepareSavedTranscription(item) }
+            return Task.isCancelled ? false : await process(item)
+        case .recording(let run):
+            folder = run.folder
+            title = run.title
+            // Replace the previous job's step while this capture's file finishes.
+            if run.stopTask != nil { setPhase(.finalizingRecording) }
+            do { try await run.stopTask?.value } catch { return false }
+            return await finishRecording(run)
+        case .export(let meeting):
+            return await runExport(meeting)
+        }
+    }
+
+    private func jobEnded(_ ending: JobSchedule<QueuedJob>.Ending) {
+        if let batch = ending.batch {
+            if model.errorMessage == nil {
+                let message = batch.cancelled
+                    ? "Transcription cancelled. \(batch.completed) of \(batch.total) finished; remaining recordings are kept."
+                    : "Transcribed \(batch.completed) of \(batch.total) recordings."
+                model.completionMessage = message
+                model.accessibilityAnnouncement(message)
+            }
+            model.refreshHistory()
+        }
+        if ending.keepsAppOpen { model.completeTermination(false) }
+    }
+
+    private func runExport(_ meeting: MeetingHistoryItem) async -> Bool {
+        var succeeded = false
+        do {
+            let destination = try await createBundle(for: meeting)
+            model.completionMessage = "Export bundle saved in the meeting folder."
+            NSWorkspace.shared.open(destination)
+            succeeded = true
+        } catch {
+            model.completionMessage = Task.isCancelled
+                ? "Export cancelled. Existing meeting files and bundle are kept."
+                : "Export failed: \(error.localizedDescription)"
+        }
+        model.showJobResult(in: meeting.folderURL)
+        return succeeded
     }
 
     private func createBundle(for meeting: MeetingHistoryItem) async throws -> URL {
@@ -126,74 +215,6 @@ final class ProcessingQueue: ObservableObject {
         } onCancel: {
             work.cancel()
         }
-    }
-
-    func enqueue(_ run: ProcessingRun) {
-        model.cancelModelUnload()
-        pendingJobs.append(.recording(run))
-        guard task == nil else { return }
-        task = Task { [model] in await model.processing.runQueue() }
-    }
-
-    private func runQueue() async {
-        var succeeded = true
-        jobs: while succeeded, !pendingJobs.isEmpty {
-            switch pendingJobs.removeFirst() {
-            case .batch(let item, let process):
-                let remaining = pendingJobs.filter(\.isBatch).count
-                batchIndex = batchTotal - remaining
-                if batchIndex > 1, !Task.isCancelled { model.prepareSavedTranscription(item) }
-                let processed = Task.isCancelled ? false : await process(item)
-                if processed, remaining > 0 { continue }
-                let (completed, total, cancelled) = (batchIndex - (processed ? 0 : 1), batchTotal, Task.isCancelled)
-                if model.errorMessage == nil {
-                    let message = cancelled
-                        ? "Transcription cancelled. \(completed) of \(total) finished; remaining recordings are kept."
-                        : "Transcribed \(completed) of \(total) recordings."
-                    model.completionMessage = message
-                    model.accessibilityAnnouncement(message)
-                }
-                pendingJobs.removeAll(where: \.isBatch) // Recordings stopped meanwhile stay queued.
-                (batchTotal, batchIndex) = (0, 0)
-                model.refreshHistory()
-                succeeded = !cancelled && completed == total
-            case .recording(let run):
-                folder = run.folder
-                title = run.title
-                // Replace the previous job's step while this capture's file finishes.
-                if run.stopTask != nil { setPhase(.finalizingRecording) }
-                do { try await run.stopTask?.value } catch { succeeded = false }
-                if succeeded {
-                    succeeded = await finishRecording(run)
-                    // Break so the next job runs in a new task this cancellation does not reach.
-                    if Task.isCancelled { break jobs }
-                }
-            }
-        }
-        queueFinished(succeeded: succeeded)
-    }
-
-    private func queueFinished(succeeded: Bool) {
-        // Reset before a queued job starts, so that job can report and cancel.
-        if cancelling {
-            cancelling = false
-            if let phase { statusText = phase.statusText }
-        }
-        guard pendingJobs.isEmpty else {
-            // A failure cancels Wait and quit, even when a later job succeeds.
-            if !succeeded { model.completeTermination(false) }
-            task = Task { [model] in await model.processing.runQueue() }
-            return
-        }
-        phase = nil
-        fraction = nil
-        title = ""
-        folder = nil
-        statusText = ""
-        model.processingDidFinish()
-        task = nil
-        model.scheduleModelUnload()
-        if !succeeded || !model.isCapturing { model.completeTermination(succeeded) }
     }
 
     private static func audioDuration(_ audioURL: URL) throws -> Double {
@@ -343,7 +364,7 @@ final class ProcessingQueue: ObservableObject {
                     : "Re-transcription cancelled. Your existing transcript is unchanged."
                 return false
             }
-            lastOptions = (folder, run.languages, run.hints, run.settings)
+            failedOptions = (folder, TranscriptionOptions(languages: run.languages, hints: run.hints, settings: run.settings))
             await reportFailure(error, title: run.title, folder: folder)
             return false
         }

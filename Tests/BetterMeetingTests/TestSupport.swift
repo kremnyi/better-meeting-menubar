@@ -153,3 +153,9 @@ func cacheEnglishTranscript(in folder: URL, settings: SpeechSettings, text: Stri
         [ScoredSegment(start: 0, end: 0.1, text: text, lang: "en", score: -0.1, nospeech: 0)]
     }
 }
+
+/// Waits up to five seconds for a condition that a running queue job makes true.
+@MainActor
+func waitUntil(_ condition: () -> Bool) async {
+    for _ in 0..<500 where !condition() { try? await Task.sleep(for: .milliseconds(10)) }
+}
