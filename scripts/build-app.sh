@@ -9,7 +9,7 @@ app_dir="$package_dir/dist/Better Meeting.app"
 iconset_dir="$build_dir/BetterMeeting.iconset"
 signing_identity=${BETTER_MEETING_SIGNING_IDENTITY:--}
 
-if [[ -d /Applications/Xcode.app ]]; then
+if [[ -z ${DEVELOPER_DIR:-} && -d /Applications/Xcode.app ]]; then
     export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 fi
 
