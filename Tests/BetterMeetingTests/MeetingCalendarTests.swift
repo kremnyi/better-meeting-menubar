@@ -510,7 +510,7 @@ final class MeetingCalendarTests: XCTestCase {
         calendar.select("fixture-calendar", enabled: true)
         do { _ = try await calendar.eventForRecording(id: "same-title-different-occurrence"); XCTFail("Never guess") }
         catch { XCTAssertTrue(error is CalendarRecordingError) }
-        var selected = try await calendar.eventForRecording(id: event.id)
+        let selected = try await calendar.eventForRecording(id: event.id)
         selected.joinURL = URL(string: "https://us02web.zoom.us/j/123456789?pwd=secret")
         let actualStart = event.scheduledStart.addingTimeInterval(90)
         try selected.attach(to: root, recordedAt: actualStart)
@@ -599,7 +599,7 @@ final class MeetingCalendarTests: XCTestCase {
                 calendar.select("fixture-calendar", enabled: true)
                 if state != "notify-empty" {
                     let title = state == "long-title" ? "Portfolio contract and investment discussion with Alexandra and the international product team" : "Portfolio review with Alex"
-                    var first = try calendarEventFixture(title: title)
+                    let first = try calendarEventFixture(title: title)
                     // The longest caption: a call service joins the countdown and time range.
                     if state == "long-title" { first.joinURL = URL(string: "https://meet.google.com/abc-defg-hij") }
                     reader.events = [first, try calendarEventFixture(id: "second-occurrence")]

@@ -475,6 +475,12 @@ final class MeetingActionTests: XCTestCase {
             XCTAssertEqual(Timecode.readable(invalid, locale: english), "0 sec")
             XCTAssertEqual(Timecode.string(invalid), "00:00:00")
         }
+        // The hand-built timecode must match the system formatter it replaced, up to hours past 99.
+        let reference = Duration.TimeFormatStyle(pattern: .hourMinuteSecond(padHourToLength: 2)).locale(Locale(identifier: "en_US_POSIX"))
+        let samples = Array(stride(from: 0.0, to: 400_000, by: 37.3)) + [-0.5, 0.99, 59.99, 3_599.5, 3_600, 359_999, 360_000, 1e9]
+        for seconds in samples {
+            XCTAssertEqual(Timecode.string(seconds), Duration.seconds(max(0, Int(seconds.rounded(.down)))).formatted(reference))
+        }
 
         let root = makeTempRoot("InvalidDuration")
         defer { removeTempRoot(root) }
