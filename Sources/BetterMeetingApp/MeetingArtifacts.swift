@@ -62,17 +62,40 @@ struct MeetingSpeechSettings: Codable {
     }
 }
 
-struct MeetingHistoryItem: Identifiable, Equatable, Sendable {
+/// A class, not a struct: it is never changed after a scan, and a reference copies far less code than nine fields.
+final class MeetingHistoryItem: Identifiable, Equatable, Sendable {
     let title: String
     let recordedAt: Date
     let duration: TimeInterval
     let folderURL: URL
     let needsTranscription: Bool
     let titleWasProvided: Bool
-    var totalBytes: Int64 = 0
+    let totalBytes: Int64
     /// A blocked restore retains its backup and must not be treated as a new transcription.
-    var recoveryFolder: URL? = nil
-    var hasTranscript = false
+    let recoveryFolder: URL?
+    let hasTranscript: Bool
+
+    init(
+        title: String, recordedAt: Date, duration: TimeInterval, folderURL: URL, needsTranscription: Bool,
+        titleWasProvided: Bool, totalBytes: Int64 = 0, recoveryFolder: URL? = nil, hasTranscript: Bool = false
+    ) {
+        self.title = title
+        self.recordedAt = recordedAt
+        self.duration = duration
+        self.folderURL = folderURL
+        self.needsTranscription = needsTranscription
+        self.titleWasProvided = titleWasProvided
+        self.totalBytes = totalBytes
+        self.recoveryFolder = recoveryFolder
+        self.hasTranscript = hasTranscript
+    }
+
+    static func == (lhs: MeetingHistoryItem, rhs: MeetingHistoryItem) -> Bool {
+        lhs.title == rhs.title && lhs.recordedAt == rhs.recordedAt && lhs.duration == rhs.duration
+            && lhs.folderURL == rhs.folderURL && lhs.needsTranscription == rhs.needsTranscription
+            && lhs.titleWasProvided == rhs.titleWasProvided && lhs.totalBytes == rhs.totalBytes
+            && lhs.recoveryFolder == rhs.recoveryFolder && lhs.hasTranscript == rhs.hasTranscript
+    }
 
     var recoveryError: String? {
         recoveryFolder.flatMap { MeetingActionError.transcriptRecovery($0).errorDescription }
@@ -473,10 +496,11 @@ enum Timecode {
             : duration.formatted(.units(allowed: [.hours, .minutes], width: .abbreviated, fractionalPart: .hide(rounded: .down)).locale(locale))
     }
 
+    /// HH:MM:SS with ASCII digits; hours past 99 grow without grouping. Built by hand: Duration.formatted costs about 30 µs a call.
     static func string(_ interval: TimeInterval) -> String {
         let seconds = max(0, Int(exactly: interval.rounded(.down)) ?? 0)
-        return Duration.seconds(seconds).formatted(
-            .time(pattern: .hourMinuteSecond(padHourToLength: 2)).locale(Locale(identifier: "en_US_POSIX"))
-        )
+        let hours = seconds / 3_600, minutes = seconds / 60 % 60, rest = seconds % 60
+        return (hours < 10 ? "0" : "") + String(hours) + (minutes < 10 ? ":0" : ":") + String(minutes)
+            + (rest < 10 ? ":0" : ":") + String(rest)
     }
 }

@@ -2,7 +2,9 @@ import CryptoKit
 import EventKit
 import Foundation
 
-struct CalendarEvent: Codable, Identifiable, Equatable, Sendable {
+/// A class, not a struct: a reference copies far less code than sixteen fields.
+/// Unchecked Sendable: `joinURL` is the only stored var, set when the event is made, before any other thread sees it.
+final class CalendarEvent: Codable, Identifiable, Equatable, @unchecked Sendable {
     struct Participant: Codable, Equatable, Sendable {
         let name: String?
         let email: String?
@@ -42,6 +44,17 @@ struct CalendarEvent: Codable, Identifiable, Equatable, Sendable {
     let occurrenceId: String
     /// Menu-only: left out of `calendar.json` because invite links can carry meeting passwords.
     var joinURL: URL?
+
+    static func == (lhs: CalendarEvent, rhs: CalendarEvent) -> Bool {
+        lhs.calendarKey == rhs.calendarKey && lhs.providerCalendarId == rhs.providerCalendarId
+            && lhs.providerEventId == rhs.providerEventId && lhs.externalIdentifier == rhs.externalIdentifier
+            && lhs.calendarTitle == rhs.calendarTitle && lhs.title == rhs.title
+            && lhs.scheduledStart == rhs.scheduledStart && lhs.scheduledEnd == rhs.scheduledEnd
+            && lhs.recurrenceId == rhs.recurrenceId && lhs.timeZone == rhs.timeZone
+            && lhs.sourceUpdatedAt == rhs.sourceUpdatedAt && lhs.attendees == rhs.attendees
+            && lhs.organizer == rhs.organizer && lhs.eventId == rhs.eventId
+            && lhs.occurrenceId == rhs.occurrenceId && lhs.joinURL == rhs.joinURL
+    }
 
     private enum CodingKeys: String, CodingKey {
         case calendarKey, providerCalendarId, providerEventId, externalIdentifier, calendarTitle, title,
