@@ -184,10 +184,19 @@ final class RepositoryRulesTests: XCTestCase {
             XCTAssertTrue(cask.contains("depends_on arch: :arm64"), "\(path): Apple silicon only")
             XCTAssertTrue(cask.contains("depends_on macos:"), "\(path): name the minimum macOS")
             XCTAssertTrue(cask.contains("auto_updates true"), "\(path): the app updates itself with Sparkle")
+            XCTAssertTrue(cask.contains(#""~/Library/Caches/Better Meeting""#), "\(path): zap the MCP audio clips too")
             for forbidden in ["no_check", "quarantine", "xattr", "spctl", "codesign", "Documents", "Better Meetings"] {
                 XCTAssertFalse(cask.contains(forbidden), "\(path) contains \(forbidden)")
             }
         }
+    }
+
+    /// Installed apps accept only updates signed for this key from this feed, so a change must be a deliberate edit here.
+    func testUpdateKeyAndFeedStayPinned() throws {
+        let plist = try read("App/Info.plist")
+        XCTAssertTrue(plist.contains("<string>bV+KvsBh6+VG7x7ZGPKPkiVMvN+/JHLoR/YNS+fKlAY=</string>"), "SUPublicEDKey changed")
+        XCTAssertTrue(plist.contains("<string>https://raw.githubusercontent.com/kremnyi/better-meeting-menubar/main/appcast.xml</string>"),
+                      "SUFeedURL changed")
     }
 
     /// Stable versions read N.N.N and betas N.N.NbK. The beta cask never trails the stable one, and a higher version

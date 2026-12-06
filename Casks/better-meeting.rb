@@ -16,6 +16,7 @@ cask "better-meeting" do
 
   zap trash: [
     "~/Library/Application Support/BetterMeeting",
+    "~/Library/Caches/Better Meeting",
     "~/Library/Caches/com.kremnyi.bettermeeting",
     "~/Library/Preferences/com.kremnyi.bettermeeting.plist",
     "~/Library/Saved Application State/com.kremnyi.bettermeeting.savedState",

@@ -266,6 +266,15 @@ final class MCPServerTests: XCTestCase {
             XCTAssertLessThan(meetings.count, 12, name)
             XCTAssertLessThanOrEqual(JSON.array(meetings).encoded().count, 1_500, name)
         }
+
+        // A transcript read as a resource is cut like get_transcript, and says where to continue.
+        let long = try makeMeeting("Long call", segments: (0..<200).map {
+            TranscriptSegment(start: Double($0) * 5, end: Double($0) * 5 + 4, text: "Line \($0) of a long meeting", language: nil)
+        })
+        let resource = try tools.readResource(MeetingTools.resourceURI(of: try XCTUnwrap(MeetingArtifacts.meeting(in: long))))
+        let text = try XCTUnwrap(resource["text"]?.string)
+        XCTAssertLessThanOrEqual(text.count, 1_700)
+        XCTAssertTrue(text.contains("get_transcript"), text)
     }
 
     func testTimeArgumentsAcceptSecondsAndTimecodes() throws {
@@ -320,6 +329,12 @@ final class MCPServerTests: XCTestCase {
         try writeTone(to: folder.appendingPathComponent("audio.m4a"), seconds: 5)
         let tools = tools()
         let id = JSON.string(folder.lastPathComponent)
+        // Clips older than a day are deleted when the next clip is made; newer ones stay.
+        try FileManager.default.createDirectory(at: clips, withIntermediateDirectories: true)
+        let stale = clips.appendingPathComponent("stale.m4a"), recent = clips.appendingPathComponent("recent.m4a")
+        try Data([1]).write(to: stale)
+        try Data([1]).write(to: recent)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-2 * 86_400)], ofItemAtPath: stale.path)
 
         let clip = try await call(tools, "get_audio", ["id": id, "from": "1", "to": "00:03"])
         XCTAssertFalse(clip.isError, clip.text)
@@ -338,6 +353,8 @@ final class MCPServerTests: XCTestCase {
         XCTAssertEqual(description.mSampleRate, 16_000)
         XCTAssertEqual(clip.content.last?["type"], "audio")
         XCTAssertEqual(clip.content.last?["data"]?.string.flatMap { Data(base64Encoded: $0) }, try Data(contentsOf: file))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: recent.path))
 
         // Each AI app runs its own server, so two requests for one range must not write the same file.
         let again = try object(try await call(tools, "get_audio", ["id": id, "from": "1", "to": "00:03"]).text)

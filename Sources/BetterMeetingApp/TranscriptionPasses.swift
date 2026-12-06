@@ -92,8 +92,8 @@ enum TranscriptionPasses {
         var passes = languages
         let detectionURL = cacheFolder.appendingPathComponent("pass_languages.json")
         var detected: [String]?
-        if languages.count > 1, let detectLanguages, try languages.contains(where: { try cachedPass($0) == nil }) {
-            // A candidate detection did not choose has no pass, so reuse the saved choice; detection reads only the audio.
+        if languages.count > 1, let detectLanguages {
+            // Passes can be cached for a language detection rejected (a single-language run), so the saved choice always decides.
             if let stamp, let data = try? Data(contentsOf: detectionURL),
                let saved = try? JSONDecoder().decode(Detection.self, from: data),
                saved.model == settings.model.rawValue, saved.backend == backend, saved.threshold == detectionThreshold,

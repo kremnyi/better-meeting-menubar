@@ -78,9 +78,9 @@ prune_dist() {
     keep=("$current" ${(f)"$(sed -n 's|.*<sparkle:shortVersionString>\(.*\)</sparkle:shortVersionString>.*|\1|p' "$feed")"})
     for file in "$dist"/Better-Meeting-*(N); do
         base=${file:t}
-        [[ $base == Better-Meeting-*-(arm64|appcast|preparation)* ]] || continue
+        [[ $base == Better-Meeting-*-arm64* ]] || continue
         rest=${base#Better-Meeting-}
-        v=${rest%%-(arm64|appcast|preparation)*}
+        v=${rest%%-arm64*}
         [[ -n $v && $v != $rest ]] || continue
         (( ${keep[(Ie)$v]} )) && continue
         [[ $base == Better-Meeting-$v-arm64.zip* && $v != *b[0-9]* ]] && continue

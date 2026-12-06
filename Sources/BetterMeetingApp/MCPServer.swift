@@ -189,22 +189,12 @@ final class MCPServer {
         ["jsonrpc": "2.0", "id": id, "error": ["code": .int(error.code), "message": .string(error.message)]]
     }
 
-    /// Serves one client until stdin closes. `--root <folder>` reads another save folder.
+    /// Serves one client until stdin closes.
     static func run(arguments: [String]) -> Never {
-        var root: URL?
-        var remaining = arguments[...]
-        while let argument = remaining.popFirst() {
-            switch argument {
-            case "--root":
-                guard let path = remaining.popFirst() else { fail("--root needs a folder path.") }
-                root = URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true)
-            default:
-                fail("Unknown argument \(argument). Use: BetterMeeting mcp [--root <folder>]")
-            }
-        }
+        if let argument = arguments.first { fail("Unknown argument \(argument). Use: BetterMeeting mcp") }
         // A client that quits must not stop this process with SIGPIPE before stdin closes.
         signal(SIGPIPE, SIG_IGN)
-        let tools = MeetingTools(root: root ?? AppModel.savedOutputRoot(in: .standard)) {
+        let tools = MeetingTools(root: AppModel.savedOutputRoot(in: .standard)) {
             MeetingTools.isAllowed(in: .standard)
         }
         Task {

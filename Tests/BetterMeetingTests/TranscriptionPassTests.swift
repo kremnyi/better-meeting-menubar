@@ -256,6 +256,27 @@ final class TranscriptionPassTests: XCTestCase {
             return []
         }, progressHandler: { _ in }) { _, _ in [] }
         XCTAssertTrue(detected.withLock { $0 }, "Changed candidates must detect again")
+
+        // A single-language run caches a pass for a language detection rejected; the saved choice must still leave it out.
+        for name in ["uk", "ru", "en", "languages"] {
+            try? FileManager.default.removeItem(at: root.appendingPathComponent("pass_\(name).json"))
+        }
+        let candidates = ["uk", "ru", "en"]
+        _ = try await TranscriptionPasses.run(audioURL: audio, languages: candidates, detectLanguages: { [["en": 0.9], ["uk": 0.6]] },
+                                              progressHandler: { _ in }) { _, _ in [] }
+        _ = try await TranscriptionPasses.run(audioURL: audio, languages: ["ru"], progressHandler: { _ in }) { _, _ in [] }
+        let reported = OSAllocatedUnfairLock<[String]>(initialState: [])
+        _ = try await TranscriptionPasses.run(audioURL: audio, languages: candidates, detectLanguages: {
+            XCTFail("The saved detection still matches")
+            return []
+        }, progressHandler: { progress in
+            guard case .transcribing(_, let language, let pass, let total) = progress else { return }
+            reported.withLock { $0.append("\(language) \(pass)/\(total)") }
+        }) { _, _ in
+            XCTFail("Every pass is cached")
+            throw Interrupted.pass
+        }
+        XCTAssertEqual(Set(reported.withLock { $0 }), ["uk 1/2", "en 2/2"])
     }
 
     func testNoSpeechProbabilityMatchesOnHalfAndSinglePrecision() throws {

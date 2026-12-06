@@ -350,7 +350,13 @@ struct MeetingTools {
         // Each AI app runs its own server; a unique name keeps two requests for one range from sharing a file.
         let output = clipsFolder.appendingPathComponent(
             "\(Self.id(of: meeting)) \(Self.fileStamp(from))-\(Self.fileStamp(to)) \(UUID().uuidString.prefix(8)).m4a")
-        let end = try await Self.exportClip(from: source, start: from, end: to, to: output)
+        let end: TimeInterval
+        do {
+            end = try await Self.exportClip(from: source, start: from, end: to, to: output)
+        } catch {
+            try? fm.removeItem(at: output)
+            throw error
+        }
         var content: [JSON] = [Self.text([
             "id": .string(Self.id(of: meeting)),
             "from": .double(Self.rounded(from)),
@@ -489,7 +495,7 @@ struct MeetingTools {
               let text = try? String(contentsOf: meeting.folderURL.appendingPathComponent("transcript.md"), encoding: .utf8) else {
             throw MCPError(code: -32002, message: "Resource not found: \(uri)")
         }
-        return ["uri": .string(uri), "mimeType": "text/markdown", "text": .string(text)]
+        return ["uri": .string(uri), "mimeType": "text/markdown", "text": .string(Self.markdown(text, from: 0, to: .infinity, limit: textLimit))]
     }
 
     static func resourceURI(of meeting: MeetingHistoryItem) -> String {

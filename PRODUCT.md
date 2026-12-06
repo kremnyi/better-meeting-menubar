@@ -42,7 +42,8 @@ macOS menu bar app (`MenuBarExtra`); meetings are saved by default to
 and Whisper's cached language passes. Speech models live under
 `~/Library/Application Support/BetterMeeting`. Under Options → Meetings, an
 optional calendar integration reads EventKit events, and an opt-in detector
-suggests recording once another app has used the microphone for half a minute.
+suggests recording once another app has used the microphone for 5 seconds (Zoom,
+Teams, FaceTime, Webex) or 30 seconds (other apps).
 Updates ship through Sparkle with a beta channel. Distribution is self-signed
 GitHub Releases installed through a Homebrew cask; the landing page in `site/`
 deploys to GitHub Pages and points to the cask. Development
