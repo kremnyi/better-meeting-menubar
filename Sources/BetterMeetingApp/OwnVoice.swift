@@ -95,6 +95,18 @@ enum OwnVoice {
     /// the mix, so their loudness rises and falls together; nil when it never does, as with a muted microphone.
     /// It compares the `frames` where the microphone is loudest, so a call where the user speaks only late still aligns.
     static func lag(of microphone: [Float], in mix: [Float], frames: Int = 30_000) -> Int? {
+        guard let scores = lagScores(of: microphone, in: mix, frames: frames) else { return nil }
+        // In lag order with a strict comparison, so a tie keeps the smallest lag.
+        var best: (lag: Int, score: Float)?
+        for (index, score) in scores.enumerated() where !score.isNaN && score > best?.score ?? -.infinity {
+            best = (index - maximumLagFrames, score)
+        }
+        guard let best, best.score >= 0.3 else { return nil }
+        return best.lag
+    }
+
+    /// The correlation at each lag from -maximumLagFrames to maximumLagFrames; NaN where too few frames overlap or one side is flat.
+    static func lagScores(of microphone: [Float], in mix: [Float], frames: Int) -> [Float]? {
         let floor: Float = 1e-10
         let start = loudestWindow(of: microphone, frames: frames)
         let a = microphone[start..<min(microphone.count, start + frames)].map { log10($0 + floor) }
@@ -102,18 +114,22 @@ enum OwnVoice {
         guard mixStart < mix.count else { return nil }
         let b = mix[mixStart..<min(mix.count, start + frames + maximumLagFrames)].map { log10($0 + floor) }
         let offset = start - mixStart
-        var best: (lag: Int, score: Float)?
-        for lag in -maximumLagFrames...maximumLagFrames {
-            var pairs: [(Float, Float)] = []
-            pairs.reserveCapacity(a.count)
-            for index in a.indices where index + offset + lag >= 0 && index + offset + lag < b.count {
-                pairs.append((a[index], b[index + offset + lag]))
+        let lags = 2 * maximumLagFrames + 1
+        // Each lag only reads a and b, so the lags run on every core.
+        var scores = [Float](repeating: .nan, count: lags)
+        a.withUnsafeBufferPointer { a in
+            b.withUnsafeBufferPointer { b in
+                scores.withUnsafeMutableBufferPointer { scores in
+                    DispatchQueue.concurrentPerform(iterations: lags) { index in
+                        let shift = offset + index - maximumLagFrames
+                        let first = max(0, -shift), end = min(a.count, b.count - shift)
+                        guard end - first >= 250 else { return }
+                        scores[index] = correlation(a, b, shift: shift, range: first..<end) ?? .nan
+                    }
+                }
             }
-            guard pairs.count >= 250, let score = correlation(pairs) else { continue }
-            if score > best?.score ?? -.infinity { best = (lag, score) }
         }
-        guard let best, best.score >= 0.3 else { return nil }
-        return best.lag
+        return scores
     }
 
     /// The start of the `frames` with the most microphone energy, checked once a minute.
@@ -132,15 +148,23 @@ enum OwnVoice {
         return best.start
     }
 
-    private static func correlation(_ pairs: [(Float, Float)]) -> Float? {
-        let count = Float(pairs.count)
-        let meanA = pairs.reduce(0) { $0 + $1.0 } / count
-        let meanB = pairs.reduce(0) { $0 + $1.1 } / count
+    /// Pearson correlation of a[range] with b[range + shift]. Sums run in index order, so the score does not depend on threads.
+    private static func correlation(
+        _ a: UnsafeBufferPointer<Float>, _ b: UnsafeBufferPointer<Float>, shift: Int, range: Range<Int>
+    ) -> Float? {
+        let count = Float(range.count)
+        var sumA: Float = 0, sumB: Float = 0
+        for index in range {
+            sumA += a[index]
+            sumB += b[index + shift]
+        }
+        let meanA = sumA / count, meanB = sumB / count
         var covariance: Float = 0, varianceA: Float = 0, varianceB: Float = 0
-        for (a, b) in pairs {
-            covariance += (a - meanA) * (b - meanB)
-            varianceA += (a - meanA) * (a - meanA)
-            varianceB += (b - meanB) * (b - meanB)
+        for index in range {
+            let x = a[index] - meanA, y = b[index + shift] - meanB
+            covariance += x * y
+            varianceA += x * x
+            varianceB += y * y
         }
         guard varianceA > 0, varianceB > 0 else { return nil }
         return covariance / (varianceA * varianceB).squareRoot()
@@ -148,11 +172,55 @@ enum OwnVoice {
 
     /// Mean square of each 20 ms frame.
     static func energies(of samples: [Float]) -> [Float] {
-        stride(from: 0, to: samples.count - frameSamples + 1, by: frameSamples).map { start in
-            var sum: Float = 0
-            for index in start..<(start + frameSamples) { sum += samples[index] * samples[index] }
-            return sum / Float(frameSamples)
+        energies(of: samples[...])
+    }
+
+    private static func energies(of samples: ArraySlice<Float>) -> [Float] {
+        let count = samples.count / frameSamples
+        let chunk = 512
+        return samples.withUnsafeBufferPointer { samples in
+            [Float](unsafeUninitializedCapacity: count) { energies, initialized in
+                // Frames are independent, so chunks of frames run on every core.
+                DispatchQueue.concurrentPerform(iterations: (count + chunk - 1) / chunk) { part in
+                    for frame in (part * chunk)..<min(count, (part + 1) * chunk) {
+                        energies[frame] = meanSquare(samples.baseAddress! + frame * frameSamples)
+                    }
+                }
+                initialized = count
+            }
         }
+    }
+
+    /// Frame energies of samples that arrive in pieces. Whole frames go to every core a block at a time (about five minutes,
+    /// 21 MB, by default); a partial frame waits for the next piece.
+    struct FrameEnergies {
+        private let block: Int
+        private var pending: [Float] = []
+        private var energies: [Float] = []
+
+        init(blockFrames: Int = 16_384) {
+            block = frameSamples * blockFrames
+            pending.reserveCapacity(block + 8_192)
+        }
+
+        mutating func append(_ samples: UnsafeBufferPointer<Float>) {
+            pending.append(contentsOf: samples)
+            guard pending.count >= block else { return }
+            let whole = pending.count - pending.count % frameSamples
+            energies += OwnVoice.energies(of: pending[..<whole])
+            pending.removeFirst(whole)
+        }
+
+        /// A partial frame at the end is dropped.
+        func finish() -> [Float] {
+            energies + OwnVoice.energies(of: pending[...])
+        }
+    }
+
+    private static func meanSquare(_ frame: UnsafePointer<Float>) -> Float {
+        var sum: Float = 0
+        for index in 0..<frameSamples { sum += frame[index] * frame[index] }
+        return sum / Float(frameSamples)
     }
 
     /// Decodes in pieces, so an hour of microphone never sits in memory as samples.
@@ -171,25 +239,15 @@ enum OwnVoice {
         reader.add(output)
         guard reader.startReading() else { throw reader.error ?? AudioExtractionError.cannotCreateExporter }
         defer { reader.cancelReading() }
-        var energies: [Float] = []
-        var sum: Float = 0
-        var filled = 0
+        var energies = FrameEnergies()
         while let buffer = output.copyNextSampleBuffer() {
             if isCancelled() { throw CancellationError() }
             try buffer.withAudioBufferList { list, _ in
                 guard let data = list.first?.mData?.assumingMemoryBound(to: Float.self) else { return }
-                for index in 0..<(Int(list[0].mDataByteSize) / MemoryLayout<Float>.size) {
-                    sum += data[index] * data[index]
-                    filled += 1
-                    if filled == frameSamples {
-                        energies.append(sum / Float(frameSamples))
-                        sum = 0
-                        filled = 0
-                    }
-                }
+                energies.append(UnsafeBufferPointer(start: data, count: Int(list[0].mDataByteSize) / MemoryLayout<Float>.size))
             }
         }
         if reader.status == .failed { throw reader.error ?? AudioExtractionError.cannotCreateExporter }
-        return energies
+        return energies.finish()
     }
 }
