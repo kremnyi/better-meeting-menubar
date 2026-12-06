@@ -7,6 +7,17 @@ import XCTest
 @testable import BetterMeetingApp
 
 final class MeetingCalendarTests: XCTestCase {
+    /// These classes write `==` by hand; a new stored field must be compared there too, as a struct's synthesized `==` would.
+    func testHandWrittenEqualityCoversEveryStoredField() throws {
+        let item = MeetingHistoryItem(title: "Recording", recordedAt: Date(), duration: 30,
+                                      folderURL: URL(fileURLWithPath: "/meeting"), needsTranscription: false, titleWasProvided: false)
+        XCTAssertEqual(Mirror(reflecting: item).children.count, 9, "Compare the new field in MeetingHistoryItem.==")
+        XCTAssertEqual(Mirror(reflecting: try calendarEventFixture()).children.count, 16, "Compare the new field in CalendarEvent.==")
+        XCTAssertNotEqual(try calendarEventFixture(), try calendarEventFixture(id: "other"))
+        XCTAssertNotEqual(item, MeetingHistoryItem(title: "Recording", recordedAt: item.recordedAt, duration: 30, folderURL: item.folderURL,
+                                                  needsTranscription: false, titleWasProvided: false, hasTranscript: true))
+    }
+
     @MainActor
     func testReminderScheduleUpdatesWithoutDuplicatesAndPreservesOtherNotifications() async throws {
         let center = ReminderCenterFixture()
