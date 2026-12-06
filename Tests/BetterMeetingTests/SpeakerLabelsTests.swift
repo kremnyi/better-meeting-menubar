@@ -78,6 +78,51 @@ final class SpeakerLabelsTests: XCTestCase {
         XCTAssertEqual(OwnVoice.label(segments, microphone: [Float](repeating: 0, count: 6_000), mix: mix), segments)
     }
 
+    /// The lag search and frame energies run on every core; each must give the same bits as one thread summing in order.
+    func testOwnVoiceMathMatchesTheSequentialVersion() throws {
+        var state: UInt64 = 42
+        func random() -> Float {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return Float(state >> 40) / Float(1 << 24)
+        }
+        var found = 0
+        for run in 0..<40 {
+            let frames = [500, 3_000, 9_000][run % 3] + Int(random() * 900)
+            let shift = Int(random() * 340) - 170
+            let window = [3_000, 260, 400][run % 3]
+            var mix = (0..<frames).map { ((($0 / (50 + run)) % 3 == 0) ? 0.05 : 0.001) * (0.5 + random()) }
+            if run % 7 == 0 { mix = [Float](repeating: 0, count: frames) }
+            let microphone = (0..<frames).map { frame -> Float in
+                let source = frame + shift
+                return mix.indices.contains(source) ? mix[source] * (0.2 + 0.1 * random()) : (run % 3 == 0 ? 0 : random() * 1e-6)
+            }
+            let lag = OwnVoice.lag(of: microphone, in: mix, frames: window)
+            XCTAssertEqual(lag, SequentialOwnVoice.lag(of: microphone, in: mix, frames: window), "Run \(run)")
+            XCTAssertEqual(OwnVoice.lagScores(of: microphone, in: mix, frames: window)?.map(\.bitPattern),
+                           SequentialOwnVoice.scores(of: microphone, in: mix, frames: window)?.map(\.bitPattern), "Run \(run)")
+            if lag != nil { found += 1 }
+            let samples = (0..<(Int(random() * 5_000) + run)).map { _ in random() * 2 - 1 }
+            XCTAssertEqual(OwnVoice.energies(of: samples).map(\.bitPattern), SequentialOwnVoice.energies(of: samples).map(\.bitPattern))
+        }
+        XCTAssertGreaterThan(found, 20, "Most runs must find a lag, or the comparison checks only nil")
+
+        // Enough frames for several parallel chunks, read in uneven pieces across several small blocks, as from a decoder.
+        let samples = (0..<(OwnVoice.frameSamples * 1_300 + 77)).map { _ in random() * 2 - 1 }
+        let expected = SequentialOwnVoice.energies(of: samples).map(\.bitPattern)
+        XCTAssertEqual(OwnVoice.energies(of: samples).map(\.bitPattern), expected)
+        var streamed = OwnVoice.FrameEnergies(blockFrames: 97)
+        var start = 0
+        try samples.withUnsafeBufferPointer { all in
+            let base = try XCTUnwrap(all.baseAddress)
+            while start < all.count {
+                let count = min(all.count - start, 1 + Int(random() * 900))
+                streamed.append(UnsafeBufferPointer(start: base + start, count: count))
+                start += count
+            }
+        }
+        XCTAssertEqual(streamed.finish().map(\.bitPattern), expected)
+    }
+
     func testCacheReuseInvalidationAndFailedDetection() async throws {
         let folder = makeTempRoot()
         defer { removeTempRoot(folder) }
@@ -168,5 +213,74 @@ final class SpeakerLabelsTests: XCTestCase {
         XCTAssertFalse(turns.isEmpty)
         XCTAssertTrue(turns.allSatisfy(\.isValid))
         print("Speaker check: \(Set(turns.map(\.speaker)).count) speakers, \(turns.count) turns")
+    }
+}
+
+/// The single-threaded lag search and frame energies that OwnVoice replaced, kept to check that the results did not change.
+private enum SequentialOwnVoice {
+    static func lag(of microphone: [Float], in mix: [Float], frames: Int) -> Int? {
+        guard let scores = scores(of: microphone, in: mix, frames: frames) else { return nil }
+        var best: (lag: Int, score: Float)?
+        for (index, score) in scores.enumerated() where !score.isNaN && score > best?.score ?? -.infinity {
+            best = (index - OwnVoice.maximumLagFrames, score)
+        }
+        guard let best, best.score >= 0.3 else { return nil }
+        return best.lag
+    }
+
+    /// One score per lag, NaN where the lag was skipped, so every score is compared, not only the best.
+    static func scores(of microphone: [Float], in mix: [Float], frames: Int) -> [Float]? {
+        let floor: Float = 1e-10
+        let start = loudestWindow(of: microphone, frames: frames)
+        let a = microphone[start..<min(microphone.count, start + frames)].map { log10($0 + floor) }
+        let mixStart = max(0, start - OwnVoice.maximumLagFrames)
+        guard mixStart < mix.count else { return nil }
+        let b = mix[mixStart..<min(mix.count, start + frames + OwnVoice.maximumLagFrames)].map { log10($0 + floor) }
+        let offset = start - mixStart
+        return (-OwnVoice.maximumLagFrames...OwnVoice.maximumLagFrames).map { lag in
+            var pairs: [(Float, Float)] = []
+            for index in a.indices where index + offset + lag >= 0 && index + offset + lag < b.count {
+                pairs.append((a[index], b[index + offset + lag]))
+            }
+            guard pairs.count >= 250, let score = correlation(pairs) else { return .nan }
+            return score
+        }
+    }
+
+    private static func loudestWindow(of energies: [Float], frames: Int) -> Int {
+        guard energies.count > frames else { return 0 }
+        let step = Int(OwnVoice.framesPerSecond) * 60
+        var sum = energies[0..<frames].reduce(0, +)
+        var best = (start: 0, sum: sum)
+        var start = 0
+        while start + step + frames <= energies.count {
+            sum += energies[(start + frames)..<(start + frames + step)].reduce(0, +)
+            sum -= energies[start..<(start + step)].reduce(0, +)
+            start += step
+            if sum > best.sum { best = (start, sum) }
+        }
+        return best.start
+    }
+
+    private static func correlation(_ pairs: [(Float, Float)]) -> Float? {
+        let count = Float(pairs.count)
+        let meanA = pairs.reduce(0) { $0 + $1.0 } / count
+        let meanB = pairs.reduce(0) { $0 + $1.1 } / count
+        var covariance: Float = 0, varianceA: Float = 0, varianceB: Float = 0
+        for (a, b) in pairs {
+            covariance += (a - meanA) * (b - meanB)
+            varianceA += (a - meanA) * (a - meanA)
+            varianceB += (b - meanB) * (b - meanB)
+        }
+        guard varianceA > 0, varianceB > 0 else { return nil }
+        return covariance / (varianceA * varianceB).squareRoot()
+    }
+
+    static func energies(of samples: [Float]) -> [Float] {
+        stride(from: 0, to: samples.count - OwnVoice.frameSamples + 1, by: OwnVoice.frameSamples).map { start in
+            var sum: Float = 0
+            for index in start..<(start + OwnVoice.frameSamples) { sum += samples[index] * samples[index] }
+            return sum / Float(OwnVoice.frameSamples)
+        }
     }
 }
