@@ -99,7 +99,7 @@ final class SpeakerLabelsTests: XCTestCase {
             let lag = OwnVoice.lag(of: microphone, in: mix, frames: window)
             XCTAssertEqual(lag, SequentialOwnVoice.lag(of: microphone, in: mix, frames: window), "Run \(run)")
             XCTAssertEqual(OwnVoice.lagScores(of: microphone, in: mix, frames: window)?.map(\.bitPattern),
-                           SequentialOwnVoice.scores(of: microphone, in: mix, frames: window)?.map(\.bitPattern), "Run \(run)")
+                           SequentialOwnVoice.scores(of: microphone, in: mix, frames: window)?.map { ($0 ?? .nan).bitPattern }, "Run \(run)")
             if lag != nil { found += 1 }
             let samples = (0..<(Int(random() * 5_000) + run)).map { _ in random() * 2 - 1 }
             XCTAssertEqual(OwnVoice.energies(of: samples).map(\.bitPattern), SequentialOwnVoice.energies(of: samples).map(\.bitPattern))
@@ -219,17 +219,18 @@ final class SpeakerLabelsTests: XCTestCase {
 /// The single-threaded lag search and frame energies that OwnVoice replaced, kept to check that the results did not change.
 private enum SequentialOwnVoice {
     static func lag(of microphone: [Float], in mix: [Float], frames: Int) -> Int? {
-        guard let scores = scores(of: microphone, in: mix, frames: frames) else { return nil }
         var best: (lag: Int, score: Float)?
-        for (index, score) in scores.enumerated() where !score.isNaN && score > best?.score ?? -.infinity {
-            best = (index - OwnVoice.maximumLagFrames, score)
+        guard let scores = scores(of: microphone, in: mix, frames: frames) else { return nil }
+        for (index, score) in scores.enumerated() {
+            guard let score else { continue }
+            if score > best?.score ?? -.infinity { best = (index - OwnVoice.maximumLagFrames, score) }
         }
         guard let best, best.score >= 0.3 else { return nil }
         return best.lag
     }
 
-    /// One score per lag, NaN where the lag was skipped, so every score is compared, not only the best.
-    static func scores(of microphone: [Float], in mix: [Float], frames: Int) -> [Float]? {
+    /// One score per lag, nil where the old loop skipped the lag.
+    static func scores(of microphone: [Float], in mix: [Float], frames: Int) -> [Float?]? {
         let floor: Float = 1e-10
         let start = loudestWindow(of: microphone, frames: frames)
         let a = microphone[start..<min(microphone.count, start + frames)].map { log10($0 + floor) }
@@ -242,8 +243,8 @@ private enum SequentialOwnVoice {
             for index in a.indices where index + offset + lag >= 0 && index + offset + lag < b.count {
                 pairs.append((a[index], b[index + offset + lag]))
             }
-            guard pairs.count >= 250, let score = correlation(pairs) else { return .nan }
-            return score
+            guard pairs.count >= 250 else { return nil }
+            return correlation(pairs)
         }
     }
 
