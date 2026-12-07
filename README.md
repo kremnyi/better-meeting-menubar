@@ -135,6 +135,10 @@ recording runs, the Mac does not sleep from inactivity.
   notifications when the menu is closed. A built-in microphone that goes almost
   silent also gets a warning that stays until the recording ends: a call app that
   opens it with voice processing can lower what other apps hear by about 35 dB.
+  Any microphone that sends only exact zeros gets **Microphone sends only
+  silence**: after 10 seconds when it has sent no sound since the recording
+  started, or after 5 minutes when it sent sound before, because noise gates and
+  virtual microphones send zeros while you only listen.
 - Local transcription with Parakeet v3 (25 European languages, automatic
   language detection) or Whisper (more languages, one pass per selected
   language).
@@ -151,7 +155,15 @@ recording runs, the Mac does not sleep from inactivity.
   the microphone. Both are off by default. Zoom, Teams, FaceTime and Webex are
   suggested after 5 seconds; other apps, messengers and browsers included, after
   30 seconds. The suggestion names the app when macOS tells which one it is.
-- Search across meeting titles and transcript text, including your own edits.
+  With **Detect meetings automatically** on, the app also offers to stop your
+  recording when the call ends: when the apps that used the microphone during the
+  recording (for at least the same 5 or 30 seconds) leave it for 10 seconds. It
+  never starts or stops a recording on its own.
+- Search across meeting titles, calendar events, and transcript text, including
+  your own edits. Results are ranked: title matches first, then calendar, then
+  transcript, and an exact phrase first. A word also finds its other endings
+  ("зустріч" finds "зустрічі", "schedule" finds "scheduled"), and a small typo in
+  a word of 5 or more letters still matches. Quotes require the exact phrase.
 - Rename, re-transcribe with other settings, copy the transcript, show in
   Finder, or move a meeting to the Trash.
 - **Open in** Claude app, Claude Code, Codex app, or Codex CLI: starts a new,
@@ -160,7 +172,9 @@ recording runs, the Mac does not sleep from inactivity.
   meeting folder; the two CLIs start in Terminal in the meeting folder.
 - **MCP server** for Claude Code, the Claude app, Codex app, and Codex CLI: the AI
   app can search and read all your meetings. See [Use with AI apps (MCP)](#use-with-ai-apps-mcp).
-- Retry or resume unfinished transcriptions, one at a time or all together.
+- Retry or resume unfinished transcriptions, one at a time or all together. If
+  the app stopped twice while it transcribed the same meeting, **Transcribe all**
+  skips that meeting and its row says so. You can still transcribe it alone.
 - Export bundles with screenshots, screen text, and a timeline for use with
   other tools.
 - In-app updates with Sparkle, with optional beta releases.
@@ -209,7 +223,7 @@ Tools:
 | Tool | What it returns |
 |---|---|
 | `list_meetings` | Meetings, newest first, filtered by date (`2026-11-30`, `today`, `yesterday`, `7d`, `36h`) |
-| `search_meetings` | Meetings whose title, transcript, or calendar event has the text, with matching lines and timecodes |
+| `search_meetings` | Meetings whose title, transcript, or calendar event matches, best first, each with up to three matching passages and their timecodes |
 | `get_meeting` | Metadata, calendar event, and file list |
 | `get_transcript` | `transcript.md` (with your edits) or timed segments, for the whole meeting or a time range. Markdown joins a speaker's consecutive lines into turns of up to a minute; `turns: false` keeps one line per segment |
 | `get_audio` | Up to 60 seconds of audio as a 16 kHz mono M4A clip, and its file path |

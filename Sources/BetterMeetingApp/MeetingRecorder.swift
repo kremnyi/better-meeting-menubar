@@ -17,15 +17,19 @@ enum CaptureMode {
 
 struct RecordingAudioHealth {
     static let quietMicrophoneTitle = "Microphone is almost silent"
+    static let silentMicrophoneTitle = "Microphone sends only silence"
     let microphoneMissing: Bool
     let systemMissing: Bool
     var microphoneQuiet = false
+    /// Every sample was exactly zero for the limit: the device or stream delivers nothing, on any microphone type.
+    var microphoneSilent = false
     var warning: String? {
         switch (microphoneMissing, systemMissing) {
         case (true, true): "Audio sources stopped sending data"
         case (true, false): "Microphone stopped sending audio"
         case (false, true): "System audio stopped sending data"
-        case (false, false): microphoneQuiet ? Self.quietMicrophoneTitle : nil
+        case (false, false):
+            microphoneSilent ? Self.silentMicrophoneTitle : microphoneQuiet ? Self.quietMicrophoneTitle : nil
         }
     }
 }
@@ -38,6 +42,10 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
         var detected = false
         /// When the microphone last fell below the meter's floor and stayed there.
         var microphoneQuietSince: ContinuousClock.Instant?
+        /// When the microphone's samples last turned exactly zero and stayed so. Any nonzero sample clears it.
+        var microphoneSilentSince: ContinuousClock.Instant?
+        /// The microphone sent a nonzero sample during this recording.
+        var microphoneHeard = false
         /// The microphone was silent past the limit once. Voice processing lets loud speech through now and then, so a
         /// heard frame does not prove the microphone is back; the warning stays until the recording ends.
         var microphoneWasQuiet = false
@@ -53,6 +61,12 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
     /// lowers what other apps hear by about 35 dB. Other microphones can have a lower floor, so only this one is watched.
     var watchesQuietMicrophone = false
     nonisolated static let quietMicrophoneLimit: Duration = .seconds(10)
+    /// A microphone that never sent a nonzero sample is broken or held by another app: a live room is never exact zeros.
+    /// The limit only has to outlast a stream that opens silent for a moment. The microphone is not reopened: nothing
+    /// shows that `SCStream.updateConfiguration` keeps the recording file intact.
+    nonisolated static let silentMicrophoneLimit: Duration = .seconds(10)
+    /// After sound, exact zeros can be a noise gate (Krisp, a virtual or USB microphone) while the user listens.
+    nonisolated static let silentAfterSoundLimit: Duration = .seconds(300)
     nonisolated var hasDetectedAudio: Bool { meter.withLock { $0.detected } }
 
     private var stream: SCStream?
@@ -99,12 +113,17 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
         let missing = { (type: SCStreamOutputType) in
             levels[type].map { $0.time.duration(to: time) >= .seconds(10) } ?? true
         }
-        let (quietSince, wasQuiet) = meter.withLock { ($0.microphoneQuietSince, $0.microphoneWasQuiet) }
+        let (quietSince, wasQuiet, silentSince, heard) = meter.withLock {
+            ($0.microphoneQuietSince, $0.microphoneWasQuiet, $0.microphoneSilentSince, $0.microphoneHeard)
+        }
         return RecordingAudioHealth(
             microphoneMissing: missing(.microphone) || microphone?.isConnected == false,
             systemMissing: missing(.audio),
             microphoneQuiet: watchesQuietMicrophone
-                && (wasQuiet || quietSince.map { $0.duration(to: time) >= Self.quietMicrophoneLimit } == true)
+                && (wasQuiet || quietSince.map { $0.duration(to: time) >= Self.quietMicrophoneLimit } == true),
+            microphoneSilent: silentSince.map {
+                $0.duration(to: time) >= (heard ? Self.silentAfterSoundLimit : Self.silentMicrophoneLimit)
+            } == true
         )
     }
 
@@ -300,15 +319,22 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
         guard meter.withLock({ state in
             state.levels[type].map { $0.time.duration(to: now) >= .milliseconds(100) } ?? true
         }) else { return }
-        guard let level = Self.meterLevel(sampleBuffer) else { return }
-        recordLevel(level, type: type, at: now)
+        guard let reading = Self.meterReading(sampleBuffer) else { return }
+        recordLevel(reading.level, type: type, at: now, digitalSilence: reading.digitalSilence)
     }
 
-    nonisolated func recordLevel(_ level: Double, type: SCStreamOutputType, at time: ContinuousClock.Instant) {
+    /// `digitalSilence` is separate from a level of 0 because a quiet microphone (below -60 dBFS) also meters 0.
+    nonisolated func recordLevel(
+        _ level: Double, type: SCStreamOutputType, at time: ContinuousClock.Instant, digitalSilence: Bool = false
+    ) {
         meter.withLock { state in
             state.levels[type] = Level(value: level, time: time)
             state.detected = state.detected || level > 0
             if type == .microphone {
+                state.microphoneSilentSince = digitalSilence ? state.microphoneSilentSince ?? time : nil
+                state.microphoneHeard = state.microphoneHeard || !digitalSilence
+                // Exact zeros are their own fault. Counting them as quiet would also arm the quiet warning for the rest of the recording.
+                if digitalSilence { state.microphoneQuietSince = nil; return }
                 if level > 0, let since = state.microphoneQuietSince, since.duration(to: time) >= Self.quietMicrophoneLimit {
                     state.microphoneWasQuiet = true
                 }
@@ -317,7 +343,7 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
         }
     }
 
-    nonisolated static func meterLevel(_ sampleBuffer: CMSampleBuffer) -> Double? {
+    nonisolated static func meterReading(_ sampleBuffer: CMSampleBuffer) -> (level: Double, digitalSilence: Bool)? {
         let frames = sampleBuffer.numSamples
         guard frames > 0, let description = sampleBuffer.formatDescription,
               let format = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee else { return nil }
@@ -329,21 +355,21 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
     /// Interleaved channels share one buffer with a channel-count stride; non-interleaved channels each have their own.
     nonisolated static func meterLevel(
         _ buffers: UnsafeMutableAudioBufferListPointer, format: AudioStreamBasicDescription, frames: Int
-    ) -> Double {
+    ) -> (level: Double, digitalSilence: Bool) {
         let channels = Int(format.mChannelsPerFrame)
         let bytes = Int(format.mBitsPerChannel) / 8
         let flags = format.mFormatFlags
         let isFloat = flags & kAudioFormatFlagIsFloat != 0
         let isInteger = flags & kAudioFormatFlagIsSignedInteger != 0
         guard channels > 0, format.mFormatID == kAudioFormatLinearPCM,
-              isFloat ? bytes == 4 : isInteger && (bytes == 2 || bytes == 4) else { return 0 }
+              isFloat ? bytes == 4 : isInteger && (bytes == 2 || bytes == 4) else { return (0, false) }
         let nonInterleaved = flags & kAudioFormatFlagIsNonInterleaved != 0
         let stride = nonInterleaved ? 1 : channels
         var peakRMS: Float = 0
         var samples: [Float] = []
         for channel in 0..<channels {
             let index = nonInterleaved ? channel : 0
-            guard index < buffers.count, let data = buffers[index].mData else { return 0 }
+            guard index < buffers.count, let data = buffers[index].mData else { return (0, false) }
             let count = min(frames, Int(buffers[index].mDataByteSize) / (bytes * stride))
             guard count > 0 else { continue }
             let offset = nonInterleaved ? 0 : channel
@@ -366,8 +392,8 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
             }
             peakRMS = max(peakRMS, rms)
         }
-        guard peakRMS.isFinite, peakRMS > 0 else { return 0 }
-        return min(1, max(0, (20 * log10(Double(peakRMS)) + 60) / 60))
+        guard peakRMS.isFinite, peakRMS > 0 else { return (0, peakRMS == 0) }
+        return (min(1, max(0, (20 * log10(Double(peakRMS)) + 60) / 60)), false)
     }
 
     nonisolated func recordingOutputDidFinishRecording(_ recordingOutput: SCRecordingOutput) {

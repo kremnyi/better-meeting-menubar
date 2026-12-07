@@ -101,7 +101,7 @@ struct MeetingHistorySection: View {
                                     isNew: item.folderURL == model.completedFolder
                                         && !model.failedTranscriptionFolders.contains(item.folderURL.standardizedFileURL),
                                     canEdit: model.state == .idle && !model.processing.isProcessing && model.historyError == nil,
-                                    status: rowStatus(item)
+                                    status: rowStatus(item), stops: model.appStops(item)
                                 )
                                 .frame(height: Self.rowHeight)
                                 .overlay(alignment: .top) {
@@ -161,9 +161,12 @@ struct MeetingHistorySection: View {
         return item.needsTranscription ? .notTranscribed : nil
     }
 
-    func historyRow(_ item: MeetingHistoryItem, isNew: Bool, canEdit: Bool, status: MeetingRowStatus? = nil) -> some View {
+    func historyRow(_ item: MeetingHistoryItem, isNew: Bool, canEdit: Bool, status: MeetingRowStatus? = nil, stops: Int = 0) -> some View {
         let badge: MeetingRowStatus? = item.recoveryFolder != nil ? .recoveryRequired
             : status ?? (item.needsTranscription ? .notTranscribed : nil)
+        // Not while a job works on the row, or the row waits in the queue or shows a failure.
+        let heldNote: String? = stops >= MeetingArtifacts.deathLimit && (status == nil || status == .notTranscribed)
+            ? "Stopped the app \(stops == 2 ? "twice" : "\(stops) times"). Transcribe it alone." : nil
         return HStack(spacing: 10) {
             Button {
                 open(item)
@@ -183,11 +186,16 @@ struct MeetingHistorySection: View {
                     .font(.callout)
 
                     HStack(spacing: 4) {
-                        Text(Self.dayTitle(item.recordedAt) + ", " + item.recordedAt.formatted(date: .omitted, time: .shortened))
-                        // A recording that is still being saved has no duration yet; "0 sec" would read as empty.
-                        if item.duration >= 1 {
-                            Text("·")
-                            Text(Timecode.readable(item.duration))
+                        if let heldNote {
+                            // Short on purpose: the row is one line tall. The tooltip holds the full text.
+                            Text(heldNote)
+                        } else {
+                            Text(Self.dayTitle(item.recordedAt) + ", " + item.recordedAt.formatted(date: .omitted, time: .shortened))
+                            // A recording that is still being saved has no duration yet; "0 sec" would read as empty.
+                            if item.duration >= 1 {
+                                Text("·")
+                                Text(Timecode.readable(item.duration))
+                            }
                         }
                     }
                     .font(.caption)
@@ -198,7 +206,7 @@ struct MeetingHistorySection: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(Self.rowHelp(item))
+            .help(Self.rowHelp(item) + (heldNote == nil ? "" : "\n" + AppModel.heldMessage(stops: stops)))
             .accessibilityLabel(item.needsTranscription
                 ? "Open \(item.title), \(item.recordedAt.formatted(date: .abbreviated, time: .standard)), in Finder"
                 : "Open transcript of \(item.title), \(item.recordedAt.formatted(date: .abbreviated, time: .standard))")

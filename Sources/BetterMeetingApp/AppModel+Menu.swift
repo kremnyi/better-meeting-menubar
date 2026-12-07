@@ -138,6 +138,8 @@ extension AppModel {
             alert.addButton(withTitle: "Quit Anyway")
             guard confirm(alert) == .alertSecondButtonReturn else { return .terminateCancel }
             guard state == .recording || state == .stopping else {
+                // A chosen quit stops the job; it must not count as a crash at the next launch.
+                processing.endAttempt(succeeded: false)
                 recording.cancelStart()
                 return .terminateNow
             }

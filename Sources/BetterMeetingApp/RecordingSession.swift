@@ -14,6 +14,8 @@ final class RecordingSession: ObservableObject {
         case Self.noAudioTitle: "Check your microphone and meeting audio."
         case RecordingAudioHealth.quietMicrophoneTitle:
             "A call app may be holding it with voice processing, so your voice can be missing. Try headphones with a microphone."
+        case RecordingAudioHealth.silentMicrophoneTitle:
+            "Check the microphone's mute switch, and other apps that use it."
         default: "Check the source if audio is expected."
         }
     }
@@ -226,6 +228,7 @@ final class RecordingSession: ObservableObject {
             let microphone = model.selectedMicrophoneID
             let onDefault = microphone.isEmpty || microphone == AVCaptureDevice.default(for: .audio)?.uniqueID
             model.meetingDetector.ownRecordingStarted(onWatchedMicrophone: onDefault)
+            model.meetingDetector.watchCallEnd(recordingID: recordingID)
         }
         statusText = captureMode == .audioOnly
             ? "Recording system audio and microphone. No screen video is saved."
@@ -336,6 +339,7 @@ final class RecordingSession: ObservableObject {
         audioWarningTitle = Self.noAudioTitle
         diskSpace = nil
         id = nil
+        model.meetingDetector.recordingEnded()
         model.meters.update(microphone: 0, system: 0)
     }
 }

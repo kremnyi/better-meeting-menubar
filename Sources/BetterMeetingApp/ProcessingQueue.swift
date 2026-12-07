@@ -58,6 +58,9 @@ final class ProcessingQueue: ObservableObject {
     private(set) var task: Task<Void, Never>?
     private var jobTask: Task<Bool, Never>?
     private var failedOptions: (folder: URL, options: TranscriptionOptions)?
+    /// The meeting whose attempt marker this process wrote, and the deaths the marker held before. Both are nil between jobs.
+    private(set) var markedFolder: URL?
+    private var markedDeaths = 0
     var trash = FileManager.moveToTrash
     var readableTimeout = AudioExtractor.readableTimeout(recorded:)
     unowned let model: AppModel
@@ -217,12 +220,24 @@ final class ProcessingQueue: ObservableObject {
         return Double(audio.length) / audio.fileFormat.sampleRate
     }
 
+    /// Ends the marker of the running job in any way the process survives, and on a normal quit. The next scan
+    /// then sees a leftover marker only when the process died.
+    func endAttempt(succeeded: Bool) {
+        guard let folder = markedFolder else { return }
+        markedFolder = nil
+        MeetingArtifacts.endAttempt(in: folder, deaths: markedDeaths, succeeded: succeeded)
+    }
+
     func finishRecording(_ run: ProcessingRun, inBatch: Bool = false) async -> Bool {
         var folder = run.folder
         var replacing = run.replacing
         var export: Task<Void, Error>?
         do {
             try Task.checkCancellation()
+            markedDeaths = MeetingArtifacts.beginAttempt(in: folder)
+            markedFolder = folder.standardizedFileURL
+            // Runs before the catch below, so its history refresh finds the marker gone.
+            defer { endAttempt(succeeded: false) }
             try MeetingArtifacts.recoverTranscript(in: folder)
             if let saved = MeetingArtifacts.meeting(in: folder), !saved.needsTranscription {
                 replacing = saved
@@ -292,11 +307,13 @@ final class ProcessingQueue: ObservableObject {
                 try Task.checkCancellation()
                 if let generatedTitle {
                     folder = try MeetingArtifacts.renameDirectory(folder, title: generatedTitle, recordedAt: recordedAt)
+                    markedFolder = folder.standardizedFileURL
                     title = generatedTitle
                     self.title = generatedTitle
                 }
             } else if replacing == nil, let folderTitle = run.folderTitle, title != folderTitle {
                 folder = try MeetingArtifacts.renameDirectory(folder, title: title, recordedAt: recordedAt)
+                markedFolder = folder.standardizedFileURL
             }
             if let replacing {
                 try MeetingArtifacts.replaceTranscript(for: replacing, duration: duration, segments: segments, speechSettings: run.settings)
@@ -322,6 +339,7 @@ final class ProcessingQueue: ObservableObject {
                 )
             }
 
+            endAttempt(succeeded: true)
             model.transcriptSaved(in: folder)
             let meeting = MeetingArtifacts.meeting(in: folder)
             if !inBatch {

@@ -67,7 +67,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     func applicationWillFinishLaunching(_ notification: Notification) {
         MeetingNotifications.center?.delegate = self
         MeetingNotifications.center?.setNotificationCategories([
-            CalendarReminder.category, MeetingNotifications.transcriptReady, MicrophoneMeeting.category
+            CalendarReminder.category, MeetingNotifications.transcriptReady, MicrophoneMeeting.category,
+            CallEnded.category
         ])
     }
 
@@ -84,9 +85,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             return await shouldPresentDiskWarning(request) ? [.banner, .list] : []
         case MicrophoneMeeting.categoryID:
             return await shouldPresentMicrophoneMeeting() ? [.banner, .list, .sound] : []
+        case CallEnded.categoryID:
+            return await shouldPresentCallEnded(request) ? [.banner, .list, .sound] : []
         default:
             return [.banner, .list]
         }
+    }
+
+    /// The recording may have stopped, or another one begun, between posting and presenting.
+    func shouldPresentCallEnded(_ request: UNNotificationRequest) -> Bool {
+        model?.detectsMeetings == true && model?.state == .recording && model?.recording.id == CallEnded.recording(in: request)
+    }
+
+    /// Stops only the recording the offer was posted for, and only by the Stop action; a click just opens the menu.
+    func stopCallRecording(_ request: UNNotificationRequest, action: String) {
+        guard action == UNNotificationDefaultActionIdentifier || action == CallEnded.stopActionID else { return }
+        MeetingNotifications.remove(request.identifier)
+        if action == CallEnded.stopActionID, let model, model.state == .recording,
+           model.recording.id == CallEnded.recording(in: request) {
+            model.recording.finish(stoppingCapture: true)
+        }
+        showMenu()
     }
 
     /// The call may have ended, or a recording may have started, between posting and presenting.
@@ -121,6 +140,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         switch request.content.categoryIdentifier {
         case CalendarReminder.categoryID: await handleCalendarReminder(request, action: response.actionIdentifier)
         case MicrophoneMeeting.categoryID: startMicrophoneRecording(action: response.actionIdentifier)
+        case CallEnded.categoryID: stopCallRecording(request, action: response.actionIdentifier)
         default: openNotification(request, action: response.actionIdentifier)
         }
     }

@@ -287,21 +287,43 @@ final class MCPServerTests: XCTestCase {
         }
     }
 
-    /// Search must find the user's edits in transcript.md and show the matching line with its timecode.
-    func testSearchShowsMatchingLinesFromEditedTranscript() async throws {
+    /// Search must find the user's edits in transcript.md and show each passage with its timecode, best passage first.
+    func testSearchShowsPassagesWithTimecodesFromEditedTranscript() async throws {
         let folder = try makeMeeting("Design review", segments: [TranscriptSegment(start: 61, end: 64, text: "Next step", language: nil)])
         _ = try makeMeeting("Other", at: Date(timeIntervalSince1970: 1_780_000_000))
         let file = folder.appendingPathComponent("transcript.md")
-        try (try String(contentsOf: file, encoding: .utf8) + "[00:02:05] Speaker 1: The büdget is approved\n")
+        try (try String(contentsOf: file, encoding: .utf8)
+            + "[00:01:30] Speaker 1: The budget was late\n[00:02:05] Speaker 1: The büdget and the schedule are approved\n")
             .write(to: file, atomically: true, encoding: .utf8)
 
-        let result = try await call(tools(), "search_meetings", ["query": "BUDGET"])
+        let result = try await call(tools(), "search_meetings", ["query": "BUDGET schedules"])
         let found = try object(result.text)
 
         guard case .array(let meetings)? = found["meetings"] else { return XCTFail(result.text) }
         XCTAssertEqual(found["total"], 1)
         XCTAssertEqual(meetings.first?["id"], .string(folder.lastPathComponent))
-        XCTAssertEqual(meetings.first?["matching_lines"], ["[00:02:05] Speaker 1: The büdget is approved"])
+        XCTAssertEqual(meetings.first?["matching_passages"], [
+            ["time": "00:02:05", "text": "Speaker 1: The büdget and the schedule are approved"],
+            ["time": "00:01:30", "text": "Speaker 1: The budget was late"],
+        ])
+    }
+
+    /// An agent reads the first result first, so the best meeting must come first and the passages must stay short.
+    func testSearchReturnsMeetingsBestFirstWithAtMostThreeShortPassages() async throws {
+        let late = Date(timeIntervalSince1970: 1_791_000_000)
+        _ = try makeMeeting("Weekly", at: late, segments: [TranscriptSegment(start: 5, end: 9, text: "We talked about the roadmap", language: nil)])
+        let titled = try makeMeeting("Roadmap", segments: (0..<8).map {
+            TranscriptSegment(start: Double($0) * 10, end: Double($0) * 10 + 5, text: "roadmap " + String(repeating: "x", count: 400), language: nil)
+        })
+
+        let found = try object(try await call(tools(), "search_meetings", ["query": "roadmap"]).text)
+
+        guard case .array(let meetings)? = found["meetings"], case .array(let passages)? = meetings.first?["matching_passages"] else {
+            return XCTFail("no meetings")
+        }
+        XCTAssertEqual(meetings.first?["id"], .string(titled.lastPathComponent), "The older meeting with the word in its title ranks first")
+        XCTAssertEqual(passages.count, 3)
+        XCTAssertTrue(passages.allSatisfy { ($0["text"]?.string?.count ?? 999) <= 200 && $0["time"]?.string?.count == 8 })
     }
 
     func testListFiltersByDayInclusively() async throws {

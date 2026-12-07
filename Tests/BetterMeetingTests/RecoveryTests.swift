@@ -1064,14 +1064,14 @@ final class RecoveryTests: XCTestCase {
     }
 
     private func measured(_ buffer: AVAudioPCMBuffer) throws -> Double {
-        try XCTUnwrap(MeetingRecorder.meterLevel(audioSampleBuffer(buffer)))
+        try XCTUnwrap(MeetingRecorder.meterReading(audioSampleBuffer(buffer))?.level)
     }
 
     private func recordLevel(
         of sample: CMSampleBuffer, on recorder: MeetingRecorder, type: SCStreamOutputType,
         at time: ContinuousClock.Instant = .now
     ) throws {
-        recorder.recordLevel(try XCTUnwrap(MeetingRecorder.meterLevel(sample)), type: type, at: time)
+        recorder.recordLevel(try XCTUnwrap(MeetingRecorder.meterReading(sample)?.level), type: type, at: time)
     }
 
     @MainActor

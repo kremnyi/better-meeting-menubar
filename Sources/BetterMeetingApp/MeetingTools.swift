@@ -32,6 +32,8 @@ struct MeetingTools {
     /// The longest text in one reply.
     let textLimit: Int
     let allowed: () -> Bool
+    /// Kept between calls so a search reuses the transcript index while the files stay the same.
+    private let library = MeetingLibrary()
 
     init(root: URL, clipsFolder: URL = Self.defaultClipsFolder, textLimit: Int = Self.maxTextCharacters,
          allowed: @escaping () -> Bool) {
@@ -63,10 +65,12 @@ struct MeetingTools {
                           "limit": ["type": "integer", "minimum": 1, "maximum": 500, "description": "Most meetings to return. The default is 50."],
                       ]),
             Self.tool("search_meetings", title: "Search meetings",
-                      description: "Finds meetings whose title, transcript, or calendar event (title, attendees) contains the text. "
-                          + "Each result shows up to 5 matching transcript lines with their timecodes.",
+                      description: "Finds meetings by title, transcript, or calendar event (title, attendees), best match first. "
+                          + "Word endings and small typos do not matter. Put the text in quotes to require the exact phrase. "
+                          + "Each result shows up to 3 matching transcript passages with their timecodes; "
+                          + "read around one with get_transcript from and to.",
                       properties: [
-                          "query": ["type": "string", "description": "The text to find. Case and accents do not matter."],
+                          "query": ["type": "string", "description": "The words or phrase to find. Case, accents, and word endings do not matter."],
                           "limit": ["type": "integer", "minimum": 1, "maximum": 100, "description": "Most meetings to return. The default is 20."],
                       ], required: ["query"]),
             Self.tool("get_meeting", title: "Get meeting details",
@@ -151,15 +155,18 @@ struct MeetingTools {
             throw ToolError("Give the text to find in query.")
         }
         let limit = try Self.limit(arguments["limit"], default: 20, maximum: 100)
-        let matches = MeetingLibrary().search(try meetings(), query: query)
+        let found = library.ranked(try meetings(), query: query)
+        let matches = found.meetings
         let results: [JSON] = matches.prefix(limit).map { meeting in
-            let markdown = try? String(contentsOf: meeting.folderURL.appendingPathComponent("transcript.md"), encoding: .utf8)
-            let lines = (markdown ?? "").components(separatedBy: .newlines)
-                .filter { $0.localizedStandardContains(query) }
-                .prefix(5)
-                .map { JSON.string(String($0.prefix(300))) }
+            let markdown = (try? String(contentsOf: meeting.folderURL.appendingPathComponent("transcript.md"), encoding: .utf8)) ?? ""
+            // A few short passages keep the reply small; get_transcript with from and to reads the rest.
+            let passages = found.query.map { MeetingSearch.passages(in: markdown, matching: $0, limit: 3) } ?? []
             guard case .object(var fields) = summary(meeting) else { return [:] }
-            fields["matching_lines"] = .array(Array(lines))
+            fields["matching_passages"] = .array(passages.map { passage in
+                var entry: [String: JSON] = ["text": .string(String(passage.text.prefix(200)))]
+                entry["time"] = passage.time.map { .string(Timecode.string($0)) }
+                return .object(entry)
+            })
             return .object(fields)
         }
         return fitting(results, total: matches.count, note: "Ask with a smaller limit or a more exact query.")

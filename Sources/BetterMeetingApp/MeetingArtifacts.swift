@@ -351,6 +351,45 @@ enum MeetingArtifacts {
         return merged
     }
 
+    /// Beside a meeting while a job transcribes it. Its number counts starts that have not ended, so a process
+    /// that dies mid-job leaves the proof and the next start adds one. A job the process survives takes its own start back.
+    static let attemptMarkerName = ".transcription-attempts"
+    /// Deaths during one meeting's transcription after which batches skip it.
+    static let deathLimit = 2
+
+    static func attempts(in folder: URL) -> Int {
+        let url = folder.appendingPathComponent(attemptMarkerName)
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return 0 }
+        // A marker cut short by the crash itself still proves a start.
+        return max(1, Int(text.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 1)
+    }
+
+    /// Writes the marker before the job runs and returns the starts that never ended, that is, the deaths so far.
+    static func beginAttempt(in folder: URL) -> Int {
+        let before = attempts(in: folder)
+        try? String(before + 1).write(to: folder.appendingPathComponent(attemptMarkerName), atomically: true, encoding: .utf8)
+        return before
+    }
+
+    /// Ends a job the process survived. Only a saved transcript clears the deaths, so a failed or cancelled
+    /// manual run of a held meeting leaves it held.
+    static func endAttempt(in folder: URL, deaths: Int, succeeded: Bool) {
+        let url = folder.appendingPathComponent(attemptMarkerName)
+        if succeeded || deaths == 0 {
+            try? FileManager.default.removeItem(at: url)
+        } else {
+            try? String(deaths).write(to: url, atomically: true, encoding: .utf8)
+        }
+    }
+
+    /// Marker counts for a scan, by standardized folder; folders without a marker are left out.
+    static func attemptCounts(of meetings: [MeetingHistoryItem]) -> [URL: Int] {
+        meetings.reduce(into: [:]) { counts, meeting in
+            let count = attempts(in: meeting.folderURL)
+            if count > 0 { counts[meeting.folderURL.standardizedFileURL] = count }
+        }
+    }
+
     static func hasMedia(in folder: URL) -> Bool {
         FileManager.default.fileExists(atPath: recordingURL(in: folder).path)
     }

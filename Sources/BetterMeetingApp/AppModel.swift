@@ -51,6 +51,8 @@ final class AppModel: ObservableObject {
         didSet { updateRetryableMeeting() }
     }
     @Published private(set) var historyTotalBytes: Int64 = 0
+    /// Marker counts from the last scan, by folder; see `MeetingArtifacts.attemptMarkerName`.
+    @Published private(set) var attemptCounts: [URL: Int] = [:]
     var isTranscribingBatch: Bool { processing.batchTotal > 0 }
     var transcriptionBatchWaiting: Int { max(0, processing.batchTotal - processing.batchIndex) }
     var isCapturing: Bool { state == .preparing || state == .recording || state == .stopping }
@@ -454,7 +456,23 @@ final class AppModel: ObservableObject {
     }
 
     var transcribableRecordings: [MeetingHistoryItem] {
-        historyError == nil ? unfinishedRecordings.filter { $0.recoveryFolder == nil } : []
+        historyError == nil ? unfinishedRecordings.filter { $0.recoveryFolder == nil && !isHeld($0) } : []
+    }
+
+    /// Times the app died while it transcribed this meeting. The marker of a job that runs now is not a death.
+    /// A meeting with a saved transcript is never held: a failed re-transcription leaves that transcript intact.
+    func appStops(_ item: MeetingHistoryItem) -> Int {
+        guard item.needsTranscription else { return 0 }
+        let folder = item.folderURL.standardizedFileURL
+        let running = processing.markedFolder == folder ? 1 : 0
+        return max(0, (attemptCounts[folder] ?? 0) - running)
+    }
+
+    /// A held meeting stays out of "Transcribe all"; the user can still transcribe it alone.
+    func isHeld(_ item: MeetingHistoryItem) -> Bool { appStops(item) >= MeetingArtifacts.deathLimit }
+
+    static func heldMessage(stops: Int) -> String {
+        "Transcription stopped the app \(stops == 2 ? "twice" : "\(stops) times"). Transcribe it alone or check the audio."
     }
 
     func retryTranscriptRecovery(_ item: MeetingHistoryItem) {
@@ -548,7 +566,7 @@ final class AppModel: ObservableObject {
             }
             do {
                 let meetings = try scan(root)
-                await self?.showHistory(meetings)
+                await self?.showHistory(meetings, attempts: MeetingArtifacts.attemptCounts(of: meetings))
             } catch {
                 await self?.showHistoryError(error, root: root)
             }
@@ -560,8 +578,9 @@ final class AppModel: ObservableObject {
         historyError = error.localizedDescription
     }
 
-    private func showHistory(_ meetings: [MeetingHistoryItem]) {
+    private func showHistory(_ meetings: [MeetingHistoryItem], attempts: [URL: Int]) {
         guard !Task.isCancelled else { return }
+        if attempts != attemptCounts { attemptCounts = attempts }
         if historyError != nil { historyError = nil }
         let completed = meetings.filter { !$0.needsTranscription }
         let unfinished = meetings.filter(\.needsTranscription)

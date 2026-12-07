@@ -42,8 +42,8 @@ struct MeetingOptionsView: View {
             Text("Suggest recording").font(.headline)
             CalendarReminderOptionsView(calendar: calendar, reminders: calendar.reminders)
             Toggle("Detect meetings automatically", isOn: $detectsMeetings)
-                .setting(help: "Notifies you when another app has used the microphone for half a minute. Nothing is recorded on its own.",
-                         caption: "For calls that aren’t on your calendar.")
+                .setting(help: "Notifies you when another app has used the microphone for half a minute. While you record, it also notifies you when that app stops. Nothing is recorded or stopped on its own.",
+                         caption: "Offers to start for calls that aren’t on your calendar, and to stop when the call ends.")
         }
         .toggleStyle(.checkbox)
         .task { await calendar.refresh() }
