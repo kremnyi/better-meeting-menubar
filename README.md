@@ -261,6 +261,17 @@ Some meetings also have `speaker_turns.json` (speaker labels), `calendar.json`
 (started from a calendar event), or `artifacts/` (export bundle). The `pass_*.json`
 files are safe to delete.
 
+After a transcript is saved, the app shrinks `recording.mp4` in the background: it
+re-encodes the video with the Mac's hardware HEVC encoder at about 450 kbps and the
+audio as AAC (up to 128 kbps), which takes a meeting from about 630 MB to about 250 MB per
+hour. It runs only while you are not recording or transcribing, and it replaces the
+file only when the copy has the same length and tracks, every video frame decodes, and
+the file is at least 15% smaller; otherwise your original stays. The file keeps its
+name and dates, and a tag in it marks it as done, so it is never re-encoded twice. A
+job that a quit or crash interrupted starts again at the next launch. Turn it off in
+**Options → Files → Shrink video after transcribing**; recordings already saved are
+not touched.
+
 You can edit `transcript.md`. Search and **Copy Transcript** use your edits.
 **Re-transcribe…** replaces the transcript, including your edits.
 

@@ -220,6 +220,12 @@ struct CaptureOptionsView: View {
                              caption: model.exportAfterRecording ? "Saves extra files beside the transcript." : nil)
                     .gridCellColumns(2)
             }
+            GridRow {
+                Toggle("Shrink video after transcribing", isOn: $model.compressesVideo)
+                    .setting(help: "When a transcript is saved, re-encode the screen recording with the Mac's hardware HEVC encoder in the background. A meeting uses about 250 MB per hour instead of 630 MB. The original is replaced only after the new file passes every check.",
+                             caption: model.compressesVideo ? "Runs while you are not recording or transcribing." : nil)
+                    .gridCellColumns(2)
+            }
         }
     }
 

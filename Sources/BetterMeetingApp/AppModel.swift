@@ -17,6 +17,13 @@ final class AppModel: ObservableObject {
     @Published var meetingTitle = ""
     private(set) lazy var recording = RecordingSession(model: self)
     private(set) lazy var processing = ProcessingQueue(model: self)
+    private(set) lazy var videoCompression: VideoCompression = {
+        let compression = VideoCompression()
+        compression.isEnabled = { [weak self] in self?.compressesVideo ?? false }
+        compression.didReplace = { [weak self] in self?.refreshHistory() }
+        compression.isBusy = { [weak self] in self.map { $0.isCapturing || $0.processing.isProcessing } ?? true }
+        return compression
+    }()
     private var forwardedChanges: [AnyCancellable] = []
     var state: AppState { recording.state }
     let recordingClock = RecordingClock()
@@ -123,6 +130,13 @@ final class AppModel: ObservableObject {
     @Published var exportAfterRecording: Bool {
         didSet { defaults.set(exportAfterRecording, forKey: "exportAfterRecording") }
     }
+    /// After a transcript is saved, the recording's video is re-encoded in the background; see `VideoCompressor`.
+    @Published var compressesVideo: Bool {
+        didSet {
+            defaults.set(compressesVideo, forKey: "compressVideo")
+            if compressesVideo { videoCompression.resume(in: outputRoot, delay: .zero) }
+        }
+    }
     @Published var speechSettings: SpeechSettings {
         didSet { defaults.set(try? JSONEncoder().encode(speechSettings), forKey: "speechSettings") }
     }
@@ -195,6 +209,7 @@ final class AppModel: ObservableObject {
         transcriptionLanguages = TranscriptionLanguage.candidates(from: defaults.stringArray(forKey: "transcriptionLanguages") ?? [])
         transcriptionHints = defaults.string(forKey: "transcriptionHints") ?? ""
         exportAfterRecording = defaults.bool(forKey: "exportAfterRecording")
+        compressesVideo = defaults.object(forKey: "compressVideo") as? Bool ?? true
         allowsAIApps = MeetingTools.isAllowed(in: defaults)
         automaticUpdateChecks = defaults.bool(forKey: "checkUpdatesOnLaunch")
         betaUpdates = defaults.bool(forKey: "betaUpdates")
@@ -216,6 +231,7 @@ final class AppModel: ObservableObject {
         updates.allowsBetaUpdates = betaUpdates
         forwardedChanges = [recording.objectWillChange, processing.objectWillChange].map { $0.sink { [weak self] in self?.objectWillChange.send() } }
         refreshHistory()
+        videoCompression.resume(in: outputRoot)
     }
 
     var captureAccess: () -> (screen: Bool, microphone: AVAuthorizationStatus) = {
@@ -652,8 +668,13 @@ final class AppModel: ObservableObject {
         alert.accessoryView = nameField
         alert.window.initialFirstResponder = nameField
         guard alert.runActive() == .alertFirstButtonReturn else { return }
+        // Only a new name moves the folder under a running job.
+        if nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) != meeting.title {
+            videoCompression.cancelJob(in: meeting.folderURL)
+        }
         do {
             let folder = try MeetingArtifacts.renameMeeting(meeting, to: nameField.stringValue)
+            videoCompression.requeueIfPending(folder)
             if completedFolder == meeting.folderURL { completedFolder = folder }
             updateFailedTranscriptionFolders {
                 guard $0.remove(meeting.folderURL) != nil else { return }
@@ -696,6 +717,7 @@ final class AppModel: ObservableObject {
         modelReady = Self.modelIsCached(speechSettings)
         modelSetupError = nil
         refreshHistory()
+        videoCompression.enqueue(folder)
     }
 
     func transcriptionCancelled(in folder: URL) {
