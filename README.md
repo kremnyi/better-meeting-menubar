@@ -269,7 +269,7 @@ file only when the copy has the same length and tracks, every video frame decode
 the file is at least 15% smaller; otherwise your original stays. The file keeps its
 name and dates, and a tag in it marks it as done, so it is never re-encoded twice. A
 job that a quit or crash interrupted starts again at the next launch. Turn it off in
-**Options → Files → Shrink video after transcribing**; recordings already saved are
+**Options → Recording → Shrink after transcribing** (under Video); recordings already saved are
 not touched.
 
 You can edit `transcript.md`. Search and **Copy Transcript** use your edits.

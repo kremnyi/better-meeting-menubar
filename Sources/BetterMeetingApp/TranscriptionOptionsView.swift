@@ -205,6 +205,17 @@ struct CaptureOptionsView: View {
                 .accessibilityValue(videoQualityLabel)
                 .help("Resolution limits the video's longest edge without upscaling. Smoother motion uses more storage.")
             }
+            GridRow {
+                // The label column stays empty, so the checkbox reads as a part of the Video row above it.
+                Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("Shrink after transcribing", isOn: $model.compressesVideo)
+                        .accessibilityLabel("Shrink video after transcribing")
+                        .help("When a transcript is saved, the app re-encodes the screen recording in the background with the Mac's hardware video encoder. It runs while you are not recording or transcribing, and replaces the file only after the new one passes every check. Recordings saved earlier are not changed.")
+                    Text(model.compressesVideo ? "About 250 MB an hour." : "About 630 MB an hour.")
+                        .wrappingCaption().padding(.leading, 18)
+                }
+            }
             Divider().gridCellUnsizedAxes(.horizontal).padding(.vertical, 2)
             GridRow {
                 Text("Files").font(.headline).gridCellColumns(2)
@@ -218,12 +229,6 @@ struct CaptureOptionsView: View {
                     .disabled(model.fileSettingsLocked)
                     .setting(help: "After saving each transcript, export a bundle with screenshots and screen text into an artifacts folder.",
                              caption: model.exportAfterRecording ? "Saves extra files beside the transcript." : nil)
-                    .gridCellColumns(2)
-            }
-            GridRow {
-                Toggle("Shrink video after transcribing", isOn: $model.compressesVideo)
-                    .setting(help: "When a transcript is saved, re-encode the screen recording with the Mac's hardware HEVC encoder in the background. A meeting uses about 250 MB per hour instead of 630 MB. The original is replaced only after the new file passes every check.",
-                             caption: model.compressesVideo ? "Runs while you are not recording or transcribing." : nil)
                     .gridCellColumns(2)
             }
         }
