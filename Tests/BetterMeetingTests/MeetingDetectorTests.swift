@@ -10,8 +10,13 @@ final class MeetingDetectorTests: XCTestCase {
         private(set) var stopped = 0
         private var report: ((Bool) -> Void)?
         var holders: [String] = []
+        /// Calls to `apps()`, one per sample of the end watch.
+        private(set) var samples = 0
 
-        func apps() -> [String] { holders }
+        func apps() -> [String] {
+            samples += 1
+            return holders
+        }
 
         func start(_ onChange: @escaping (Bool) -> Void) {
             started += 1
@@ -340,6 +345,18 @@ final class MeetingDetectorTests: XCTestCase {
         return (detector, microphone, notifications)
     }
 
+    /// Waits for samples, not wall time: a slow CI runner can take longer than the hold between two polls.
+    /// Polls are at least `endPollInterval` apart, so three samples of the call app outlast its 0.01 s hold.
+    private func waitUntilArmed(_ microphone: MicrophoneFixture) async throws {
+        let start = microphone.samples
+        var tries = 0
+        while microphone.samples < start + 3, tries < 1_000 {
+            tries += 1
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertGreaterThanOrEqual(microphone.samples, start + 3, "The end watch must sample the call app")
+    }
+
     func testDetectorOffersToStopOnceWithTheRecordingID() async throws {
         let (detector, microphone, notifications) = makeWatchingDetector()
         let recording = UUID()
@@ -347,10 +364,10 @@ final class MeetingDetectorTests: XCTestCase {
         notifications.onPost = { offered.fulfill() }
         microphone.holders = ["us.zoom.xos"]
         detector.watchCallEnd(recordingID: recording)
-        try await Task.sleep(for: .milliseconds(50))
+        try await waitUntilArmed(microphone)
         XCTAssertTrue(notifications.posted.isEmpty, "The call is still on")
         microphone.holders = []
-        await fulfillment(of: [offered], timeout: 2)
+        await fulfillment(of: [offered], timeout: 10)
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(notifications.posted.count, 1)
         let request = try XCTUnwrap(notifications.posted.first)
@@ -367,9 +384,9 @@ final class MeetingDetectorTests: XCTestCase {
         notifications.onPost = { offered.fulfill() }
         microphone.holders = ["us.zoom.xos"]
         detector.watchCallEnd(recordingID: recording)
-        try await Task.sleep(for: .milliseconds(30))
+        try await waitUntilArmed(microphone)
         microphone.holders = []
-        await fulfillment(of: [offered], timeout: 2)
+        await fulfillment(of: [offered], timeout: 10)
 
         detector.recordingEnded()
         XCTAssertEqual(notifications.removed, [CallEnded.requestID(recording)])
@@ -387,9 +404,9 @@ final class MeetingDetectorTests: XCTestCase {
         notifications.onPost = { offered.fulfill() }
         microphone.holders = ["us.zoom.xos"]
         detector.watchCallEnd(recordingID: recording)
-        try await Task.sleep(for: .milliseconds(30))
+        try await waitUntilArmed(microphone)
         microphone.holders = []
-        await fulfillment(of: [offered], timeout: 2)
+        await fulfillment(of: [offered], timeout: 10)
         microphone.holders = ["us.zoom.xos"]
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(notifications.removed, [CallEnded.requestID(recording)])
