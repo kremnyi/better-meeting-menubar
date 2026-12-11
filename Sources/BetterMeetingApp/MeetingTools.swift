@@ -146,8 +146,7 @@ struct MeetingTools {
         let matches = try meetings().filter { meeting in
             since.map { meeting.recordedAt >= $0 } ?? true && until.map { meeting.recordedAt <= $0 } ?? true
         }
-        return fitting(matches.prefix(limit).map(summary), total: matches.count,
-                       note: "Ask with since and until, or with a smaller limit.")
+        return fitting(matches, limit: limit, note: "Ask with since and until, or with a smaller limit.") { summary($0) }
     }
 
     func searchMeetings(_ arguments: JSON) throws -> JSON {
@@ -156,11 +155,10 @@ struct MeetingTools {
         }
         let limit = try Self.limit(arguments["limit"], default: 20, maximum: 100)
         let found = library.ranked(try meetings(), query: query)
-        let matches = found.meetings
-        let results: [JSON] = matches.prefix(limit).map { meeting in
-            let markdown = (try? String(contentsOf: meeting.folderURL.appendingPathComponent("transcript.md"), encoding: .utf8)) ?? ""
+        return fitting(found.meetings, limit: limit, note: "Ask with a smaller limit or a more exact query.") { meeting in
+            let markdown = (try? Data(contentsOf: meeting.folderURL.appendingPathComponent("transcript.md"))) ?? Data()
             // A few short passages keep the reply small; get_transcript with from and to reads the rest.
-            let passages = found.query.map { MeetingSearch.passages(in: markdown, matching: $0, limit: 3) } ?? []
+            let passages = found.query.map { library.passages(in: markdown, for: meeting, matching: $0, limit: 3) } ?? []
             guard case .object(var fields) = summary(meeting) else { return [:] }
             fields["matching_passages"] = .array(passages.map { passage in
                 var entry: [String: JSON] = ["text": .string(String(passage.text.prefix(200)))]
@@ -169,22 +167,23 @@ struct MeetingTools {
             })
             return .object(fields)
         }
-        return fitting(results, total: matches.count, note: "Ask with a smaller limit or a more exact query.")
     }
 
     /// Keeps the meetings that fit in one reply, so a long list does not pass the AI app's limit for a tool result.
-    private func fitting(_ meetings: [JSON], total: Int, note: String) -> JSON {
+    private func fitting(_ meetings: [MeetingHistoryItem], limit: Int, note: String,
+                         describe: (MeetingHistoryItem) -> JSON) -> JSON {
         var kept: [JSON] = []
         var size = 0
-        for meeting in meetings {
+        for item in meetings.prefix(limit) {
+            let meeting = describe(item)
             size += meeting.encoded().count + 1
             if size > textLimit {
-                return ["total": .int(total), "meetings": .array(kept), "truncated": true,
+                return ["total": .int(meetings.count), "meetings": .array(kept), "truncated": true,
                         "note": .string("Only \(kept.count) meetings fit in one reply. " + note)]
             }
             kept.append(meeting)
         }
-        return ["total": .int(total), "meetings": .array(kept)]
+        return ["total": .int(meetings.count), "meetings": .array(kept)]
     }
 
     func meetingDetails(_ arguments: JSON) throws -> JSON {
@@ -617,7 +616,7 @@ struct MeetingTools {
         return min(Int(number), maximum)
     }
 
-    static func iso(_ date: Date) -> String { ISO8601DateFormatter().string(from: date) }
+    static func iso(_ date: Date) -> String { date.ISO8601Format() }
 
     private static func rounded(_ value: TimeInterval) -> Double { (value * 100).rounded() / 100 }
 

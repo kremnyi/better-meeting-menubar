@@ -3,12 +3,27 @@ import os
 
 final class MeetingLibrary: Sendable {
     private struct Stamp: Equatable, Sendable {
-        let modified: Date?
-        let size: Int?
+        let inode: ino_t
+        let modified: time_t
+        let nanos: Int
+        let size: off_t
+        let changed: time_t
+        let changedNanos: Int
+
+        init?(_ path: String) {
+            var info = stat()
+            guard stat(path, &info) == 0 else { return nil }
+            inode = info.st_ino
+            modified = info.st_mtimespec.tv_sec
+            nanos = info.st_mtimespec.tv_nsec
+            size = info.st_size
+            changed = info.st_ctimespec.tv_sec
+            changedNanos = info.st_ctimespec.tv_nsec
+        }
     }
 
     private struct Folder: Sendable {
-        let stamps: [Stamp]
+        let stamps: [Stamp?]
         let meeting: MeetingHistoryItem?
     }
 
@@ -20,31 +35,35 @@ final class MeetingLibrary: Sendable {
             includingPropertiesForKeys: [.isDirectoryKey, .creationDateKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles]
         )
+        let settled = time(nil) - 2
+        let previous = cache.withLock { $0 }
         var scanned: [URL: Folder] = [:]
         let meetings = folders.compactMap { folder -> MeetingHistoryItem? in
             guard !Task.isCancelled else { return nil }
             // The folder's date changes when files are added, removed, or replaced atomically.
-            let stamps = [Self.stamp(folder), Self.stamp(folder.appendingPathComponent("metadata.json"))]
+            let path = folder.path
+            let stamps = [Stamp(path), Stamp(path + "/metadata.json")]
             let meeting: MeetingHistoryItem?
-            if let cached = cache.withLock({ $0[folder] }), cached.stamps == stamps,
+            if let cached = previous[folder], cached.stamps == stamps,
                cached.meeting?.recoveryFolder == nil {
                 meeting = cached.meeting
             } else {
                 meeting = MeetingArtifacts.meeting(in: folder)
             }
-            if Self.isSettled(stamps) { scanned[folder] = Folder(stamps: stamps, meeting: meeting) }
+            if stamps[0] != nil, stamps.allSatisfy({ ($0?.modified ?? 0) < settled }) {
+                scanned[folder] = Folder(stamps: stamps, meeting: meeting)
+            }
             return meeting
         }
         .sorted { $0.recordedAt > $1.recordedAt }
-        let kept = scanned
-        if !Task.isCancelled { cache.withLock { $0 = kept } }
+        if !Task.isCancelled { cache.withLock { [scanned] in $0 = scanned } }
         return meetings
     }
 
     private struct SearchKey: Equatable, Sendable {
         let title: String
-        let transcript: Stamp
-        let calendar: Stamp
+        let transcript: Stamp?
+        let calendar: Stamp?
     }
 
     private struct SearchSnapshot: Sendable {
@@ -55,6 +74,8 @@ final class MeetingLibrary: Sendable {
     /// One tokenized index per meeting, rebuilt only when its title, transcript.md, or calendar.json changes.
     /// Typing re-ranks the whole library on every keystroke; re-reading and re-tokenizing all transcripts each time is too slow.
     private let searchCache = OSAllocatedUnfairLock(initialState: SearchSnapshot())
+
+    var hasSearchIndex: Bool { searchCache.withLock { !$0.entries.isEmpty } }
 
     func search(_ meetings: [MeetingHistoryItem], query: String) -> [MeetingHistoryItem] {
         ranked(meetings, query: query).meetings
@@ -79,9 +100,8 @@ final class MeetingLibrary: Sendable {
         var stale: [(meeting: MeetingHistoryItem, key: SearchKey)] = []
         for meeting in meetings {
             guard !Task.isCancelled else { return nil }
-            let key = SearchKey(title: meeting.title,
-                                transcript: Self.stamp(meeting.folderURL.appendingPathComponent("transcript.md")),
-                                calendar: Self.stamp(meeting.folderURL.appendingPathComponent("calendar.json")))
+            let path = meeting.folderURL.path
+            let key = SearchKey(title: meeting.title, transcript: Stamp(path + "/transcript.md"), calendar: Stamp(path + "/calendar.json"))
             if let entry = old.entries[meeting.folderURL], entry.key == key {
                 next.entries[meeting.folderURL] = entry
             } else {
@@ -105,23 +125,19 @@ final class MeetingLibrary: Sendable {
         }
         // The sorted vocabulary serves prefix and typo matches; rebuild it only when a meeting changed.
         let changed = !stale.isEmpty || old.entries.count != next.entries.count
-        let vocabulary = changed ? Array(Set(next.entries.values.lazy.flatMap { $0.index.terms.keys })).sorted() : old.vocabulary
+        next.vocabulary = changed ? Set(next.entries.values.lazy.flatMap { $0.index.terms.keys }).sorted() : old.vocabulary
         guard !Task.isCancelled else { return nil }
-        next.vocabulary = vocabulary
-        let snapshot = next
-        searchCache.withLock { $0 = snapshot }
-        return snapshot
+        searchCache.withLock { [next] in $0 = next }
+        return next
     }
 
-    private static func stamp(_ url: URL) -> Stamp {
-        let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-        return Stamp(modified: values?.contentModificationDate, size: values?.fileSize)
-    }
-
-    /// Some file systems store whole seconds, so files changed in the last two seconds are read fresh until they settle.
-    private static func isSettled(_ stamps: [Stamp]) -> Bool {
-        let settled = Date().addingTimeInterval(-2)
-        return stamps.allSatisfy { ($0.modified ?? .distantPast) < settled }
+    /// Use the same token positions for passages and ranking. Read the file again so edits during a search win.
+    func passages(in markdown: Data, for meeting: MeetingHistoryItem, matching query: MeetingSearch.Query,
+                  limit: Int) -> [(time: TimeInterval?, text: String)] {
+        let cached = searchCache.withLock { $0.entries[meeting.folderURL]?.index }
+        let index = cached.flatMap { $0.digest == markdown.withUnsafeBytes(MeetingSearch.digest) ? $0 : nil }
+            ?? MeetingSearch.Index(title: "", calendar: [], transcript: String(data: markdown, encoding: .utf8) ?? "")
+        return index.passages(in: markdown, matching: query, limit: limit)
     }
 }
 
@@ -133,51 +149,134 @@ final class MeetingLibrary: Sendable {
 /// Ukrainian, Russian, and English the same way. The idea (fold, light stemmer, BM25, typo fallback only for rare
 /// words) comes from the MIT-licensed Hex app, src/meeting/query.rs; the code here is written fresh.
 enum MeetingSearch {
+    // Offsets must refer to identical UTF-8 bytes, even when two Unicode strings compare equal.
+    static func digest(_ bytes: UnsafeRawBufferPointer) -> Int {
+        var hasher = Hasher()
+        hasher.combine(bytes: bytes)
+        return hasher.finalize()
+    }
+
     struct Index: Sendable {
-        /// Weighted count of each stem: a title or calendar word counts more than a transcript word.
-        let terms: [String: Float]
-        /// Every word in order as a 32-bit fingerprint of its stem, to find a phrase without reading the transcript again.
-        /// A fingerprint match could be a clash, but a clash across a whole phrase of words is too rare to matter.
-        let sequence: [UInt32]
-        let length: Float
+        private struct Line: Sendable {
+            let bytes: Range<Int>
+            let words: Range<Int>
+        }
+
+        let digest: Int
+        private(set) var terms: [String: Int32] = [:]
+        private var counts: [Float] = []
+        private var sequence: [Int32] = []
+        private var lines: [Line] = []
+        var length: Float { Float(max(1, sequence.count - 2)) }
 
         init(title: String, calendar: [String], transcript: String) {
-            var slots: [String: Int] = [:]
-            var stems: [String] = [], fingerprints: [UInt32] = [], counts: [Float] = []
-            var sequence: [UInt32] = []
-            var length: Float = 0
-            func add(_ text: String, weight: Float) {
-                sequence.append(0)
-                for word in MeetingSearch.tokens(text) {
-                    // Stem each distinct word once: a transcript repeats words a lot.
-                    let slot = slots[word] ?? {
+            var transcript = transcript
+            digest = transcript.withUTF8 { MeetingSearch.digest(UnsafeRawBufferPointer($0)) }
+            var slots: [String: Int32] = [:]
+            func add(_ words: [String], weight: Float) {
+                for word in words {
+                    // Intern each distinct word once. All forms of a stem share an ID.
+                    let id = slots[word] ?? {
                         let stem = MeetingSearch.stem(word)
-                        slots[word] = stems.count
-                        stems.append(stem)
-                        fingerprints.append(MeetingSearch.fingerprint(stem))
-                        counts.append(0)
-                        return stems.count - 1
+                        let id = terms[stem] ?? Int32(counts.count)
+                        if Int(id) == counts.count {
+                            terms[stem] = id
+                            counts.append(0)
+                        }
+                        slots[word] = id
+                        return id
                     }()
-                    counts[slot] += weight
-                    sequence.append(fingerprints[slot])
-                    length += 1
+                    counts[Int(id)] += weight
+                    sequence.append(id)
                 }
             }
-            add(title, weight: 5)
-            add(calendar.joined(separator: "\n"), weight: 3)
-            add(MeetingSearch.spoken(transcript).joined(separator: "\n"), weight: 1)
-            var terms: [String: Float] = [:]
-            for (stem, count) in zip(stems, counts) { terms[stem, default: 0] += count }
-            self.terms = terms
-            self.sequence = sequence
-            self.length = max(length, 1)
+            // Phrases can cross transcript lines, but cannot cross fields.
+            add(tokens(title), weight: 5)
+            sequence.append(-1)
+            add(tokens(calendar.joined(separator: "\n")), weight: 3)
+            sequence.append(-1)
+            let raw = transcript.components(separatedBy: "\n")
+            let start = raw.firstIndex { $0.hasPrefix("## Transcript") }.map { $0 + 1 } ?? 0
+            // Fold the transcript once, keeping the token boundaries of the original lines.
+            let body = raw[start...]
+            let base = sequence.count
+            var ends = [base]
+            let words = tokens(body.map(spokenPart).joined(separator: "\n")) { ends.append(base + $0) }
+            add(words, weight: 1)
+            ends.append(sequence.count)
+            var offset = raw[..<start].reduce(0) { $0 + $1.utf8.count + 1 }
+            for (i, line) in body.enumerated() {
+                let end = offset + line.utf8.count
+                lines.append(Line(bytes: offset..<end, words: ends[i]..<ends[i + 1]))
+                offset = end + 1
+            }
+        }
+
+        func count(_ stem: String) -> Float { terms[stem].map { counts[Int($0)] } ?? 0 }
+
+        func containsPhrase(_ phrase: [String]) -> Bool {
+            let ids = phrase.compactMap { terms[$0] }
+            return ids.count == phrase.count && contains(ids, in: sequence.indices)
+        }
+
+        // Check the remaining words only where the first one occurs.
+        private func contains(_ phrase: [Int32], in range: Range<Int>) -> Bool {
+            guard let first = phrase.first, range.count >= phrase.count else { return false }
+            var i = range.lowerBound
+            while i <= range.upperBound - phrase.count {
+                if sequence[i] == first && sequence[i...].starts(with: phrase) { return true }
+                i += 1
+            }
+            return false
+        }
+
+        /// Score by exact stem IDs. Decode only the winning lines and their nearest preceding timecodes.
+        func passages(in markdown: Data, matching query: Query, limit: Int) -> [(TimeInterval?, String)] {
+            // A word can have dozens of prefix and typo matches. Mark their IDs once per word.
+            var marks = [Int](repeating: -1, count: terms.count)
+            var scores = [Int](repeating: 0, count: lines.count)
+            for (word, variants) in query.words.enumerated() {
+                for stem in variants.keys {
+                    if let id = terms[stem] { marks[Int(id)] = word }
+                }
+                for (i, line) in lines.enumerated() {
+                    for j in line.words where marks[Int(sequence[j])] == word {
+                        scores[i] += 1
+                        break
+                    }
+                }
+            }
+            let phrase = query.phrase.compactMap { terms[$0] }
+            let canMatch = !phrase.isEmpty && phrase.count == query.phrase.count
+            var best: [Int] = []
+            for i in lines.indices where scores[i] > 0 {
+                if canMatch && scores[i] == query.words.count && contains(phrase, in: lines[i].words) {
+                    scores[i] += query.words.count
+                }
+                let rank = best.firstIndex { scores[$0] < scores[i] } ?? best.count
+                if rank < limit {
+                    best.insert(i, at: rank)
+                    if best.count > limit { best.removeLast() }
+                }
+            }
+            func line(_ i: Int) -> String { String(decoding: markdown[lines[i].bytes], as: UTF8.self) }
+            return best.map { match in
+                let text = line(match)
+                var time = MeetingTools.timecode(atStartOf: text)
+                var i = match
+                while time == nil && i > 0 {
+                    i -= 1
+                    time = MeetingTools.timecode(atStartOf: line(i))
+                }
+                return (time, spokenPart(text))
+            }
         }
     }
 
     /// What a query looks for: per word, the stems that count as that word, and the phrase to rank first.
     struct Query: Sendable {
         let words: [[String: Float]]
-        let phrase: [UInt32]
+        let phrase: [String]
     }
 
     /// A stem found by typo counts less than one found by spelling or prefix.
@@ -199,24 +298,25 @@ enum MeetingSearch {
             variants[words.count - 1][match] = 1
         }
         func counts(_ variants: [String: Float]) -> [Float] {
-            indexes.map { index in variants.reduce(0) { $0 + $1.value * (index.terms[$1.key] ?? 0) } }
+            indexes.map { index in variants.reduce(0) { $0 + $1.value * index.count($1.key) } }
         }
-        var frequencies = variants.map(counts)
-        for position in words.indices where words[position].count >= 5 && frequencies[position].filter({ $0 > 0 }).count < rareMatches {
-            for match in typoMatches(of: stemmed[position], in: vocabulary) where variants[position][match] == nil {
-                variants[position][match] = typoWeight
-            }
-            frequencies[position] = counts(variants[position])
-        }
-
         let average = indexes.reduce(0) { $0 + $1.length } / Float(indexes.count)
         var scores = [Float](repeating: 0, count: indexes.count)
         var matched = [Int](repeating: 0, count: indexes.count)
         for position in words.indices {
             guard !Task.isCancelled else { return nil }
-            let containing = Float(frequencies[position].filter { $0 > 0 }.count)
+            var frequencies = counts(variants[position])
+            var containing = Float(frequencies.count { $0 > 0 })
+            if containing < Float(rareMatches), words[position].count >= 5 {
+                let matches = typoMatches(of: stemmed[position], in: vocabulary)
+                if !matches.isEmpty {
+                    for match in matches where variants[position][match] == nil { variants[position][match] = typoWeight }
+                    frequencies = counts(variants[position])
+                    containing = Float(frequencies.count { $0 > 0 })
+                }
+            }
             let idf = log(1 + (Float(indexes.count) - containing + 0.5) / (containing + 0.5))
-            for (index, tf) in frequencies[position].enumerated() where tf > 0 {
+            for (index, tf) in frequencies.enumerated() where tf > 0 {
                 let k1: Float = 1.2, b: Float = 0.75
                 scores[index] += idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * indexes[index].length / average))
                 matched[index] += 1
@@ -226,38 +326,23 @@ enum MeetingSearch {
         // Equal scores keep the caller's order, which is newest first.
         order.sort { scores[$0] != scores[$1] ? scores[$0] > scores[$1] : $0 < $1 }
 
-        if stemmed.count > 1 {
-            let phrase = stemmed.map(fingerprint)
-            let withPhrase = Set(order.filter { contains(indexes[$0].sequence, phrase: phrase) })
-            order = isQuoted(text) ? order.filter(withPhrase.contains)
-                : order.filter(withPhrase.contains) + order.filter { !withPhrase.contains($0) }
+        let phrase = stemmed.count > 1 ? stemmed : []
+        if !phrase.isEmpty {
+            var rest: [Int] = []
+            order = order.filter {
+                if indexes[$0].containsPhrase(phrase) { return true }
+                rest.append($0)
+                return false
+            }
+            if !isQuoted(text) { order += rest }
         }
-        return Task.isCancelled ? nil : (order, Query(words: variants, phrase: stemmed.count > 1 ? stemmed.map(fingerprint) : []))
-    }
-
-    /// Up to `limit` transcript lines that match the most query words, best first, each with its timecode.
-    /// A line without a timecode, such as an edited paragraph, belongs to the timecode above it.
-    static func passages(in markdown: String, matching query: Query, limit: Int) -> [(time: TimeInterval?, text: String)] {
-        var found: [(score: Int, time: TimeInterval?, text: String)] = []
-        var current: TimeInterval?
-        for line in transcriptLines(markdown) {
-            if let time = MeetingTools.timecode(atStartOf: line) { current = time }
-            let text = spokenPart(line)
-            let lineStems = stems(text)
-            let hits = query.words.filter { word in word.keys.contains { lineStems.contains($0) } }.count
-            guard hits > 0 else { continue }
-            let phrase = !query.phrase.isEmpty && contains(lineStems.map(fingerprint), phrase: query.phrase)
-            found.append((hits + (phrase ? query.words.count : 0), current, text))
-        }
-        // Higher score first; the earlier line wins a tie.
-        let best = found.enumerated().sorted { ($0.element.score, $1.offset) > ($1.element.score, $0.offset) }
-        return best.prefix(limit).map { ($0.element.time, $0.element.text) }
+        return Task.isCancelled ? nil : (order, Query(words: variants, phrase: phrase))
     }
 
     /// Lowercase words without accents; letters and digits only. An apostrophe joins a word, as in "п'ять".
     /// Works on UTF-8 bytes, about six times faster than walking Unicode scalars over a whole transcript.
     /// Any non-ASCII letter counts as a word byte; only the Latin-1 and general punctuation blocks ("«", "—", "…") split.
-    static func tokens(_ text: String) -> [String] {
+    static func tokens(_ text: String, onNewline: ((Int) -> Void)? = nil) -> [String] {
         var folded = text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
         return folded.withUTF8 { bytes in
             var words: [String] = []
@@ -277,37 +362,44 @@ enum MeetingSearch {
                     inWord = (byte >= 0x30 && byte <= 0x39) || (byte >= 0x61 && byte <= 0x7A) || (byte >= 0x80 && byte != 0xC2 && byte != 0xE2)
                     if byte == 0x27, start >= 0 { apostrophe = true; inWord = true }
                 }
-                if inWord { if start < 0 { start = index } } else { finish(at: index) }
+                if inWord {
+                    if start < 0 { start = index }
+                } else {
+                    finish(at: index)
+                    if byte == 10 { onNewline?(words.count) }
+                }
             }
             finish(at: bytes.count)
             return words
         }
     }
 
-    static func fingerprint(_ stem: String) -> UInt32 { UInt32(truncatingIfNeeded: stem.hashValue) | 1 }
-
-    static func stems(_ text: String) -> [String] { tokens(text).map(stem) }
-
     /// Cuts the longest known ending if at least three letters stay. Both sides of a match are cut the same way,
     /// so "зустріч" meets "зустрічі" and "scheduled" meets "schedule" without a dictionary.
     static func stem(_ word: String) -> String {
-        guard word.count > 3 else { return word }
-        for length in stride(from: min(6, word.count - 3), through: 1, by: -1) {
-            let ending = String(word.suffix(length))
-            if endings.contains(ending), !(ending == "s" && word.hasSuffix("ss")) { return String(word.dropLast(length)) }
+        guard let last = word.utf8.last, endingBytes.contains(last),
+              let minimum = word.index(word.startIndex, offsetBy: 3, limitedBy: word.endIndex) else { return word }
+        var start = word.endIndex
+        var cut = start
+        for _ in 0..<6 where start > minimum {
+            start = word.index(before: start)
+            let suffix = word[start...]
+            if endings.contains(suffix), !(suffix == "s" && word.hasSuffix("ss")) { cut = start }
         }
-        return word
+        return cut == word.endIndex ? word : String(word[..<cut])
     }
 
+    private static let endingBytes = Set(endings.compactMap { $0.utf8.last })
+
     /// Ukrainian, Russian, then English endings, folded like the words they meet ("й" becomes "и").
-    private static let endings: Set<String> = Set("""
+    private static let endings: Set<Substring> = Set("""
         ювали овали ували ывали ються ається ується лися лись лася лося ться
         ують ають яють али яли или ули ала яла ила ула ало яло ило ать ять ить ати яти ити уть ють ают яют ует ает
         ами ями ові еві ого его ому ему ими ыми ах ях ам ям ом ем ою ею ої ей ів ов ев ий ій ой ую юю ая яя ое ее ие ые
         ит ат ят ут ют ет ал ял ил ул ли ла ло ть ти ся сь
         а я у ю и ы і е є о ь
         ings ing ed es s e ly
-        """.split(whereSeparator: \.isWhitespace).map { $0.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil) })
+        """.split(whereSeparator: \.isWhitespace).map { $0.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)[...] })
 
     /// Stems that start with what is typed so far, and short stems that the typed word extends ("meetin" finds "meet").
     private static func prefixMatches(word: String, stem: String, in vocabulary: [String]) -> [String] {
@@ -354,35 +446,10 @@ enum MeetingSearch {
         return low
     }
 
-    /// A plain loop: this runs over every word of every candidate transcript.
-    private static func contains(_ words: [UInt32], phrase: [UInt32]) -> Bool {
-        guard let first = phrase.first, words.count >= phrase.count else { return false }
-        var start = 0
-        while start <= words.count - phrase.count {
-            if words[start] == first {
-                var offset = 1
-                while offset < phrase.count, words[start + offset] == phrase[offset] { offset += 1 }
-                if offset == phrase.count { return true }
-            }
-            start += 1
-        }
-        return false
-    }
-
     private static func isQuoted(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count > 2, let first = trimmed.first, let last = trimmed.last else { return false }
         return "\"\u{201C}\u{201E}\u{00AB}".contains(first) && "\"\u{201D}\u{201C}\u{00BB}".contains(last)
-    }
-
-    /// The lines without their timecode and language tag, which every line repeats.
-    static func spoken(_ markdown: String) -> [String] { transcriptLines(markdown).map(spokenPart) }
-
-    /// The lines after "## Transcript", or every line when the user's edit removed that heading.
-    private static func transcriptLines(_ markdown: String) -> ArraySlice<String> {
-        let lines = markdown.components(separatedBy: "\n")
-        guard let heading = lines.firstIndex(where: { $0.hasPrefix("## Transcript") }) else { return lines[...] }
-        return lines[(heading + 1)...]
     }
 
     /// "[00:02:05] [uk] Speaker 1: text" becomes "Speaker 1: text".
