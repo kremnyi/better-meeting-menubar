@@ -3,6 +3,8 @@ import NaturalLanguage
 /// Parakeet v3 returns no per-segment language, so tags come from script and function-word evidence.
 /// shortcut: hint, not model output; extend the word lists if other languages need labels.
 enum ParakeetLanguage {
+    private static let languages = SpeechSettings.parakeetLanguages.map(NLLanguage.init(rawValue:))
+
     static func tag(_ text: String) -> String? {
         let words = text.lowercased().split { !$0.isLetter && $0 != "'" && $0 != "’" }
         if text.unicodeScalars.contains(where: { (0x0400...0x04FF).contains($0.value) }) {
@@ -15,7 +17,7 @@ enum ParakeetLanguage {
         guard words.contains(where: { englishWords.contains(String($0)) }) else { return nil }
         // "was", "will", "to", "on" and "is" are also German, Polish, French or Dutch words.
         let recognizer = NLLanguageRecognizer()
-        recognizer.languageConstraints = SpeechSettings.parakeetLanguages.map(NLLanguage.init(rawValue:))
+        recognizer.languageConstraints = languages
         recognizer.processString(text)
         return recognizer.dominantLanguage == .english ? "en" : nil
     }
@@ -31,7 +33,7 @@ enum ParakeetLanguage {
 
     private static func score(_ words: [Substring], markers: String, vocabulary: Set<String>) -> Int {
         words.reduce(0) { total, word in
-            total + word.filter { markers.contains($0) }.count + (vocabulary.contains(String(word)) ? 1 : 0)
+            total + word.count(where: markers.contains) + (vocabulary.contains(String(word)) ? 1 : 0)
         }
     }
 

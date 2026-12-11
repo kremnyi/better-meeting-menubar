@@ -239,7 +239,7 @@ final class ProcessingQueue: ObservableObject {
             // Runs before the catch below, so its history refresh finds the marker gone.
             defer { endAttempt(succeeded: false) }
             try MeetingArtifacts.recoverTranscript(in: folder)
-            if let saved = MeetingArtifacts.meeting(in: folder), !saved.needsTranscription {
+            if let saved = MeetingArtifacts.meeting(in: folder, measuringSize: false), !saved.needsTranscription {
                 replacing = saved
             }
             await MeetingNotifications.requestPermission()
@@ -341,7 +341,7 @@ final class ProcessingQueue: ObservableObject {
 
             endAttempt(succeeded: true)
             model.transcriptSaved(in: folder)
-            let meeting = MeetingArtifacts.meeting(in: folder)
+            let meeting = MeetingArtifacts.meeting(in: folder, measuringSize: false)
             if !inBatch {
                 model.completionMessage = "Transcript saved."
             }
@@ -396,16 +396,18 @@ final class ProcessingQueue: ObservableObject {
     private func prepareAudio(
         for run: ProcessingRun, to audioURL: URL, export: inout Task<Void, Error>?
     ) async throws -> (audio: MeetingAudio, duration: Double, ready: (@Sendable () async throws -> Void)?) {
+        if let duration = try? Self.audioDuration(audioURL), duration > 0 {
+            setPhase(.preparingAudio, fraction: 0)
+            return (MeetingAudio(url: audioURL), duration, nil)
+        }
         let recordingURL = MeetingArtifacts.recordingURL(in: run.folder)
-        let needsAudio = ((try? AVAudioFile(forReading: audioURL).length) ?? 0) == 0
         // Only a capture that just ended (folderTitle set) can still be finishing its MP4.
-        if needsAudio, run.folderTitle != nil {
+        if run.folderTitle != nil {
             setPhase(.finalizingRecording)
             try await AudioExtractor.waitUntilReadable(
                 recordingURL, timeout: readableTimeout(run.captureLength))
         }
         setPhase(.preparingAudio, fraction: 0)
-        guard needsAudio else { return (MeetingAudio(url: audioURL), try Self.audioDuration(audioURL), nil) }
         let exporting = Task {
             try await AudioExtractor.extract(from: recordingURL, to: audioURL) { [weak self] fraction in
                 Task { @MainActor [weak self] in

@@ -156,17 +156,17 @@ enum ScreenExtractor {
         if text.isEmpty {
             return (0..<limit).map { candidates[$0 * candidates.count / limit] }
         }
-        func score(_ index: Int) -> Int { events[index].added.reduce(0) { $0 + $1.count } }
-        var buckets: [Int: Int] = [:]
-        for index in candidates {
+        let scores = events.map { $0.added.reduce(0) { $0 + $1.count } }
+        let ranked = candidates.sorted { scores[$0] > scores[$1] }
+        var buckets = Set<Int>()
+        var chosen = ranked.filter { index in
             let bucket = min(Int(events[index].time / max(duration, 1) * Double(limit)), limit - 1)
-            if buckets[bucket].map({ score(index) > score($0) }) ?? true { buckets[bucket] = index }
+            return buckets.insert(bucket).inserted
         }
-        var chosen = Set(buckets.values)
-        let remaining = candidates.filter { !chosen.contains($0) }.sorted {
-            score($0) == score($1) ? $0 < $1 : score($0) > score($1)
+        if chosen.count < limit {
+            let selected = Set(chosen)
+            chosen += ranked.lazy.filter { !selected.contains($0) }.prefix(limit - chosen.count)
         }
-        chosen.formUnion(remaining.prefix(limit - chosen.count))
         return chosen.sorted()
     }
 

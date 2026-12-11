@@ -11,128 +11,96 @@ enum MeetingTitle {
         }
     }
 
+    private typealias Word = (text: String, key: String, lemma: String, tag: NLTag?, range: Range<String.Index>)
+
     static func suggest(from text: String) -> String? {
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        let tagger = NLTagger(tagSchemes: [.nameTypeOrLexicalClass, .lemma])
+        guard !Task.isCancelled, text.contains(where: { !$0.isWhitespace }) else { return nil }
+        let tagger = NLTagger(tagSchemes: [.nameTypeOrLexicalClass, .lemma, .tokenType])
         tagger.string = text
         guard let language = tagger.dominantLanguage else { return nil }
-        guard NLTagger.availableTagSchemes(for: .word, language: language).contains(.nameTypeOrLexicalClass)
-        else { return suggestUntagged(from: text) }
-
-        var words: [(text: String, lemma: String, tag: NLTag?, range: Range<String.Index>)] = []
+        let tagged = NLTagger.availableTagSchemes(for: .word, language: language).contains(.nameTypeOrLexicalClass)
+        var words: [Word] = []
+        var options: NLTagger.Options = [.omitWhitespace, .omitPunctuation, .omitOther]
+        if tagged { options.insert(.joinNames) }
         tagger.enumerateTags(
-            in: text.startIndex..<text.endIndex, unit: .word, scheme: .nameTypeOrLexicalClass,
-            options: [.omitWhitespace, .omitPunctuation, .omitOther, .joinNames]
+            in: text.startIndex..<text.endIndex, unit: .word, scheme: tagged ? .nameTypeOrLexicalClass : .tokenType,
+            options: options
         ) { tag, range in
             // Over about 100k characters in one paragraph the tagger can return overlapping words, such as "sai" then "said".
             if let last = words.last, range.lowerBound < last.range.upperBound { return !Task.isCancelled }
             let word = String(text[range])
-            let lemma = tagger.tag(at: range.lowerBound, unit: .word, scheme: .lemma).0?.rawValue ?? word
-            words.append((word, (lemma.isEmpty ? word : lemma).lowercased(), tag, range))
+            let key = tagged ? word.lowercased() : stem(word)
+            var lemma = key
+            if tagged, tag == .noun || tag == .adjective,
+               let value = tagger.tag(at: range.lowerBound, unit: .word, scheme: .lemma).0?.rawValue, !value.isEmpty {
+                lemma = value.lowercased()
+            }
+            words.append((word, key, lemma, tag, range))
             return !Task.isCancelled
         }
         guard !Task.isCancelled else { return nil }
 
-        let nameKeys = Set(words.filter { $0.tag == .personalName || $0.tag == .organizationName }
-            .map { $0.text.lowercased() })
+        func insideSentence(_ word: Word) -> Bool {
+            let sentence = tagger.tokenRange(for: word.range, unit: .sentence)
+            return text[sentence.lowerBound..<word.range.lowerBound].contains(where: \.isLetter)
+        }
+
+        var nameKeys: Set<String> = []
         var productKeys: Set<String> = []
-        // shortcut: infer products from recurring capitalized nouns until NaturalLanguage offers a product tag.
-        let products = Dictionary(grouping: words.filter {
-            $0.tag == .noun && !ignored.contains($0.lemma)
-                && $0.text.contains(where: \.isUppercase) && $0.text != $0.text.uppercased()
-        }, by: { $0.text.lowercased() })
-        for (key, mentions) in products where mentions.count >= 2 {
-            guard !Task.isCancelled else { return nil }
-            if mentions.contains(where: { word in
-                let sentence = tagger.tokenRange(for: word.range, unit: .sentence)
-                return word.text.dropFirst().contains(where: \.isUppercase)
-                    || text[sentence.lowerBound..<word.range.lowerBound].contains(where: \.isLetter)
-            }) {
-                productKeys.insert(key)
+        if tagged {
+            nameKeys = Set(words.lazy.filter { $0.tag == .personalName || $0.tag == .organizationName }.map(\.key))
+            // shortcut: infer products from recurring capitalized nouns until NaturalLanguage offers a product tag.
+            let products = Dictionary(grouping: words.lazy.filter {
+                $0.tag == .noun && !ignored.contains($0.lemma)
+                    && $0.text.contains(where: \.isUppercase) && $0.text != $0.text.uppercased()
+            }, by: \.key)
+            for (key, mentions) in products where mentions.count >= 2 {
+                guard !Task.isCancelled else { return nil }
+                if mentions.contains(where: { $0.text.dropFirst().contains(where: \.isUppercase) || insideSentence($0) }) {
+                    productKeys.insert(key)
+                }
+            }
+        } else {
+            // In languages without lexical tags, require a capital inside a sentence at least once.
+            for word in words where word.text.contains(where: \.isUppercase) {
+                guard !Task.isCancelled else { return nil }
+                if insideSentence(word) { nameKeys.insert(word.key) }
             }
         }
 
         let subjectKeys = nameKeys.isEmpty ? productKeys : nameKeys
         let excludedNames = nameKeys.union(productKeys)
+        func canStartTopic(_ word: Word) -> Bool {
+            guard !excludedNames.contains(word.key) else { return false }
+            if tagged { return (word.tag == .noun || word.tag == .adjective) && !ignored.contains(word.lemma) }
+            return !untaggedIgnored.contains(word.key) && word.key.allSatisfy { $0.isLetter || $0 == "'" }
+                && word.key.count(where: \.isLetter) >= 4
+        }
+
         var names: [String: (text: String, count: Int, index: Int)] = [:]
         var topics: [String: (text: String, count: Int, length: Int, index: Int)] = [:]
+        var previous: Word?
         for (index, word) in words.enumerated() {
-            let key = word.text.lowercased()
-            if subjectKeys.contains(key) {
-                names[key, default: (word.text, 0, index)].count += 1
-                continue
+            if subjectKeys.contains(word.key), tagged || (word.text.first?.isUppercase == true
+                && word.text != word.text.uppercased() && !untaggedIgnored.contains(word.key)) {
+                names[word.key, default: (word.text, 0, index)].count += 1
             }
-            guard word.tag == .noun, !ignored.contains(word.lemma), !excludedNames.contains(key) else { continue }
+            guard canStartTopic(word) else { previous = nil; continue }
+            defer { previous = word }
+            guard !tagged || word.tag == .noun else { continue }
             topics[word.lemma, default: (word.text, 0, 1, index)].count += 1
-            guard index > 0 else { continue }
-            let previous = words[index - 1]
+            guard let previous else { continue }
             let gap = text[previous.range.upperBound..<word.range.lowerBound]
-            if (previous.tag == .noun || previous.tag == .adjective),
-               !excludedNames.contains(previous.text.lowercased()), !ignored.contains(previous.lemma),
-               !gap.isEmpty, gap.allSatisfy({ $0 == " " || $0 == "\t" }) {
+            if !gap.isEmpty, gap.allSatisfy({ $0 == " " || $0 == "\t" }) {
                 let phrase = "\(previous.lemma) \(word.lemma)"
                 topics[phrase, default: ("\(previous.text) \(word.text)", 0, 2, index - 1)].count += 1
             }
         }
-        return title(names: Array(names.values), topics: Array(topics.values))
-    }
 
-    /// NaturalLanguage cannot tag Ukrainian. A name must also appear once inside a sentence, so sentence-initial capitals do not count.
-    private static func suggestUntagged(from text: String) -> String? {
-        let tagger = NLTagger(tagSchemes: [.tokenType])
-        tagger.string = text
-        var words: [(text: String, key: String, range: Range<String.Index>)] = []
-        tagger.enumerateTags(
-            in: text.startIndex..<text.endIndex, unit: .word, scheme: .tokenType,
-            options: [.omitWhitespace, .omitPunctuation, .omitOther]
-        ) { _, range in
-            if let last = words.last, range.lowerBound < last.range.upperBound { return !Task.isCancelled }
-            words.append((String(text[range]), stem(String(text[range])), range))
-            return !Task.isCancelled
-        }
-        guard !Task.isCancelled else { return nil }
-
-        var names: [String: (text: String, count: Int, index: Int)] = [:]
-        var nameKeys: Set<String> = []
-        for (index, word) in words.enumerated() where word.text.contains(where: \.isUppercase) {
-            guard !Task.isCancelled else { return nil }
-            let sentence = tagger.tokenRange(for: word.range, unit: .sentence)
-            let insideSentence = text[sentence.lowerBound..<word.range.lowerBound].contains(where: \.isLetter)
-            if insideSentence { nameKeys.insert(word.key) }
-            guard word.text.first?.isUppercase == true, word.text != word.text.uppercased(),
-                  !untaggedIgnored.contains(word.key) else { continue }
-            names[word.key, default: (word.text, 0, index)].count += 1
-        }
-
-        func isTopicWord(_ word: (text: String, key: String, range: Range<String.Index>)) -> Bool {
-            word.key.allSatisfy { $0.isLetter || $0 == "'" } && word.key.filter(\.isLetter).count >= 4
-                && !nameKeys.contains(word.key) && !untaggedIgnored.contains(word.key)
-        }
-        var topics: [String: (text: String, count: Int, length: Int, index: Int)] = [:]
-        for (index, word) in words.enumerated() where isTopicWord(word) {
-            topics[word.key, default: (word.text, 0, 1, index)].count += 1
-            guard index > 0, isTopicWord(words[index - 1]) else { continue }
-            let previous = words[index - 1]
-            let gap = text[previous.range.upperBound..<word.range.lowerBound]
-            if !gap.isEmpty, gap.allSatisfy({ $0 == " " || $0 == "\t" }) {
-                let phrase = "\(previous.key) \(word.key)"
-                topics[phrase, default: ("\(previous.text) \(word.text)", 0, 2, index - 1)].count += 1
-            }
-        }
-        return title(
-            names: names.filter { nameKeys.contains($0.key) && $0.value.count >= 2 }.map(\.value),
-            topics: Array(topics.values)
-        )
-    }
-
-    private static func title(
-        names: [(text: String, count: Int, index: Int)],
-        topics: [(text: String, count: Int, length: Int, index: Int)]
-    ) -> String? {
-        let name = names.min {
+        let name = names.values.lazy.filter { tagged || $0.count >= 2 }.min {
             $0.count != $1.count ? $0.count > $1.count : $0.index < $1.index
         }
-        let topic = topics.filter { $0.count >= 2 }.min {
+        let topic = topics.values.lazy.filter { $0.count >= 2 }.min {
             let leftScore = $0.count * $0.length
             let rightScore = $1.count * $1.length
             if leftScore != rightScore { return leftScore > rightScore }
@@ -148,7 +116,10 @@ enum MeetingTitle {
     }
 
     private static func stem(_ word: String) -> String {
-        var stem = word.lowercased().replacingOccurrences(of: "[’ʼ]", with: "'", options: .regularExpression)
+        var stem = word.lowercased()
+        if stem.contains("’") || stem.contains("ʼ") {
+            stem = stem.replacingOccurrences(of: "[’ʼ]", with: "'", options: .regularExpression)
+        }
         guard stem.count >= 6 else { return stem }
         for _ in 0..<2 where "аеєиіїоуюяьйыэёaeiouy".contains(stem.last!) { stem.removeLast() }
         return stem
