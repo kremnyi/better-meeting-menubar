@@ -55,13 +55,7 @@ struct MeetingOptionsView: View {
         if calendar.isLoading && calendar.calendars.isEmpty && !calendar.hasLoaded {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(0..<3, id: \.self) { _ in
-                    Toggle(isOn: .constant(false)) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Calendar")
-                            Text("Account").font(.caption).foregroundStyle(.secondary)
-                        }
-                        .fixedSize(horizontal: false, vertical: true)
-                    }
+                    calendarToggle("Calendar", account: "Account", isOn: .constant(false))
                 }
             }
             .redacted(reason: .placeholder)
@@ -74,19 +68,10 @@ struct MeetingOptionsView: View {
         } else {
             let rows = VStack(alignment: .leading, spacing: 10) {
                 ForEach(calendar.calendars) { choice in
-                    Toggle(isOn: Binding(
+                    calendarToggle(choice.title, account: choice.account, isOn: Binding(
                         get: { calendar.selectedIDs.contains(choice.id) },
                         set: { calendar.select(choice.id, enabled: $0); Task { await calendar.refresh() } }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(choice.title)
-                                .lineLimit(1)
-                                .help(choice.title)
-                            Text(choice.account).font(.caption).foregroundStyle(.secondary)
-                        }
-                        .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .accessibilityLabel("\(choice.title), \(choice.account)")
+                    ))
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -96,6 +81,17 @@ struct MeetingOptionsView: View {
                 ScrollView { rows }.frame(height: 220)
             }
         }
+    }
+
+    private func calendarToggle(_ title: String, account: String, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).lineLimit(1).help(title)
+                Text(account).font(.caption).foregroundStyle(.secondary)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityLabel("\(title), \(account)")
     }
 
     @ViewBuilder
@@ -178,6 +174,7 @@ struct UpcomingMeetingView: View {
     let record: (CalendarEvent) -> Void
 
     static let prominentRecordLeadTime: TimeInterval = 5 * 60
+    private static let calendarURL = URL(string: "ical://")!
 
     var body: some View {
         Group {
@@ -222,8 +219,6 @@ struct UpcomingMeetingView: View {
                                                 Text(Self.caption(for: event, at: context.date)).wrappingCaption()
                                             }
                                         }
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .contentShape(Rectangle())
                                     }
                                     Button { record(event) } label: {
                                         Image(systemName: "record.circle")
@@ -249,18 +244,15 @@ struct UpcomingMeetingView: View {
                                                         Text(meeting.title).font(.caption).lineLimit(1)
                                                         Spacer(minLength: 0)
                                                     }
-                                                    .contentShape(Rectangle())
                                                 }
                                             }
                                         }
                                     }
                                 }
                                 if layout.extraTodayCount > 0 {
-                                    Button(action: openCalendar) {
+                                    Button { NSWorkspace.shared.open(Self.calendarURL) } label: {
                                         Text(Self.moreToday(layout.extraTodayCount))
                                             .font(.caption).foregroundStyle(.secondary)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(MeetingRowButtonStyle())
                                     .help("Open Calendar")
@@ -277,8 +269,6 @@ struct UpcomingMeetingView: View {
                                     openButton(tomorrow, accessibilityLabel: "\(tomorrow.title), tomorrow \(tomorrow.timeRange)") {
                                         Text("Tomorrow " + tomorrow.scheduledStart.formatted(date: .omitted, time: .shortened) + " · " + tomorrow.title)
                                             .lineLimit(1)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                            .contentShape(Rectangle())
                                     }
                                 }
                             }
@@ -292,25 +282,13 @@ struct UpcomingMeetingView: View {
         .task { await calendar.refresh() }
     }
 
-    private func openCalendar() {
-        NSWorkspace.shared.open(URL(string: "ical://")!)
-    }
-
-    private func open(_ event: CalendarEvent) {
-        if let url = event.joinURL { NSWorkspace.shared.open(url) } else { openCalendar() }
-    }
-
     private func openButton<Label: View>(_ event: CalendarEvent, accessibilityLabel: LocalizedStringKey,
                                          @ViewBuilder label: () -> Label) -> some View {
-        Button(action: { open(event) }, label: label)
+        Button(action: { NSWorkspace.shared.open(event.joinURL ?? Self.calendarURL) }, label: label)
             .buttonStyle(MeetingRowButtonStyle())
             .help((event.joinService.map { "Join on " + $0 } ?? "Open Calendar") + " · " + event.title)
             .accessibilityLabel(accessibilityLabel)
-            .accessibilityHint(Self.openHint(for: event))
-    }
-
-    private static func openHint(for event: CalendarEvent) -> String {
-        event.joinService.map { "Joins the \($0) call in your browser" } ?? "Opens Calendar"
+            .accessibilityHint(event.joinService.map { "Joins the \($0) call in your browser" } ?? "Opens Calendar")
     }
 
     private static func caption(for event: CalendarEvent, at now: Date) -> String {
@@ -326,6 +304,8 @@ struct UpcomingMeetingView: View {
 struct MeetingRowButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
             .padding(.horizontal, MeetingHistorySection.hoverInset)
             .padding(.vertical, 3)
             .hoverHighlight(cornerRadius: 6, pressed: configuration.isPressed)
@@ -363,9 +343,13 @@ struct UpcomingMeetingLayout {
 extension CalendarEvent {
     /// One meeting invited to two selected calendars arrives twice; the menu lists it once.
     static func withoutDuplicates(_ events: [CalendarEvent]) -> [CalendarEvent] {
-        var seen = Set<String>()
+        struct Key: Hashable {
+            let title: String
+            let start, end: Date
+        }
+        var seen = Set<Key>()
         return events.filter {
-            seen.insert("\($0.title)\u{0}\($0.scheduledStart.timeIntervalSince1970)\u{0}\($0.scheduledEnd.timeIntervalSince1970)").inserted
+            seen.insert(Key(title: $0.title, start: $0.scheduledStart, end: $0.scheduledEnd)).inserted
         }
     }
 
@@ -373,13 +357,13 @@ extension CalendarEvent {
     /// so a call wins over a long block already under way, and tomorrow's first meeting counts
     /// near midnight. Otherwise the running event that started last.
     static func imminent(in events: [CalendarEvent], at now: Date) -> CalendarEvent? {
-        let events = withoutDuplicates(events)
-        let starting = events.filter {
+        // Both extrema retain the first equal start, so duplicate invites cannot change the winner.
+        let starting = events.lazy.filter {
             $0.scheduledStart > now
                 && $0.scheduledStart.timeIntervalSince(now) <= UpcomingMeetingView.prominentRecordLeadTime
         }
         if let next = starting.min(by: { $0.scheduledStart < $1.scheduledStart }) { return next }
-        return events
+        return events.lazy
             .filter { $0.scheduledStart <= now && now < $0.scheduledEnd }
             .max { $0.scheduledStart < $1.scheduledStart }
     }
