@@ -21,7 +21,7 @@ final class AppModel: ObservableObject {
         let compression = VideoCompression()
         compression.isEnabled = { [weak self] in self?.compressesVideo ?? false }
         compression.didReplace = { [weak self] in self?.refreshHistory() }
-        compression.isBusy = { [weak self] in self.map { $0.isCapturing || $0.processing.isProcessing } ?? true }
+        compression.isBusy = { [weak self] in self?.isBusy ?? true }
         return compression
     }()
     private var forwardedChanges: [AnyCancellable] = []
@@ -48,21 +48,21 @@ final class AppModel: ObservableObject {
     @Published private(set) var privacyPermission: PrivacyPermission?
     @Published private(set) var transcriptionHistory: [MeetingHistoryItem] = []
     @Published private(set) var historyError: String?
-    private(set) var allMeetingCount = 0
+    var allMeetingCount: Int { meetingsByRecency.count }
+    var hasMeetings: Bool { !meetingsByRecency.isEmpty }
     @Published private(set) var failedTranscriptionFolders: Set<URL> = []
     @Published var historyQuery = "" {
         didSet { searchHistory() }
     }
     @Published private(set) var searchingHistory = false
-    @Published private(set) var unfinishedRecordings: [MeetingHistoryItem] = [] {
-        didSet { updateRetryableMeeting() }
-    }
+    @Published private(set) var unfinishedRecordings: [MeetingHistoryItem] = []
     @Published private(set) var historyTotalBytes: Int64 = 0
     /// Marker counts from the last scan, by folder; see `MeetingArtifacts.attemptMarkerName`.
     @Published private(set) var attemptCounts: [URL: Int] = [:]
     var isTranscribingBatch: Bool { processing.batchTotal > 0 }
     var transcriptionBatchWaiting: Int { max(0, processing.batchTotal - processing.batchIndex) }
-    var isCapturing: Bool { state == .preparing || state == .recording || state == .stopping }
+    var isCapturing: Bool { state != .idle && state != .failed }
+    var isBusy: Bool { isCapturing || processing.isProcessing }
     @Published private(set) var modelReady = false
     @Published private(set) var modelSetupStatus = "Preparing speech model…"
     @Published private(set) var modelSetupFraction: Double?
@@ -74,7 +74,7 @@ final class AppModel: ObservableObject {
     private var modelPreparationToken = 0
     private(set) var modelDownloadTask: Task<Void, Never>?
     var modelTransferInProgress: Bool { modelPreparationTask != nil || modelDownloadTask != nil }
-    var modelWorkInProgress: Bool { processing.isProcessing || isCapturing || modelTransferInProgress }
+    var modelWorkInProgress: Bool { isBusy || modelTransferInProgress }
     private(set) var modelDownloadKind: StoredModelInfo.Kind?
     @Published private(set) var displays: [(id: CGDirectDisplayID, name: String)] = []
     @Published private(set) var microphones: [(id: String, name: String)] = []
@@ -101,10 +101,7 @@ final class AppModel: ObservableObject {
 
     @Published var completionMessage: String?
     lazy var calendar = CalendarIntegration(defaults: defaults)
-    lazy var updates = AppUpdater { [weak self] in
-        guard let self else { return true }
-        return isCapturing || processing.isProcessing
-    }
+    lazy var updates = AppUpdater { [weak self] in self?.isBusy ?? true }
     @Published var automaticUpdateChecks: Bool {
         didSet { defaults.set(automaticUpdateChecks, forKey: "checkUpdatesOnLaunch") }
     }
@@ -117,10 +114,7 @@ final class AppModel: ObservableObject {
             meetingDetector.setEnabled(detectsMeetings)
         }
     }
-    lazy var meetingDetector = MeetingDetector(isBusy: { [weak self] in
-        guard let self else { return true }
-        return (state != .idle && state != .failed) || processing.isProcessing
-    })
+    lazy var meetingDetector = MeetingDetector(isBusy: { [weak self] in self?.isBusy ?? true })
     @Published var betaUpdates: Bool {
         didSet {
             defaults.set(betaUpdates, forKey: "betaUpdates")
@@ -177,19 +171,16 @@ final class AppModel: ObservableObject {
     private(set) var historySearchTask: Task<Void, Never>?
     private(set) var historyRefreshTask: Task<Void, Never>?
     private var historyRefreshStart = ContinuousClock.now - .seconds(1)
-    private var completedMeetings: [MeetingHistoryItem] = [] {
+    private var meetingsByRecency: [MeetingHistoryItem] = [] {
         didSet { updateRetryableMeeting() }
     }
-    private var meetingsByRecency: [MeetingHistoryItem] = []
     private(set) var modelPreparationSettings: SpeechSettings?
 
     private(set) var retryableMeeting: MeetingHistoryItem?
 
     private func updateRetryableMeeting() {
         retryableMeeting = completedFolder.flatMap { folder in
-            unfinishedRecordings.first { $0.folderURL == folder }
-                ?? completedMeetings.first { $0.folderURL == folder }
-                ?? MeetingArtifacts.meeting(in: folder)
+            meetingsByRecency.first { $0.folderURL == folder } ?? MeetingArtifacts.meeting(in: folder)
         }
     }
 
@@ -226,7 +217,10 @@ final class AppModel: ObservableObject {
         }
         if speechSettings != loadedSettings { defaults.set(try? JSONEncoder().encode(speechSettings), forKey: "speechSettings") }
         storedModels = LocalTranscriber.storedModels(sizes: false)
-        modelReady = Self.modelIsCached(speechSettings)
+        modelReady = storedModels.contains {
+            if case .speakerLabels = $0.kind { return false }
+            return $0.installed && $0.kind.isUsed(by: speechSettings)
+        }
         grantedAccess = captureAccess()
         updates.allowsBetaUpdates = betaUpdates
         forwardedChanges = [recording.objectWillChange, processing.objectWillChange].map { $0.sink { [weak self] in self?.objectWillChange.send() } }
@@ -428,12 +422,13 @@ final class AppModel: ObservableObject {
         var folders = failedTranscriptionFolders
         update(&folders)
         let normalized = Set(folders.map { $0.standardizedFileURL })
+        guard normalized != failedTranscriptionFolders else { return }
         failedTranscriptionFolders = normalized
         defaults.set(normalized.map(\.path), forKey: failedTranscriptionFoldersKey)
     }
 
     func retryTranscription(_ item: MeetingHistoryItem, languages: [String]? = nil, hints: String? = nil, settings: SpeechSettings? = nil) {
-        guard !processing.isProcessing, !isTranscribingBatch, state == .idle || state == .failed else { return }
+        guard !isBusy, !isTranscribingBatch else { return }
         if let backup = item.recoveryFolder {
             lastError = MeetingActionError.transcriptRecovery(backup)
             return
@@ -478,7 +473,7 @@ final class AppModel: ObservableObject {
     /// Times the app died while it transcribed this meeting. The marker of a job that runs now is not a death.
     /// A meeting with a saved transcript is never held: a failed re-transcription leaves that transcript intact.
     func appStops(_ item: MeetingHistoryItem) -> Int {
-        guard item.needsTranscription else { return 0 }
+        guard item.needsTranscription, !attemptCounts.isEmpty else { return 0 }
         let folder = item.folderURL.standardizedFileURL
         let running = processing.markedFolder == folder ? 1 : 0
         return max(0, (attemptCounts[folder] ?? 0) - running)
@@ -555,10 +550,8 @@ final class AppModel: ObservableObject {
         historyError = nil
         defaults.set(url, forKey: "outputFolder")
         updateFailedTranscriptionFolders { $0.removeAll() }
-        completedMeetings = []
         unfinishedRecordings = []
         meetingsByRecency = []
-        allMeetingCount = 0
         transcriptionHistory = []
         // Cancel now: a pending search over the old folder must not publish before the new scan.
         historySearchTask?.cancel()
@@ -581,7 +574,13 @@ final class AppModel: ObservableObject {
                 guard !Task.isCancelled else { return }
             }
             do {
-                let meetings = try scan(root)
+                var meetings = try scan(root)
+                guard !Task.isCancelled else { return }
+                // A finished meeting precedes a pending one with the same timestamp.
+                meetings.sort {
+                    if $0.recordedAt != $1.recordedAt { return $0.recordedAt > $1.recordedAt }
+                    return !$0.needsTranscription && $1.needsTranscription
+                }
                 await self?.showHistory(meetings, attempts: MeetingArtifacts.attemptCounts(of: meetings))
             } catch {
                 await self?.showHistoryError(error, root: root)
@@ -598,23 +597,18 @@ final class AppModel: ObservableObject {
         guard !Task.isCancelled else { return }
         if attempts != attemptCounts { attemptCounts = attempts }
         if historyError != nil { historyError = nil }
-        let completed = meetings.filter { !$0.needsTranscription }
-        let unfinished = meetings.filter(\.needsTranscription)
-        if completed != completedMeetings { completedMeetings = completed }
-        if unfinished != unfinishedRecordings { unfinishedRecordings = unfinished }
-        meetingsByRecency = (completed + unfinished).sorted { $0.recordedAt > $1.recordedAt }
-        let currentFolders = Set(meetings.map { $0.folderURL.standardizedFileURL })
-        let validFailedFolders = failedTranscriptionFolders.intersection(currentFolders)
-        if validFailedFolders != failedTranscriptionFolders {
-            updateFailedTranscriptionFolders { $0 = validFailedFolders }
+        if meetings != meetingsByRecency {
+            meetingsByRecency = meetings
+            let unfinished = meetings.filter(\.needsTranscription)
+            if unfinished != unfinishedRecordings { unfinishedRecordings = unfinished }
         }
-        allMeetingCount = meetings.count
+        if !failedTranscriptionFolders.isEmpty {
+            updateFailedTranscriptionFolders { $0.formIntersection(meetings.lazy.map { $0.folderURL.standardizedFileURL }) }
+        }
         let totalBytes = meetings.reduce(0) { $0 + $1.totalBytes }
         if totalBytes != historyTotalBytes { historyTotalBytes = totalBytes }
         searchHistory()
     }
-
-    var hasMeetings: Bool { !completedMeetings.isEmpty || !unfinishedRecordings.isEmpty }
 
     private func searchHistory() {
         historySearchTask?.cancel()
@@ -627,7 +621,7 @@ final class AppModel: ObservableObject {
         let meetings = meetingsByRecency
         searchingHistory = true
         historySearchTask = Task.detached(priority: .userInitiated) { [weak self, library] in
-            try? await Task.sleep(for: .milliseconds(200))
+            if !library.hasSearchIndex { try? await Task.sleep(for: .milliseconds(200)) }
             guard !Task.isCancelled else { return }
             let matches = library.search(meetings, query: query)
             await self?.showSearchResults(matches)
@@ -687,7 +681,7 @@ final class AppModel: ObservableObject {
     }
 
     func startRecording(calendarEvent: CalendarEvent? = nil, mode: CaptureMode = .screen) {
-        guard state == .idle || state == .failed else { return }
+        guard !isCapturing else { return }
         lastError = nil
         transcriptionError = nil
         completedFolder = nil
@@ -747,7 +741,7 @@ final class AppModel: ObservableObject {
             while true {
                 try? await Task.sleep(for: self?.modelUnloadDelay ?? .seconds(300))
                 guard !Task.isCancelled, let self else { return }
-                if !processing.isProcessing, !isCapturing { break }
+                if !isBusy { break }
             }
             await self?.unloadSpeechModels()
         }

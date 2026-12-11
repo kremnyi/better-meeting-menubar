@@ -51,39 +51,29 @@ enum BrandAssets {
     }
 }
 
-struct MenuBarStatusIcon: View {
-    @Environment(\.colorScheme) private var colorScheme
-
-    let state: AppState
-    var processing = false
-    var processingFrame = 0
-    var attention = false
-    var breath: Double = 1
-
-    var body: some View {
-        Group {
+private extension MenuBarStatusLabel {
+    var statusIcon: some View {
+        let breath = Self.recordingBreath(elapsed: clock.elapsed, reduceMotion: reduceMotion)
+        return Group {
             if processing, state == .idle {
-                Image(nsImage: BrandAssets.processingMenuBarFrames[processingFrame])
+                Image(nsImage: BrandAssets.processingMenuBarFrames[spinner.frame])
             } else if state == .failed {
                 Image(systemName: "exclamationmark.triangle.fill")
             } else if attention, state == .idle {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(Color.attention(colorScheme))
             } else {
-                Image(
-                    nsImage: state == .recording
-                        ? BrandAssets.recordingMenuBarIcon(for: colorScheme)
-                        : BrandAssets.menuBarIcon
-                )
+                Image(nsImage: state == .recording ? BrandAssets.recordingMenuBarIcon(for: colorScheme) : BrandAssets.menuBarIcon)
             }
         }
         .frame(width: 18, height: 18)
         .opacity(state == .recording ? breath : 1)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilityLabel)
+        .accessibilityLabel(iconLabel)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.6), value: breath)
     }
 
-    private var accessibilityLabel: String {
+    var iconLabel: String {
         if processing, state == .idle { return "Better Meeting, processing recording" }
         if attention, state == .idle { return "Better Meeting, needs attention" }
         return switch state {
@@ -142,12 +132,10 @@ struct MenuBarStatusLabel: View {
     }
 
     var body: some View {
-        let breath = Self.recordingBreath(elapsed: clock.elapsed, reduceMotion: reduceMotion)
         if state == .recording, showRecordingTime {
             let elapsed = Timecode.compact(clock.elapsed)
             HStack(spacing: 5) {
-                MenuBarStatusIcon(state: state, breath: breath)
-                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.6), value: breath)
+                statusIcon
                 Text(elapsed)
                     .monospacedDigit()
             }
@@ -169,9 +157,7 @@ struct MenuBarStatusLabel: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Better Meeting, next meeting \(event.title), \(relative)")
         } else {
-            MenuBarStatusIcon(state: state, processing: processing, processingFrame: spinner.frame,
-                              attention: attention, breath: breath)
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.6), value: breath)
+            statusIcon
         }
     }
 

@@ -24,14 +24,16 @@ struct MeetingHistorySection: View {
                 }
                 .buttonStyle(.bordered)
             }
-            if !model.transcribableRecordings.isEmpty, model.state == .idle, !model.processing.isProcessing {
-                let count = model.transcribableRecordings.count
+            let idle = model.state == .idle && !model.processing.isProcessing
+            let recordings = idle ? model.transcribableRecordings : []
+            if !recordings.isEmpty {
+                let count = recordings.count
                 HStack(spacing: 8) {
                     Text("\(count) not transcribed")
                         .font(.callout)
                     Spacer(minLength: 0)
                     Menu {
-                        ForEach(model.transcribableRecordings) { item in
+                        ForEach(recordings) { item in
                             Button("\(item.title) · \(item.recordedAt.formatted(date: .abbreviated, time: .shortened))") {
                                 model.retryTranscription(item)
                             }
@@ -93,6 +95,8 @@ struct MeetingHistorySection: View {
                          ? "Finished meetings will appear here. Click one to open its transcript."
                          : "No matching meetings.")
                 } else {
+                    let queued = Set(model.processing.queuedFolders.map { $0.standardizedFileURL.path })
+                    let canEdit = idle && model.historyError == nil
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(model.transcriptionHistory) { item in
@@ -100,8 +104,7 @@ struct MeetingHistorySection: View {
                                     item,
                                     isNew: item.folderURL == model.completedFolder
                                         && !model.failedTranscriptionFolders.contains(item.folderURL.standardizedFileURL),
-                                    canEdit: model.state == .idle && !model.processing.isProcessing && model.historyError == nil,
-                                    status: rowStatus(item), stops: model.appStops(item)
+                                    canEdit: canEdit, status: rowStatus(item, queued: queued), stops: model.appStops(item)
                                 )
                                 .frame(height: Self.rowHeight)
                                 .overlay(alignment: .top) {
@@ -148,17 +151,17 @@ struct MeetingHistorySection: View {
             : day.formatted(.dateTime.month(.abbreviated).day().year())
     }
 
-    private func rowStatus(_ item: MeetingHistoryItem) -> MeetingRowStatus? {
-        let path = item.folderURL.standardizedFileURL.path
-        if model.processing.isProcessing, model.processing.folder?.standardizedFileURL.path == path {
+    private func rowStatus(_ item: MeetingHistoryItem, queued: Set<String>) -> MeetingRowStatus? {
+        guard model.processing.isProcessing || !queued.isEmpty || !model.failedTranscriptionFolders.isEmpty else { return nil }
+        let folder = item.folderURL.standardizedFileURL
+        if model.processing.isProcessing, model.processing.folder?.standardizedFileURL.path == folder.path {
             let verb = model.processing.phase == .finalizingRecording ? "Saving"
                 : model.processing.isExportingBundle ? "Exporting" : "Transcribing"
             guard let fraction = model.processing.fraction else { return .working(verb) }
             return .working("\(verb) · \(fraction.formatted(.percent.precision(.fractionLength(0))))")
         }
-        if model.processing.queuedFolders.contains(where: { $0.standardizedFileURL.path == path }) { return .queued }
-        if model.failedTranscriptionFolders.contains(item.folderURL.standardizedFileURL) { return .failed }
-        return item.needsTranscription ? .notTranscribed : nil
+        if !queued.isEmpty, queued.contains(folder.path) { return .queued }
+        return model.failedTranscriptionFolders.contains(folder) ? .failed : nil
     }
 
     func historyRow(_ item: MeetingHistoryItem, isNew: Bool, canEdit: Bool, status: MeetingRowStatus? = nil, stops: Int = 0) -> some View {
@@ -326,8 +329,8 @@ enum MeetingRowStatus: Equatable {
 
 private struct MeetingSearchField: NSViewRepresentable {
     @Binding var text: String
-    var focusRequest = 0
-    var placeholder = "Search meetings"
+    let focusRequest: Int
+    let placeholder: String
 
     func makeNSView(context: Context) -> NSSearchField {
         let field = NSSearchField()
@@ -335,7 +338,7 @@ private struct MeetingSearchField: NSViewRepresentable {
         field.toolTip = "Search titles, transcripts, and calendar attendees (⌘F)"
         field.setAccessibilityLabel("Search all meetings")
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        field.sendsSearchStringImmediately = false
+        field.sendsSearchStringImmediately = true
         field.sendsWholeSearchString = false
         field.target = context.coordinator
         field.action = #selector(Coordinator.search(_:))
@@ -343,35 +346,28 @@ private struct MeetingSearchField: NSViewRepresentable {
     }
 
     func updateNSView(_ field: NSSearchField, context: Context) {
-        context.coordinator.text = $text
         if field.stringValue != text { field.stringValue = text }
         if field.placeholderString != placeholder { field.placeholderString = placeholder }
-        if context.coordinator.focusRequest != focusRequest {
-            context.coordinator.focusRequest = focusRequest
-            field.window?.makeFirstResponder(field)
-        }
+        let focusChanged = context.coordinator.field.focusRequest != focusRequest
+        context.coordinator.field = self
+        if focusChanged { field.window?.makeFirstResponder(field) }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(text: $text, focusRequest: focusRequest) }
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     final class Coordinator: NSObject, NSSearchFieldDelegate {
-        var text: Binding<String>
-        var focusRequest: Int
-
-        init(text: Binding<String>, focusRequest: Int) {
-            self.text = text
-            self.focusRequest = focusRequest
-        }
+        var field: MeetingSearchField
+        init(_ field: MeetingSearchField) { self.field = field }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
             guard commandSelector == #selector(NSResponder.cancelOperation(_:)) else { return false }
             control.stringValue = ""
-            text.wrappedValue = ""
+            field.text = ""
             return true
         }
 
-        @objc func search(_ field: NSSearchField) {
-            text.wrappedValue = field.stringValue
+        @objc func search(_ sender: NSSearchField) {
+            field.text = sender.stringValue
         }
     }
 }

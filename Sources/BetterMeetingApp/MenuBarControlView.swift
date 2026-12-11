@@ -19,11 +19,8 @@ struct MenuBarControlView: View {
             Divider()
 
             HStack(spacing: 8) {
-                Button {
-                    captureOptionsPresented.toggle()
-                } label: {
-                    Label("Options", systemImage: "slider.horizontal.3")
-                        .contentShape(Rectangle())
+                Button { captureOptionsPresented.toggle() } label: {
+                    Label("Options", systemImage: "slider.horizontal.3").contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .font(.callout)
@@ -44,12 +41,10 @@ struct MenuBarControlView: View {
 
                 Spacer()
 
-                Button("Quit") {
-                    NSApp.terminate(nil)
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut("q")
-                .help("Quit Better Meeting (⌘Q)")
+                Button("Quit") { NSApp.terminate(nil) }
+                    .buttonStyle(.plain)
+                    .keyboardShortcut("q")
+                    .help("Quit Better Meeting (⌘Q)")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -98,22 +93,13 @@ struct MenuBarControlView: View {
             .font(.caption)
             .foregroundStyle(updates.canPerformAction ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
             .disabled(!updates.canPerformAction)
-            .help(updates.installationWaiting
-                ? "The update will install when this meeting finishes."
-                : updates.isBusy()
-                    ? "Finish recording or processing before updating."
-                    : "Download and install the update, then relaunch Better Meeting")
+            .help(updates.waitingMessage ?? "Download and install the update, then relaunch Better Meeting")
         case .failed:
             Button {
                 optionsPage = .appSettings
                 captureOptionsPresented = true
             } label: {
-                Label {
-                    Text("Update failed")
-                } icon: {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(Color.attention(colorScheme))
-                }
+                Label { Text("Update failed") } icon: { warningIcon }
             }
             .buttonStyle(.plain)
             .font(.caption)
@@ -127,14 +113,10 @@ struct MenuBarControlView: View {
     @ViewBuilder
     private var content: some View {
         switch model.state {
-        case .idle:
-            idleContent
-        case .preparing, .stopping:
-            preparingContent
-        case .recording:
-            recordingContent
-        case .failed:
-            failedContent
+        case .idle: idleContent
+        case .preparing, .stopping: preparingContent
+        case .recording: recordingContent
+        case .failed: failedContent
         }
     }
 
@@ -261,11 +243,7 @@ struct MenuBarControlView: View {
             VStack(alignment: .leading, spacing: 6) {
                 if let error = model.modelSetupError {
                     Text("Speech model unavailable. You can still record.")
-                    Text(error)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Text(error).wrappingCaption().textSelection(.enabled)
                     Button("Retry setup", action: model.prepareSpeechModel)
                 } else {
                     Text(model.modelSetupStatus)
@@ -313,12 +291,7 @@ struct MenuBarControlView: View {
                     .opacity(model.recording.audioWarning ? 0 : 1)
                     .accessibilityHidden(model.recording.audioWarning)
                 VStack(alignment: .leading, spacing: 2) {
-                    Label {
-                        Text(model.recording.audioWarningTitle).fontWeight(.medium)
-                    } icon: {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(Color.attention(colorScheme))
-                    }
+                    Label { Text(model.recording.audioWarningTitle).fontWeight(.medium) } icon: { warningIcon }
                     Text(model.recording.audioWarningDetail)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -344,11 +317,14 @@ struct MenuBarControlView: View {
 
             if model.processing.isProcessing {
                 Text("Transcribing \(model.processing.title.isEmpty ? "the previous meeting" : model.processing.title) in the background…")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .wrappingCaption()
             }
         }
+    }
+
+    private var warningIcon: some View {
+        Image(systemName: "exclamationmark.triangle.fill")
+            .foregroundStyle(Color.attention(colorScheme))
     }
 
     @ViewBuilder
@@ -358,10 +334,7 @@ struct MenuBarControlView: View {
                 Label("Low recording disk space", systemImage: "externaldrive.badge.exclamationmark")
                     .font(.callout.weight(.medium))
                     .foregroundStyle(Color.attention(colorScheme))
-                Text(space.warning)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Text(space.warning).wrappingCaption()
             }
         }
     }
@@ -429,16 +402,11 @@ struct MenuBarControlView: View {
         model.processing.title.isEmpty ? "Untitled meeting" : model.processing.title
     }
 
-    @ViewBuilder
     private var processingIndicator: some View {
         // Steps without a known fraction keep the same bar and percentage slot, so the layout holds between steps.
         let fraction = model.processing.fraction
-        HStack(spacing: 8) {
-            if let fraction {
-                ProgressView(value: fraction)
-            } else {
-                ProgressView()
-            }
+        return HStack(spacing: 8) {
+            ProgressView(value: fraction)
 
             Text(fraction ?? 0, format: .percent.precision(.fractionLength(0)))
                 .font(.caption.monospacedDigit())
@@ -460,24 +428,12 @@ struct MenuBarControlView: View {
             }
 
             if let permission = model.privacyPermission {
-                Button {
+                settingsButton("Open System Settings", symbol: "gearshape") {
                     if let url = permission.settingsURL { NSWorkspace.shared.open(url) }
-                } label: {
-                    Label("Open System Settings", systemImage: "gearshape")
-                        .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
             } else if model.showsRecordingOptionsAction {
                 // Trying again with the same missing device fails the same way; choosing another comes first.
-                Button {
-                    captureOptionsPresented = true
-                } label: {
-                    Label("Open Recording Options", systemImage: "slider.horizontal.3")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+                settingsButton("Open Recording Options", symbol: "slider.horizontal.3") { captureOptionsPresented = true }
             } else {
                 primaryActionButton
             }
@@ -488,6 +444,12 @@ struct MenuBarControlView: View {
             }
             .buttonStyle(.bordered)
         }
+    }
+
+    private func settingsButton(_ title: LocalizedStringKey, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { Label(title, systemImage: symbol).frame(maxWidth: .infinity) }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
     }
 
     @ViewBuilder
@@ -635,20 +597,21 @@ private struct RecordingElapsed: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let elapsed = Timecode.compact(clock.elapsed)
         HStack(spacing: 8) {
             Image(systemName: "circle.fill")
                 .font(.body)
                 .foregroundStyle(colorScheme == .dark ? Color.signalCoralBright : Color.signalCoral)
                 .symbolEffect(.pulse, options: .repeating.speed(0.5), isActive: !reduceMotion)
                 .accessibilityHidden(true)
-            Text(Timecode.compact(clock.elapsed))
+            Text(elapsed)
                 .font(.system(.largeTitle, design: .rounded).weight(.medium).monospacedDigit())
                 .contentTransition(reduceMotion ? .identity : .numericText(value: clock.elapsed))
                 .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: clock.elapsed)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Recording time")
-        .accessibilityValue(Timecode.compact(clock.elapsed))
+        .accessibilityValue(elapsed)
     }
 }
 

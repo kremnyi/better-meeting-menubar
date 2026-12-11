@@ -3,16 +3,20 @@ import CoreAudio
 import Foundation
 import UserNotifications
 
+extension UNNotificationCategory {
+    static func recordingAction(_ category: String, action: String, title: String) -> UNNotificationCategory {
+        UNNotificationCategory(identifier: category, actions: [
+            UNNotificationAction(identifier: action, title: title, options: [.foreground, .authenticationRequired])
+        ], intentIdentifiers: [])
+    }
+}
+
 enum MicrophoneMeeting {
     static let categoryID = "microphone-meeting"
     static let startActionID = "start-microphone-recording"
     static let requestID = "microphone-meeting"
 
-    static var category: UNNotificationCategory {
-        UNNotificationCategory(identifier: categoryID, actions: [
-            UNNotificationAction(identifier: startActionID, title: "Start recording", options: [.foreground, .authenticationRequired])
-        ], intentIdentifiers: [])
-    }
+    static let category = UNNotificationCategory.recordingAction(categoryID, action: startActionID, title: "Start recording")
 
     /// Names the app when Core Audio says which one holds the microphone.
     static func request(app: String?) -> UNNotificationRequest {
@@ -34,11 +38,7 @@ enum CallEnded {
 
     static func requestID(_ recording: UUID) -> String { "call-ended-" + recording.uuidString }
 
-    static var category: UNNotificationCategory {
-        UNNotificationCategory(identifier: categoryID, actions: [
-            UNNotificationAction(identifier: stopActionID, title: "Stop recording", options: [.foreground, .authenticationRequired])
-        ], intentIdentifiers: [])
-    }
+    static let category = UNNotificationCategory.recordingAction(categoryID, action: stopActionID, title: "Stop recording")
 
     static func request(recording: UUID, app: String?) -> UNNotificationRequest {
         let content = UNMutableNotificationContent()
@@ -229,15 +229,10 @@ final class SystemMicrophoneUse: MicrophoneUse {
         guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &processes) == noErr else { return [] }
         let own = ProcessInfo.processInfo.processIdentifier
         return processes.compactMap { process in
-            var running = UInt32(0)
-            var runningSize = UInt32(MemoryLayout<UInt32>.size)
-            var runningAddress = Self.address(kAudioProcessPropertyIsRunningInput)
-            guard AudioObjectGetPropertyData(process, &runningAddress, 0, nil, &runningSize, &running) == noErr,
-                  running != 0 else { return nil }
-            var pid = pid_t(0)
-            var pidSize = UInt32(MemoryLayout<pid_t>.size)
-            var pidAddress = Self.address(kAudioProcessPropertyPID)
-            guard AudioObjectGetPropertyData(process, &pidAddress, 0, nil, &pidSize, &pid) == noErr, pid != own else { return nil }
+            guard let running = Self.property(kAudioProcessPropertyIsRunningInput, of: process), running != 0,
+                  let id = Self.property(kAudioProcessPropertyPID, of: process) else { return nil }
+            let pid = pid_t(bitPattern: id)
+            guard pid != own else { return nil }
             var bundle: Unmanaged<CFString>?
             var bundleSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
             var bundleAddress = Self.address(kAudioProcessPropertyBundleID)
@@ -257,22 +252,20 @@ final class SystemMicrophoneUse: MicrophoneUse {
         )
     }
 
+    private static func property(_ selector: AudioObjectPropertySelector, of object: AudioObjectID) -> UInt32? {
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var address = address(selector)
+        return AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr ? value : nil
+    }
+
     static func defaultInputDevice() -> AudioObjectID {
-        var device = AudioObjectID(kAudioObjectUnknown)
-        var size = UInt32(MemoryLayout<AudioObjectID>.size)
-        var address = address(kAudioHardwarePropertyDefaultInputDevice)
-        let status = AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device
-        )
-        return status == noErr ? device : AudioObjectID(kAudioObjectUnknown)
+        property(kAudioHardwarePropertyDefaultInputDevice, of: AudioObjectID(kAudioObjectSystemObject))
+            ?? AudioObjectID(kAudioObjectUnknown)
     }
 
     static func isRecording(_ device: AudioObjectID) -> Bool {
-        var running = UInt32(0)
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        var address = address(kAudioDevicePropertyDeviceIsRunningSomewhere)
-        let status = AudioObjectGetPropertyData(device, &address, 0, nil, &size, &running)
-        return status == noErr && running != 0
+        (property(kAudioDevicePropertyDeviceIsRunningSomewhere, of: device) ?? 0) != 0
     }
 }
 

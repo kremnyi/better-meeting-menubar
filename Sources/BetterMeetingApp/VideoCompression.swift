@@ -9,7 +9,7 @@ import os
 /// cancel, so a quit or a crash in the middle of a job restarts the job at the next launch.
 @MainActor
 final class VideoCompression {
-    static let pendingMarkerName = ".video-compression-pending"
+    nonisolated static let pendingMarkerName = ".video-compression-pending"
     /// Beside a meeting whose file a job left as it was because a copy would not be smaller. A later transcript
     /// (Re-transcribe) then queues nothing, instead of repeating the same encode.
     static let settledMarkerName = ".video-compression-settled"
@@ -36,19 +36,20 @@ final class VideoCompression {
     private(set) var outcomes: [URL: VideoCompressor.Outcome] = [:]
     private(set) var failures: [URL: String] = [:]
     private var task: Task<Void, Never>?
+    private var scans: [UUID: Task<Void, Never>] = [:]
 
-    var isIdle: Bool { task == nil }
+    var isIdle: Bool { task == nil && scans.isEmpty }
 
     /// The recording file of a screen meeting; audio-only meetings have no video to shrink.
     static func recordingURL(in folder: URL) -> URL {
         folder.appendingPathComponent("recording.mp4")
     }
 
-    private static func marker(in folder: URL) -> URL {
+    private nonisolated static func marker(in folder: URL) -> URL {
         folder.appendingPathComponent(pendingMarkerName)
     }
 
-    static func isPending(_ folder: URL) -> Bool {
+    nonisolated static func isPending(_ folder: URL) -> Bool {
         FileManager.default.fileExists(atPath: marker(in: folder).path)
     }
 
@@ -77,13 +78,23 @@ final class VideoCompression {
 
     /// Queues the meetings whose marker a previous run left behind, and removes the temporary files of a job that died.
     func resume(in root: URL, delay: Duration = .seconds(20)) {
-        let folders = ((try? FileManager.default.contentsOfDirectory(
-            at: root, includingPropertiesForKeys: [.isDirectoryKey])) ?? [])
-            .filter { Self.isPending($0) }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
-        for folder in folders.map(\.standardizedFileURL) where folder != current {
-            VideoCompressor.removeTemporaries(in: folder)
-            enqueue(folder, delay: delay)
+        let enabled = isEnabled()
+        let id = UUID()
+        scans[id] = Task { [weak self] in
+            // Probing every meeting can block launch, especially on an external drive.
+            let folders = await Task.detached(priority: .utility) {
+                ((try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [])) ?? [])
+                    .filter(Self.isPending)
+                    .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                    .map(\.standardizedFileURL)
+            }.value
+            guard let self else { return }
+            scans[id] = nil
+            // A job may have started or finished during the scan.
+            for folder in folders where folder != current && Self.isPending(folder) {
+                VideoCompressor.removeTemporaries(in: folder)
+                if enabled { enqueue(folder, delay: delay) }
+            }
         }
     }
 
@@ -157,6 +168,6 @@ final class VideoCompression {
 
     /// Waits for the list to empty; for tests.
     func waitUntilIdle() async {
-        await task?.value
+        while let active = scans.values.first ?? task { await active.value }
     }
 }

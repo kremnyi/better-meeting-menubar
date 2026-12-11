@@ -88,9 +88,8 @@ enum SyntheticRecording {
                 let pixels = buffer!
                 CVPixelBufferLockBaseAddress(pixels, [])
                 if let base = CVPixelBufferGetBaseAddress(pixels) {
-                    var generator = SystemRandomNumberGenerator()
-                    let words = base.assumingMemoryBound(to: UInt64.self)
-                    for index in 0..<CVPixelBufferGetDataSize(pixels) / 8 { words[index] = noise ? generator.next() : 0x8080_8080_8080_8080 }
+                    let size = CVPixelBufferGetDataSize(pixels)
+                    if noise { arc4random_buf(base, size) } else { memset(base, 0x80, size) }
                 }
                 CVPixelBufferUnlockBaseAddress(pixels, [])
                 pool.append(pixels, withPresentationTime: CMTime(value: CMTimeValue(frames.value), timescale: frameRate))
@@ -714,8 +713,8 @@ final class VideoCompressionQueueTests: XCTestCase {
         let temporary = folder.appendingPathComponent(".video-\(UUID().uuidString).mp4")
         try Data(count: 10).write(to: temporary)
         compression.resume(in: root, delay: .zero) // The option went off and on again while the job ran.
-        XCTAssertTrue(FileManager.default.fileExists(atPath: temporary.path), "The running job's file is not removed")
         await compression.waitUntilIdle()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: temporary.path), "The running job's file is not removed")
         XCTAssertEqual(log.calls.count, 1)
     }
 

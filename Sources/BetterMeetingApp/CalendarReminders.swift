@@ -7,11 +7,7 @@ enum CalendarReminder {
     static let startActionID = "start-calendar-recording"
     static let prefix = "calendar-start:"
 
-    static var category: UNNotificationCategory {
-        UNNotificationCategory(identifier: categoryID, actions: [
-            UNNotificationAction(identifier: startActionID, title: "Start recording", options: [.foreground, .authenticationRequired])
-        ], intentIdentifiers: [])
-    }
+    static let category = UNNotificationCategory.recordingAction(categoryID, action: startActionID, title: "Start recording")
 
     static func request(for event: CalendarEvent) -> UNNotificationRequest {
         let content = UNMutableNotificationContent()
@@ -108,22 +104,24 @@ final class CalendarReminders: ObservableObject {
         let byID = Dictionary(valid.map { (CalendarReminder.prefix + $0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let pending = await center.pendingNotificationRequests().filter { $0.identifier.hasPrefix(CalendarReminder.prefix) }
         let delivered = await center.calendarDeliveredRequests().filter { $0.identifier.hasPrefix(CalendarReminder.prefix) }
-        func current(_ request: UNNotificationRequest) -> Bool {
-            byID[request.identifier].map { CalendarReminder.matches(request, event: $0) } ?? false
+        func current(_ request: UNNotificationRequest) -> CalendarEvent? {
+            guard let event = byID[request.identifier], CalendarReminder.matches(request, event: event) else { return nil }
+            return event
         }
-        center.removePendingNotificationRequests(withIdentifiers: pending.filter { !current($0) }.map(\.identifier))
-        center.removeDeliveredNotifications(withIdentifiers: delivered.filter { !current($0) }.map(\.identifier))
+        center.removePendingNotificationRequests(withIdentifiers: pending.filter { current($0) == nil }.map(\.identifier))
+        center.removeDeliveredNotifications(withIdentifiers: delivered.filter { current($0) == nil }.map(\.identifier))
+        let scheduled = Dictionary(pending.map { ($0.identifier, $0) }, uniquingKeysWith: { first, _ in first })
         for event in valid where event.scheduledStart > max(now, Date()) {
-            if pending.contains(where: { CalendarReminder.matches($0, event: event) && $0.content.body == event.title }) { continue }
+            if let request = scheduled[CalendarReminder.prefix + event.id],
+               CalendarReminder.matches(request, event: event), request.content.body == event.title { continue }
             do { try await center.add(CalendarReminder.request(for: event)) }
             catch { failure = "Some meeting notifications couldn’t be scheduled. Try again." }
         }
-        let confirmed = await center.pendingNotificationRequests()
+        let confirmed: [CalendarEvent] = valid.isEmpty ? [] : await center.pendingNotificationRequests().compactMap(current)
         guard version == revision else { return }
         let future = max(now, Date())
-        scheduledEvents = byID.values.filter { event in
-            event.scheduledStart > future && confirmed.contains { CalendarReminder.matches($0, event: event) }
-        }.sorted { ($0.scheduledStart, $0.id) < ($1.scheduledStart, $1.id) }
+        scheduledEvents = confirmed.filter { $0.scheduledStart > future }
+            .sorted { ($0.scheduledStart, $0.id) < ($1.scheduledStart, $1.id) }
         message = failure
     }
 }

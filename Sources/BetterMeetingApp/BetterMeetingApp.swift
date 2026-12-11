@@ -110,15 +110,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     /// The call may have ended, or a recording may have started, between posting and presenting.
     func shouldPresentMicrophoneMeeting() -> Bool {
-        model?.detectsMeetings == true && (model?.state == .idle || model?.state == .failed) && model?.processing.isProcessing == false
+        model?.detectsMeetings == true && model?.isBusy == false
     }
 
     func startMicrophoneRecording(action: String) {
         guard action == UNNotificationDefaultActionIdentifier || action == MicrophoneMeeting.startActionID else { return }
         MeetingNotifications.remove(MicrophoneMeeting.requestID)
-        if action == MicrophoneMeeting.startActionID, let model, model.state == .idle || model.state == .failed {
-            model.startRecording()
-        }
+        if action == MicrophoneMeeting.startActionID { model?.startRecording() }
         showMenu()
     }
 
@@ -157,13 +155,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     func handleCalendarReminder(_ request: UNNotificationRequest, action: String) async {
         guard action == UNNotificationDefaultActionIdentifier || action == CalendarReminder.startActionID,
               let model else { return }
-        if action == CalendarReminder.startActionID, model.state == .idle || model.state == .failed {
+        if action == CalendarReminder.startActionID, !model.isCapturing {
             do {
                 guard model.calendar.notifyAtStart,
                       let id = request.content.userInfo["occurrenceId"] as? String else { throw CalendarRecordingError.eventUnavailable }
                 let event = try await model.calendar.eventForRecording(id: id)
                 guard CalendarReminder.matches(request, event: event) else { throw CalendarRecordingError.eventUnavailable }
-                guard model.state == .idle || model.state == .failed else { return }
+                guard !model.isCapturing else { return }
                 model.startRecording(calendarEvent: event)
             } catch {
                 // The failed view shows no completion message; leave it as Start recording would have.

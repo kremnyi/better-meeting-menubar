@@ -26,7 +26,7 @@ extension AppModel {
         }
     }
 
-    var fileSettingsLocked: Bool { isCapturing || processing.isProcessing }
+    var fileSettingsLocked: Bool { isBusy }
     var settingsLockNotice: String? {
         switch (isCapturing, processing.isProcessing) {
         case (true, true): "Recording, transcription, and file settings unlock when recording and processing finish."
@@ -122,9 +122,7 @@ extension AppModel {
     func terminationReply(
         confirm: @MainActor (NSAlert) -> NSApplication.ModalResponse = { $0.runActive() }
     ) -> NSApplication.TerminateReply {
-        guard isCapturing || processing.isProcessing else {
-            return .terminateNow
-        }
+        guard isBusy else { return .terminateNow }
         quitWhenFinished = false
         let alert = NSAlert()
         if state == .preparing {
