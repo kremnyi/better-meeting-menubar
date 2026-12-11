@@ -100,14 +100,15 @@ actor LocalTranscriber {
 
     private static let parakeetVersion = AsrModelVersion.v3
 
+    private static func hasManifest(_ url: URL) -> Bool {
+        let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        return values?.isRegularFile == true && (values?.fileSize ?? 0) > 0
+    }
+
     static func hasModelFiles(in folder: URL) -> Bool {
         ["MelSpectrogram", "AudioEncoder", "TextDecoder"].allSatisfy { name in
-            ["mlmodelc", "mlpackage"].contains { ext in
-                let manifest = folder.appendingPathComponent("\(name).\(ext)")
-                    .appendingPathComponent(ext == "mlmodelc" ? "coremldata.bin" : "Manifest.json")
-                let values = try? manifest.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-                return values?.isRegularFile == true && (values?.fileSize ?? 0) > 0
-            }
+            hasManifest(folder.appendingPathComponent("\(name).mlmodelc/coremldata.bin"))
+                || hasManifest(folder.appendingPathComponent("\(name).mlpackage/Manifest.json"))
         }
     }
 
@@ -123,10 +124,7 @@ actor LocalTranscriber {
             (ModelInfo.embedder(), "SpeakerEmbedder"),
             (ModelInfo.plda(), "PldaProjector"),
         ].allSatisfy { info, name in
-            let manifest = info.modelURL(baseURL: folder)
-                .appendingPathComponent("\(name).mlmodelc").appendingPathComponent("coremldata.bin")
-            let values = try? manifest.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-            return values?.isRegularFile == true && (values?.fileSize ?? 0) > 0
+            hasManifest(info.modelURL(baseURL: folder).appendingPathComponent("\(name).mlmodelc/coremldata.bin"))
         }
     }
 
@@ -218,20 +216,16 @@ actor LocalTranscriber {
     /// The downloader reuses existing files, even when their contents are damaged, so a CoreML load failure removes the folder.
     /// A CoreML error can also be temporary, so the folder goes only when a second load fails too.
     static func removingDamagedModel<T>(at folder: URL, _ load: () async throws -> T) async throws -> T {
-        do {
-            return try await load()
-        } catch {
-            try Task.checkCancellation()
-            guard (error as NSError).domain == MLModelErrorDomain else { throw error }
+        for _ in 0..<2 {
+            do {
+                return try await load()
+            } catch {
+                try Task.checkCancellation()
+                guard (error as NSError).domain == MLModelErrorDomain else { throw error }
+            }
         }
-        do {
-            return try await load()
-        } catch {
-            try Task.checkCancellation()
-            guard (error as NSError).domain == MLModelErrorDomain else { throw error }
-            try FileManager.default.removeItem(at: folder)
-            throw WhisperError.modelsUnavailable("Speech model files could not be loaded. Retry to download them again.")
-        }
+        try FileManager.default.removeItem(at: folder)
+        throw WhisperError.modelsUnavailable("Speech model files could not be loaded. Retry to download them again.")
     }
 
     private func unloadLoadedModels() async {
@@ -401,7 +395,7 @@ actor LocalTranscriber {
                 // Chunks decoded in parallel finish out of order; report the furthest point reached.
                 let furthest = OSAllocatedUnfairLock(initialState: 0.0)
                 whisper.segmentDiscoveryCallback = { segments in
-                    guard duration > 0, let end = segments.map(\.end).max() else { return }
+                    guard duration > 0, let end = segments.lazy.map(\.end).max() else { return }
                     report(furthest.withLock { reached in
                         reached = max(reached, min(max(Double(end) / duration, 0), 0.99))
                         return reached
@@ -410,7 +404,7 @@ actor LocalTranscriber {
                 defer { whisper.segmentDiscoveryCallback = nil }
                 let results = try await whisper.transcribe(audioArray: samples, decodeOptions: options)
                 try Task.checkCancellation()
-                return results.flatMap(\.segments).compactMap { segment in
+                return results.lazy.flatMap(\.segments).compactMap { segment in
                     let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !text.isEmpty else { return nil }
                     return ScoredSegment(

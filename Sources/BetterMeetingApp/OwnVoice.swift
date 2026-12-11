@@ -37,9 +37,13 @@ enum OwnVoice {
     /// Marks the segments of the speaker who is the user. Returns the segments unchanged when that cannot be told.
     /// `mix` is read only when the folder has a microphone file, so older meetings do not decode their audio again.
     static func label(_ segments: [TranscriptSegment], folder: URL, mix: () async throws -> [Float]) async throws -> [TranscriptSegment] {
-        guard segments.contains(where: { $0.speaker != nil }), let source = try await microphoneTrack(in: folder) else {
-            return segments
+        // The comparison needs two qualifying speakers. Skip both decodes when even all their speech is too short.
+        var seconds: [Int: Double] = [:]
+        for segment in segments where segment.end > segment.start {
+            if let speaker = segment.speaker { seconds[speaker, default: 0] += segment.end - segment.start }
         }
+        guard seconds.values.filter({ $0 >= minimumSeconds }).count >= 2,
+              let source = try await microphoneTrack(in: folder) else { return segments }
         let microphone = try await energies(of: source.track, in: source.asset)
         try Task.checkCancellation()
         return label(segments, microphone: microphone, mix: energies(of: try await mix()))
@@ -60,13 +64,11 @@ enum OwnVoice {
         var ratios: [Int: [(ratio: Float, seconds: Double)]] = [:]
         for segment in segments {
             guard let speaker = segment.speaker, segment.end > segment.start else { continue }
-            let first = max(0, Int(segment.start * framesPerSecond))
-            let last = min(mix.count, Int(segment.end * framesPerSecond))
+            let first = max(0, lag, Int(segment.start * framesPerSecond))
+            let last = min(mix.count, microphone.count + lag, Int(segment.end * framesPerSecond))
             var heard: Float = 0, total: Float = 0
             for frame in first..<max(first, last) {
-                let index = frame - lag
-                guard index >= 0, index < microphone.count else { continue }
-                heard += microphone[index]
+                heard += microphone[frame - lag]
                 total += mix[frame]
             }
             guard total > 0, heard > 0 else { continue }
@@ -117,16 +119,12 @@ enum OwnVoice {
         let lags = 2 * maximumLagFrames + 1
         // Each lag only reads a and b, so the lags run on every core.
         var scores = [Float](repeating: .nan, count: lags)
-        a.withUnsafeBufferPointer { a in
-            b.withUnsafeBufferPointer { b in
-                scores.withUnsafeMutableBufferPointer { scores in
-                    DispatchQueue.concurrentPerform(iterations: lags) { index in
-                        let shift = offset + index - maximumLagFrames
-                        let first = max(0, -shift), end = min(a.count, b.count - shift)
-                        guard end - first >= 250 else { return }
-                        scores[index] = correlation(a, b, shift: shift, range: first..<end) ?? .nan
-                    }
-                }
+        scores.withUnsafeMutableBufferPointer { scores in
+            DispatchQueue.concurrentPerform(iterations: lags) { index in
+                let shift = offset + index - maximumLagFrames
+                let first = max(0, -shift), end = min(a.count, b.count - shift)
+                guard end - first >= 250 else { return }
+                scores[index] = correlation(a, b, shift: shift, range: first..<end)
             }
         }
         return scores
@@ -149,9 +147,7 @@ enum OwnVoice {
     }
 
     /// Pearson correlation of a[range] with b[range + shift]. Sums run in index order, so the score does not depend on threads.
-    private static func correlation(
-        _ a: UnsafeBufferPointer<Float>, _ b: UnsafeBufferPointer<Float>, shift: Int, range: Range<Int>
-    ) -> Float? {
+    private static func correlation(_ a: [Float], _ b: [Float], shift: Int, range: Range<Int>) -> Float {
         let count = Float(range.count)
         var sumA: Float = 0, sumB: Float = 0
         for index in range {
@@ -166,16 +162,12 @@ enum OwnVoice {
             varianceA += x * x
             varianceB += y * y
         }
-        guard varianceA > 0, varianceB > 0 else { return nil }
+        guard varianceA > 0, varianceB > 0 else { return .nan }
         return covariance / (varianceA * varianceB).squareRoot()
     }
 
     /// Mean square of each 20 ms frame.
     static func energies(of samples: [Float]) -> [Float] {
-        energies(of: samples[...])
-    }
-
-    private static func energies(of samples: ArraySlice<Float>) -> [Float] {
         let count = samples.count / frameSamples
         let chunk = 512
         return samples.withUnsafeBufferPointer { samples in
@@ -206,14 +198,13 @@ enum OwnVoice {
         mutating func append(_ samples: UnsafeBufferPointer<Float>) {
             pending.append(contentsOf: samples)
             guard pending.count >= block else { return }
-            let whole = pending.count - pending.count % frameSamples
-            energies += OwnVoice.energies(of: pending[..<whole])
-            pending.removeFirst(whole)
+            energies += OwnVoice.energies(of: pending)
+            pending.removeFirst(pending.count - pending.count % frameSamples)
         }
 
         /// A partial frame at the end is dropped.
         func finish() -> [Float] {
-            energies + OwnVoice.energies(of: pending[...])
+            energies + OwnVoice.energies(of: pending)
         }
     }
 
@@ -235,6 +226,7 @@ enum OwnVoice {
             AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true, AVLinearPCMIsNonInterleaved: false,
             AVLinearPCMIsBigEndianKey: false,
         ])
+        output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { return [] }
         reader.add(output)
         guard reader.startReading() else { throw reader.error ?? AudioExtractionError.cannotCreateExporter }

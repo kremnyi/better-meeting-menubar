@@ -63,21 +63,27 @@ extension WhisperKit {
     func languageProbabilities(in samples: [Float], limit: Int = 12) async throws -> [[String: Float]] {
         let length = Constants.defaultWindowSamples
         let count = Self.languageWindowCount(samples: samples.count, limit: limit)
-        let windows = (0..<count).map { index in
+        let windows = (0..<count).lazy.map { index in
             let start = count > 1 ? index * (samples.count - length) / (count - 1) : 0
             return Array(samples[start..<min(start + length, samples.count)])
         }
         let detector = voiceActivityDetector ?? EnergyVAD()
-        // A window has speech when a tenth of it, three seconds, passes the energy threshold transcription splits at.
-        let voiced = windows.filter { window in
-            let activity = detector.voiceActivity(in: window)
-            return activity.filter { $0 }.count * 10 >= activity.count
-        }
         var probabilities: [[String: Float]] = []
-        for window in voiced.isEmpty ? windows : voiced {
-            try Task.checkCancellation()
+        func detect(_ window: [Float]) async throws {
             // WhisperKit 1.1.1 still spells the array variant this way and reports only the likeliest language's log probability.
             probabilities.append(try await detectLangauge(audioArray: window).langProbs.mapValues { exp($0) })
+        }
+        // Keep only one 30-second window in memory. Use every window if none contains at least 10% speech.
+        for window in windows {
+            try Task.checkCancellation()
+            let activity = detector.voiceActivity(in: window)
+            if activity.count(where: { $0 }) * 10 >= activity.count { try await detect(window) }
+        }
+        if probabilities.isEmpty {
+            for window in windows {
+                try Task.checkCancellation()
+                try await detect(window)
+            }
         }
         return probabilities
     }
@@ -146,7 +152,7 @@ final class SpeechProbabilityDecoder: TextDecoding {
             guard let id = tokenizer.convertTokenToId(name), tokenizer.convertIdToToken(id) == name else { return nil }
             return id
         }).first else { throw WhisperError.tokenizerUnavailable("Missing no-speech token") }
-        let noSpeech = Self.probability(of: noSpeechToken, in: logits)
+        let noSpeech = try Self.probability(of: noSpeechToken, in: logits)
         var result = try await base.decodeText(
             from: encoderOutput, using: decoderInputs, sampler: tokenSampler,
             options: options, callback: callback
@@ -163,19 +169,25 @@ final class SpeechProbabilityDecoder: TextDecoding {
     }
 
     /// Same order of operations as the Double path, so both paths give the same value.
-    static func probability(of token: Int, in logits: MLMultiArray) -> Float {
-        // Reading the buffer directly is valid only for half precision, which the shipped models produce.
-        guard logits.dataType == .float16 else {
-            return probability(of: token, in: (0..<logits.count).map { logits[$0].doubleValue })
+    static func probability(of token: Int, in logits: MLMultiArray) throws -> Float {
+        let count = logits.count
+        guard (0..<count).contains(token) else {
+            throw WhisperError.tokenizerUnavailable("No-speech token is outside the model vocabulary")
         }
-        return logits.withUnsafeBufferPointer(ofType: Float16.self) { buffer in
-            probability(of: token, in: buffer.prefix(logits.count).map { Double($0) })
+        func probability<Values: RandomAccessCollection>(_ values: Values) -> Float
+            where Values.Element == Double, Values.Index == Int {
+            let maximum = values.max() ?? 0
+            let denominator = values.reduce(0.0) { $0 + exp($1 - maximum) }
+            return Float(exp(values[token] - maximum) / denominator)
         }
-    }
-
-    private static func probability(of token: Int, in values: [Double]) -> Float {
-        let maximum = values.max() ?? 0
-        let denominator = values.reduce(0.0) { $0 + exp($1 - maximum) }
-        return Float(exp(values[token] - maximum) / denominator)
+        // Avoid allocating an array of doubles per window. Strided outputs still need Core ML indexing.
+        if logits.shape.last?.intValue == count, logits.strides.last?.intValue == 1 {
+            switch logits.dataType {
+            case .float16: return logits.withUnsafeBufferPointer(ofType: Float16.self) { probability($0.prefix(count).lazy.map(Double.init)) }
+            case .float32: return logits.withUnsafeBufferPointer(ofType: Float.self) { probability($0.prefix(count).lazy.map(Double.init)) }
+            default: break
+            }
+        }
+        return probability((0..<count).map { logits[$0].doubleValue })
     }
 }

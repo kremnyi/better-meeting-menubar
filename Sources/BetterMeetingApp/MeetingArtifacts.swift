@@ -91,7 +91,8 @@ final class MeetingHistoryItem: Identifiable, Equatable, Sendable {
     }
 
     static func == (lhs: MeetingHistoryItem, rhs: MeetingHistoryItem) -> Bool {
-        lhs.title == rhs.title && lhs.recordedAt == rhs.recordedAt && lhs.duration == rhs.duration
+        if lhs === rhs { return true }
+        return lhs.title == rhs.title && lhs.recordedAt == rhs.recordedAt && lhs.duration == rhs.duration
             && lhs.folderURL == rhs.folderURL && lhs.needsTranscription == rhs.needsTranscription
             && lhs.titleWasProvided == rhs.titleWasProvided && lhs.totalBytes == rhs.totalBytes
             && lhs.recoveryFolder == rhs.recoveryFolder && lhs.hasTranscript == rhs.hasTranscript
@@ -112,10 +113,7 @@ enum MeetingArtifacts {
     static func recordingLink(_ filename: String) -> String { "- Recording: [\(filename)](\(filename))" }
 
     static func createDirectory(in root: URL, title: String, recordedAt: Date) throws -> URL {
-        try FileManager.default.createDirectory(
-            at: root,
-            withIntermediateDirectories: true
-        )
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 
         let timestamp = folderDateFormatter.string(from: recordedAt)
         let baseName = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -208,27 +206,17 @@ enum MeetingArtifacts {
         to folder: URL
     ) throws {
         let resolvedTitle = resolvedTitle(title, recordedAt: recordedAt)
-        try transcriptMarkdown(
-            title: resolvedTitle,
-            recordedAt: recordedAt,
-            duration: duration,
-            segments: segments,
-            recordingFilename: recordingFilename ?? recordingURL(in: folder).lastPathComponent
-        ).write(to: folder.appendingPathComponent("transcript.md"), atomically: true, encoding: .utf8)
+        let recording = recordingFilename ?? recordingURL(in: folder).lastPathComponent
+        try transcriptMarkdown(title: resolvedTitle, recordedAt: recordedAt, duration: duration, segments: segments,
+                               recordingFilename: recording)
+            .write(to: folder.appendingPathComponent("transcript.md"), atomically: true, encoding: .utf8)
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         try encoder.encode(segments).write(to: folder.appendingPathComponent("transcript.json"), options: .atomic)
 
-        try writeMetadata(
-            title: resolvedTitle,
-            recordedAt: recordedAt,
-            duration: duration,
-            transcriptionComplete: true,
-            titleWasProvided: titleWasProvided ?? !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-            speechSettings: speechSettings,
-            to: folder
-        )
+        try writeMetadata(title: title, recordedAt: recordedAt, duration: duration, transcriptionComplete: true,
+                          titleWasProvided: titleWasProvided, speechSettings: speechSettings, to: folder)
     }
 
     static func writeMetadata(
@@ -406,7 +394,7 @@ enum MeetingArtifacts {
         return (try? FileManager.default.removeItem(at: folder)) != nil
     }
 
-    static func meeting(in folder: URL) -> MeetingHistoryItem? {
+    static func meeting(in folder: URL, measuringSize: Bool = true) -> MeetingHistoryItem? {
         transcriptLock.lock()
         defer { transcriptLock.unlock() }
         guard (try? folder.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true else { return nil }
@@ -414,7 +402,7 @@ enum MeetingArtifacts {
         do { try recoverTranscript(in: folder) }
         catch MeetingActionError.transcriptRecovery(let backup) { recoveryFolder = backup }
         catch { recoveryFolder = folder }
-        return savedMeeting(in: folder, recoveryFolder: recoveryFolder, measuringSize: true)
+        return savedMeeting(in: folder, recoveryFolder: recoveryFolder, measuringSize: measuringSize)
     }
 
     /// Reads a meeting folder and changes nothing in it. The MCP server runs in its own process, so it must not

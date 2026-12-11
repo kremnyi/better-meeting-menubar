@@ -27,7 +27,7 @@ enum MeetingBundle {
         }
         let markdown = try String(contentsOf: folder.appendingPathComponent("transcript.md"), encoding: .utf8)
         let recording = MeetingArtifacts.recordingURL(in: folder)
-        let hasRecording = MeetingArtifacts.hasMedia(in: folder)
+        let hasRecording = fm.fileExists(atPath: recording.path)
         let staging = folder.appendingPathComponent(".artifacts-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: staging, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: staging) }
@@ -175,8 +175,8 @@ extension FileManager {
     func stagingFolders(in folder: URL, prefix: String) throws -> [URL] {
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
         return try contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys)).filter {
-            let values = try? $0.resourceValues(forKeys: keys)
-            return $0.lastPathComponent.hasPrefix(prefix) && values?.isDirectory == true && values?.isSymbolicLink != true
+            guard $0.lastPathComponent.hasPrefix(prefix), let values = try? $0.resourceValues(forKeys: keys) else { return false }
+            return values.isDirectory == true && values.isSymbolicLink != true
         }
     }
 }

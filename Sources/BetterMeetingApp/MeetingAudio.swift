@@ -26,11 +26,7 @@ final class MeetingAudio: Sendable {
     private let decode = OSAllocatedUnfairLock<Task<[Float], Error>?>(initialState: nil)
 
     /// Decodes with AudioExtractor's track mix, so transcription need not wait for the m4a export.
-    convenience init(url: URL) {
-        self.init(url: url, decoder: Self.decode)
-    }
-
-    init(url: URL, decoder: @escaping @Sendable (URL) async throws -> [Float]) {
+    init(url: URL, decoder: @escaping @Sendable (URL) async throws -> [Float] = MeetingAudio.decode) {
         self.url = url
         self.decoder = decoder
     }
@@ -125,6 +121,7 @@ final class MeetingAudio: Sendable {
             AVLinearPCMIsBigEndianKey: false,
         ])
         output.audioMix = mix
+        output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { throw AudioExtractionError.cannotCreateExporter }
         reader.add(output)
         guard let format = AVAudioFormat(

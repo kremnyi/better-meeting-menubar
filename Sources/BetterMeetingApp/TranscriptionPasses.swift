@@ -80,15 +80,6 @@ enum TranscriptionPasses {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let cacheFolder = audioURL.deletingLastPathComponent()
-        func cachedPass(_ language: String) throws -> [ScoredSegment]? {
-            let options = try encoder.encode(settings.decodingOptions(language: language))
-            guard let stamp, let data = try? Data(contentsOf: cacheFolder.appendingPathComponent("pass_\(language).json")),
-                  let cache = try? JSONDecoder().decode(Cache.self, from: data),
-                  cache.model == settings.model.rawValue, cache.backend == backend, cache.options == options,
-                  (cache.hints ?? "") == hints,
-                  cache.audioSize == stamp.size, cache.audioModified == stamp.modified else { return nil }
-            return cache.segments
-        }
         var passes = languages
         let detectionURL = cacheFolder.appendingPathComponent("pass_languages.json")
         var detected: [String]?
@@ -117,12 +108,16 @@ enum TranscriptionPasses {
                     (Double(index) + fraction) / Double(total), language: language, pass: index + 1, total: total
                 ))
             }
-            let pass: [ScoredSegment]
-            if let cached = try cachedPass(language) {
-                pass = cached
+            let url = cacheFolder.appendingPathComponent("pass_\(language).json")
+            let options = settings.decodingOptions(language: language)
+            let encoded = try encoder.encode(options)
+            if let stamp, let data = try? Data(contentsOf: url),
+               let cache = try? JSONDecoder().decode(Cache.self, from: data),
+               cache.model == settings.model.rawValue, cache.backend == backend, cache.options == encoded,
+               (cache.hints ?? "") == hints, cache.audioSize == stamp.size, cache.audioModified == stamp.modified {
+                segments.append(contentsOf: cache.segments)
             } else {
-                let options = settings.decodingOptions(language: language)
-                pass = try await transcribe(options, report)
+                let pass = try await transcribe(options, report)
                 try Task.checkCancellation()
                 if stamp == nil, let audioReady {
                     try await audioReady()
@@ -130,12 +125,12 @@ enum TranscriptionPasses {
                 }
                 let cache = Cache(
                     model: settings.model.rawValue, backend: backend,
-                    options: try encoder.encode(options), hints: hints.isEmpty ? nil : hints, audioSize: stamp?.size,
+                    options: encoded, hints: hints.isEmpty ? nil : hints, audioSize: stamp?.size,
                     audioModified: stamp?.modified, segments: pass
                 )
-                try encoder.encode(cache).write(to: cacheFolder.appendingPathComponent("pass_\(language).json"), options: .atomic)
+                try encoder.encode(cache).write(to: url, options: .atomic)
+                segments.append(contentsOf: pass)
             }
-            segments.append(contentsOf: pass)
             report(1)
         }
         // Saved only after every chosen pass is cached; a failed write costs one more detection, not the transcript.
@@ -181,19 +176,20 @@ enum TranscriptionPasses {
             // A line crossing the cursor must reach well past it, or tails repeat; a short line starting after it is kept.
             // Every pick ends past the cursor, so it moves forward and each line is picked at most once.
             open.removeAll { !(segments[$0].end > cursor + 0.2 || (segments[$0].start >= cursor && segments[$0].end > cursor)) }
-            var candidates: [ScoredSegment] = []
-            var reserve: [ScoredSegment] = []
+            var best: ScoredSegment?, reserve: ScoredSegment?
             // Only a language's next line competes; its later lines would otherwise win and skip the next one.
             var seen = Set<String>()
             for index in open {
                 let segment = segments[index]
-                if segment.start < cursor, segment.end - cursor >= 1 { reserve.append(segment) }
-                guard addsSpeech(segment, cursor: cursor, taken: merged), seen.insert(segment.lang).inserted else { continue }
-                candidates.append(segment)
+                if segment.start < cursor, segment.end - cursor >= 1 { reserve = preferred(reserve, segment) }
+                guard !seen.contains(segment.lang),
+                      segment.start >= cursor || uncovered(segment, taken: merged) >= (segment.end - segment.start) / 2
+                else { continue }
+                seen.insert(segment.lang)
+                best = preferred(best, segment)
             }
             // A winner 1 s or more past the cursor would leave a gap, so crossing lines compete too.
-            var best = mostConfident(candidates)
-            if (best?.start ?? .infinity) >= cursor + 1 { best = mostConfident(reserve + candidates) }
+            if (best?.start ?? .infinity) >= cursor + 1 { best = preferred(reserve, best) }
             while following < segments.count, segments[following].start <= cursor { following += 1 }
             if let best {
                 merged.append(best)
@@ -207,10 +203,10 @@ enum TranscriptionPasses {
         return merged
     }
 
-    // A line starting at the cursor adds speech if it ends past it; a crossing line must reach 0.2 s past it and be half uncovered.
-    private static func addsSpeech(_ segment: ScoredSegment, cursor: Double, taken: [ScoredSegment]) -> Bool {
-        if segment.start >= cursor { return segment.end > cursor }
-        return segment.end > cursor + 0.2 && uncovered(segment, taken: taken) >= (segment.end - segment.start) / 2
+    // Both groups are visited in stable start order, and any competing reserve starts before the delayed winner.
+    private static func preferred(_ first: ScoredSegment?, _ second: ScoredSegment?) -> ScoredSegment? {
+        guard let first, let second else { return first ?? second }
+        return second.score > first.score ? second : first
     }
 
     // Seconds of the line that no taken line covers; taken lines are in order of end time.
@@ -221,7 +217,8 @@ enum TranscriptionPasses {
             spans.append((max(line.start, segment.start), min(line.end, segment.end)))
         }
         var covered = 0.0, reach = segment.start
-        for (from, to) in spans.sorted(by: { $0.0 < $1.0 || ($0.0 == $1.0 && $0.1 < $1.1) }) {
+        spans.sort(by: <)
+        for (from, to) in spans {
             let from = max(from, reach)
             if to > from {
                 covered += to - from
@@ -229,14 +226,6 @@ enum TranscriptionPasses {
             }
         }
         return segment.end - segment.start - covered
-    }
-
-    // The most confident line wins; on equal scores the earlier one, then the first listed, matching Python's max().
-    private static func mostConfident(_ segments: [ScoredSegment]) -> ScoredSegment? {
-        segments.reduce(nil as ScoredSegment?) { best, segment in
-            guard let best else { return segment }
-            return segment.score > best.score || (segment.score == best.score && segment.start < best.start) ? segment : best
-        }
     }
 }
 
