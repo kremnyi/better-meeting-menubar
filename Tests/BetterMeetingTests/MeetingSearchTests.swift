@@ -105,6 +105,13 @@ final class MeetingSearchTests: XCTestCase {
         try (try String(contentsOf: file, encoding: .utf8) + "[00:00:20] second topic added\n").write(to: file, atomically: true, encoding: .utf8)
         XCTAssertEqual(titles("second", in: [meeting]), ["Call"])
         XCTAssertEqual(titles("first", in: [meeting]), ["Call"])
+
+        // A paragraph edited between ranking and reading must use the new bytes and the preceding timestamp.
+        let query = try XCTUnwrap(library.ranked([meeting], query: "second topic").query)
+        let edited = Data("## Transcript\r\n[00:02:09] résumé\r\nSecond topic changed".utf8)
+        let passages = library.passages(in: edited, for: meeting, matching: query, limit: 3)
+        XCTAssertEqual(passages.first?.time, 129)
+        XCTAssertEqual(passages.first?.text, "Second topic changed")
     }
 
     /// The menu searches on every keystroke: after the first search, the library must not tokenize again.
@@ -133,8 +140,8 @@ final class MeetingSearchTests: XCTestCase {
             warm += time
         }
         let found = library.ranked(meetings, query: "зустріч бюджет")
-        let markdown = try String(contentsOf: meetings[0].folderURL.appendingPathComponent("transcript.md"), encoding: .utf8)
-        let passages = clock.measure { _ = MeetingSearch.passages(in: markdown, matching: found.query!, limit: 3) }
+        let markdown = try Data(contentsOf: meetings[0].folderURL.appendingPathComponent("transcript.md"))
+        let passages = clock.measure { _ = library.passages(in: markdown, for: meetings[0], matching: found.query!, limit: 3) }
         print("passages in one transcript: \(passages)")
         print("search 60 meetings x ~18000 words: cold \(cold), seven warm queries \(warm)")
         XCTAssertLessThan(warm, .seconds(1.5), "Seven keystrokes over a cached index; a re-tokenizing search takes seconds")
