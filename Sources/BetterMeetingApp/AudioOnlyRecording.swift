@@ -3,21 +3,22 @@ import ScreenCaptureKit
 
 /// All writer access is serialized on the capture queue, so samples are appended inline as they arrive.
 final class AudioOnlyRecording: @unchecked Sendable {
-    private struct QueuedSample {
-        let buffer: CMSampleBuffer
-        let receivedAt: ContinuousClock.Instant
+    private final class Track {
+        let input: AVAssetWriterInput
+        var pending: [CMSampleBuffer] = []
+        var end = CMTime.invalid
+        var progressed = ContinuousClock.now
+        var finished = false
+
+        init(_ input: AVAssetWriterInput) { self.input = input }
     }
 
     private let writer: AVAssetWriter
-    private let inputs: [SCStreamOutputType: AVAssetWriterInput]
+    private let tracks: [SCStreamOutputType: Track]
     private let queue: DispatchQueue
-    private var pending: [SCStreamOutputType: [QueuedSample]] = [:]
-    private var ends: [SCStreamOutputType: CMTime] = [:]
-    private var progressed: [SCStreamOutputType: ContinuousClock.Instant] = [:]
-    private var finishedInputs: Set<SCStreamOutputType> = []
     private var retryScheduled = false
     private var started = false
-    private var finishing = false
+    private var finishing: Bool { finishContinuation != nil }
     private var finished = false
     private var failure: Error?
     private var finishContinuation: CheckedContinuation<Void, Error>?
@@ -35,7 +36,7 @@ final class AudioOnlyRecording: @unchecked Sendable {
         self.stallLimit = stallLimit
         writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         writer.movieFragmentInterval = CMTime(seconds: 5, preferredTimescale: 600)
-        var inputs: [SCStreamOutputType: AVAssetWriterInput] = [:]
+        var tracks: [SCStreamOutputType: Track] = [:]
         for type in types {
             let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
@@ -44,16 +45,16 @@ final class AudioOnlyRecording: @unchecked Sendable {
                 AVEncoderBitRateKey: 128_000
             ])
             input.expectsMediaDataInRealTime = true
-            guard writer.canAdd(input) else { throw WriteError() }
+            guard writer.canAdd(input) else { throw RecorderError.audioWrite }
             writer.add(input)
-            inputs[type] = input
+            tracks[type] = Track(input)
         }
-        self.inputs = inputs
-        guard writer.startWriting() else { throw writer.error ?? WriteError() }
+        self.tracks = tracks
+        guard writer.startWriting() else { throw writer.error ?? RecorderError.audioWrite }
     }
 
     func append(_ sample: CMSampleBuffer, type: SCStreamOutputType) {
-        guard inputs[type] != nil else { return }
+        guard let track = tracks[type] else { return }
         dispatchPrecondition(condition: .onQueue(queue))
         guard !finishing, !finished, failure == nil else { return }
         if !started {
@@ -62,13 +63,12 @@ final class AudioOnlyRecording: @unchecked Sendable {
         }
         // AAC packs a track's buffers back to back, so a source that drops out needs silence to keep its later audio in place.
         let start = sample.presentationTimeStamp
-        if let end = ends[type], end.isNumeric, start - end > CMTime(value: 1, timescale: 20) {
-            for silence in Self.silence(from: end, to: start, like: sample) {
-                pending[type, default: []].append(QueuedSample(buffer: silence, receivedAt: .now))
-            }
+        if track.pending.isEmpty { track.progressed = .now }
+        if track.end.isNumeric, start - track.end > CMTime(value: 1, timescale: 20) {
+            track.pending += Self.silence(from: track.end, to: start, like: sample)
         }
-        ends[type] = start + sample.duration
-        pending[type, default: []].append(QueuedSample(buffer: sample, receivedAt: .now))
+        track.end = start + sample.duration
+        track.pending.append(sample)
         drain()
     }
 
@@ -106,39 +106,31 @@ final class AudioOnlyRecording: @unchecked Sendable {
         guard !finished else { return }
         guard failure == nil else { if finishing { finalize() }; return }
         guard writer.status == .writing else {
-            recordFailure(writer.error ?? WriteError())
+            recordFailure(writer.error ?? RecorderError.audioWrite)
             return
         }
-        for (type, input) in inputs where !finishedInputs.contains(type) {
+        for track in tracks.values where !track.finished {
             var appended = 0
-            var error: Error?
-            for item in pending[type] ?? [] {
-                guard isReady(input) else {
-                    // Silence for a long gap queues at once, so the limit counts from the track's last append, not the item's age.
-                    if max(item.receivedAt, progressed[type] ?? item.receivedAt).duration(to: .now) >= stallLimit { error = BackpressureError() }
-                    break
-                }
-                guard input.append(item.buffer) else {
-                    error = writer.error ?? WriteError()
-                    break
-                }
+            for buffer in track.pending {
+                guard isReady(track.input) else { break }
+                guard track.input.append(buffer) else { return recordFailure(writer.error ?? RecorderError.audioWrite) }
                 appended += 1
             }
             if appended > 0 {
-                pending[type]?.removeFirst(appended)
-                progressed[type] = .now
+                track.pending.removeFirst(appended)
+                track.progressed = .now
             }
-            if let error {
-                recordFailure(error)
-                return
+            // A backlog can be old while the encoder is making progress. Time only uninterrupted stalls.
+            if !track.pending.isEmpty, track.progressed.duration(to: .now) >= stallLimit {
+                return recordFailure(RecorderError.audioStalled)
             }
             // An unused or exhausted track must not stall another track's tail.
-            if finishing, pending[type]?.isEmpty != false {
-                input.markAsFinished()
-                finishedInputs.insert(type)
+            if finishing, track.pending.isEmpty {
+                track.input.markAsFinished()
+                track.finished = true
             }
         }
-        if pending.values.allSatisfy(\.isEmpty) {
+        if tracks.values.allSatisfy({ $0.pending.isEmpty }) {
             if finishing { finalize() }
         } else if !retryScheduled {
             retryScheduled = true
@@ -153,10 +145,9 @@ final class AudioOnlyRecording: @unchecked Sendable {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             queue.async { [self] in
                 guard !finishing, !finished else {
-                    continuation.resume(throwing: failure ?? WriteError())
+                    continuation.resume(throwing: failure ?? RecorderError.audioWrite)
                     return
                 }
-                finishing = true
                 finishContinuation = continuation
                 drain()
             }
@@ -168,12 +159,12 @@ final class AudioOnlyRecording: @unchecked Sendable {
         finished = true
         guard started, writer.status == .writing else {
             // Finishing the inputs of a writer with no session fails it, so its own error would mislead here.
-            let error = failure ?? (started ? writer.error ?? WriteError() : NoAudioError())
+            let error = failure ?? (started ? writer.error ?? RecorderError.audioWrite : RecorderError.noAudio)
             writer.cancelWriting()
             completeFinish(.failure(error))
             return
         }
-        for (type, input) in inputs where !finishedInputs.contains(type) { input.markAsFinished() }
+        for track in tracks.values where !track.finished { track.input.markAsFinished() }
         writer.finishWriting { [self] in
             queue.async { [self] in
                 if let error = failure ?? writer.error {
@@ -181,22 +172,20 @@ final class AudioOnlyRecording: @unchecked Sendable {
                 } else if writer.status == .completed {
                     completeFinish(.success(()))
                 } else {
-                    completeFinish(.failure(WriteError()))
+                    completeFinish(.failure(RecorderError.audioWrite))
                 }
             }
         }
     }
 
     private func completeFinish(_ result: Result<Void, Error>) {
-        let continuation = finishContinuation
-        finishContinuation = nil
-        continuation?.resume(with: result)
+        finishContinuation.take()?.resume(with: result)
     }
 
     private func recordFailure(_ error: Error) {
         guard !finished, failure == nil else { return }
         failure = error
-        pending.removeAll()
+        for track in tracks.values { track.pending.removeAll() }
         onFailure(error)
         if finishing { finalize() }
     }
@@ -205,27 +194,9 @@ final class AudioOnlyRecording: @unchecked Sendable {
         queue.async { [self] in
             guard !finished else { return }
             finished = true
-            pending.removeAll()
+            for track in tracks.values { track.pending.removeAll() }
             writer.cancelWriting()
             completeFinish(.failure(failure ?? CancellationError()))
-        }
-    }
-
-    private struct BackpressureError: LocalizedError {
-        var errorDescription: String? {
-            "The audio encoder could not keep up with the recording. Close other busy apps or check the recording drive, then retry. Any saved audio remains in the meeting folder."
-        }
-    }
-
-    private struct NoAudioError: LocalizedError {
-        var errorDescription: String? {
-            "No audio was captured before the recording stopped."
-        }
-    }
-
-    private struct WriteError: LocalizedError {
-        var errorDescription: String? {
-            "Audio could not be saved. Check the recording drive and retry. Any saved audio remains in the meeting folder."
         }
     }
 }
