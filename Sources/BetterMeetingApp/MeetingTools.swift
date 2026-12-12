@@ -264,7 +264,8 @@ struct MeetingTools {
                     }
                 }
                 if let next {
-                    let stamp = Timecode.string(next)
+                    // Rounding down an edited timecode can send the next request back to this same page.
+                    let stamp = Int(exactly: next) == nil ? String(next) : Timecode.string(next)
                     output.append("\n[Cut at \(stamp) to keep the reply short. Call get_transcript with from \"\(stamp)\" to read more.]")
                 } else {
                     output.append("\n[Cut to keep the reply short.]")
@@ -333,7 +334,7 @@ struct MeetingTools {
         var result: [String: JSON] = ["id": .string(id), "segments": .array(items)]
         if let nextFrom {
             result["truncated"] = true
-            result["next_from"] = .double(rounded(nextFrom))
+            result["next_from"] = .double(nextFrom)
         }
         return .object(result)
     }
@@ -532,22 +533,25 @@ struct MeetingTools {
     static func seconds(_ value: JSON?, name: String) throws -> TimeInterval? {
         guard let value, value != .null else { return nil }
         if let number = value.number, number >= 0, number.isFinite { return number }
-        if let text = value.string?.trimmingCharacters(in: .whitespaces) {
-            let parts = text.split(separator: ":", omittingEmptySubsequences: false)
-            let numbers = parts.compactMap { Double($0) }.filter { $0 >= 0 && $0.isFinite }
-            if (1...3).contains(parts.count), numbers.count == parts.count {
-                return numbers.reduce(0) { $0 * 60 + $1 }
-            }
-        }
+        if let text = value.string, let seconds = parseTime(text[...]) { return seconds }
         throw ToolError("\(name) must be seconds, such as \"75\", or a time, such as \"00:01:15\".")
     }
 
+    private static func parseTime(_ text: Substring) -> TimeInterval? {
+        let trimmed = text.first?.isWhitespace == true || text.last?.isWhitespace == true
+            ? text.trimmingCharacters(in: .whitespaces)[...] : text
+        var seconds = 0.0
+        for field in trimmed.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false) {
+            guard let value = Double(field), value >= 0 else { return nil }
+            seconds = seconds * 60 + value
+        }
+        return seconds.isFinite ? seconds : nil
+    }
+
     static func timecode(atStartOf line: String) -> TimeInterval? {
-        guard line.hasPrefix("["), let close = line.firstIndex(of: "]") else { return nil }
-        let inside = String(line[line.index(after: line.startIndex)..<close])
-        // "[uk]" after the timecode is a language tag.
-        guard inside.contains(":") else { return nil }
-        return try? seconds(.string(inside), name: "")
+        guard line.first == "[", let close = line.firstIndex(of: "]") else { return nil }
+        let inside = line[line.index(after: line.startIndex)..<close]
+        return inside.contains(":") ? parseTime(inside) : nil
     }
 
     static func date(_ value: JSON?, name: String, endOfDay: Bool, now: Date = Date()) throws -> Date? {
