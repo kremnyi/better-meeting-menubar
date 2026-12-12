@@ -110,28 +110,16 @@ final class MeetingAudio: Sendable {
         _ asset: AVURLAsset, tracks: [AVAssetTrack], mix: AVAudioMix?, rate: Double, channels: Int,
         seconds: Double, isCancelled: @Sendable () -> Bool
     ) throws -> [Float] {
-        let reader = try AVAssetReader(asset: asset)
-        let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: [
-            AVFormatIDKey: kAudioFormatLinearPCM,
-            AVSampleRateKey: rate,
-            AVNumberOfChannelsKey: channels,
-            AVLinearPCMBitDepthKey: 32,
-            AVLinearPCMIsFloatKey: true,
-            AVLinearPCMIsNonInterleaved: true,
-            AVLinearPCMIsBigEndianKey: false,
-        ])
-        output.audioMix = mix
-        output.alwaysCopiesSampleData = false
-        guard reader.canAdd(output) else { throw AudioExtractionError.cannotCreateExporter }
-        reader.add(output)
         guard let format = AVAudioFormat(
             commonFormat: .pcmFormatFloat32, sampleRate: rate,
             channels: AVAudioChannelCount(channels), interleaved: false
         ), let chunk = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: Constants.defaultAudioReadFrameSize),
            let chunkData = chunk.floatChannelData
         else { throw AudioExtractionError.cannotCreateExporter }
-        guard reader.startReading() else { throw reader.error ?? AudioExtractionError.cannotCreateExporter }
-        defer { reader.cancelReading() }
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: format.settings)
+        output.audioMix = mix
+        guard reader.canAdd(output) else { throw AudioExtractionError.cannotCreateExporter }
 
         let sampleRate = Double(WhisperKit.sampleRate)
         var samples: [Float] = []
@@ -153,10 +141,9 @@ final class MeetingAudio: Sendable {
             else { throw AudioExtractionError.cannotCreateExporter }
             samples.append(contentsOf: UnsafeBufferPointer(start: data[0], count: Int(resampled.frameLength)))
         }
-        while let buffer = output.copyNextSampleBuffer() {
-            if isCancelled() { throw CancellationError() }
+        try reader.readAudio(from: output, isCancelled: isCancelled) { buffer in
             let frames = CMSampleBufferGetNumSamples(buffer)
-            guard frames > 0 else { continue }
+            guard frames > 0 else { return }
             try buffer.withAudioBufferList { list, _ in
                 guard list.count == channels else { throw AudioExtractionError.cannotCreateExporter }
                 var offset = 0
@@ -177,8 +164,21 @@ final class MeetingAudio: Sendable {
                 }
             }
         }
-        if reader.status == .failed { throw reader.error ?? AudioExtractionError.cannotCreateExporter }
         try flush()
         return samples
+    }
+}
+
+extension AVAssetReader {
+    func readAudio(from output: AVAssetReaderOutput, isCancelled: () -> Bool, consume: (CMSampleBuffer) throws -> Void) throws {
+        output.alwaysCopiesSampleData = false
+        add(output)
+        guard startReading() else { throw error ?? AudioExtractionError.cannotCreateExporter }
+        defer { cancelReading() }
+        while let buffer = output.copyNextSampleBuffer() {
+            if isCancelled() { throw CancellationError() }
+            try consume(buffer)
+        }
+        if status == .failed { throw error ?? AudioExtractionError.cannotCreateExporter }
     }
 }

@@ -129,34 +129,25 @@ actor LocalTranscriber {
     }
 
     static func storedModels(in downloadBase: URL = defaultDownloadBase, sizes: Bool = true) -> [StoredModelInfo] {
-        var models = SpeechModel.allCases.map { model in
-            let url = whisperDirectory(model, in: downloadBase)
-            return info(
-                title: "Whisper \(model.label)", kind: .whisper(model), url: url,
-                installed: hasModelFiles(in: url), downloadBytes: model.downloadBytes, sizes: sizes
+        func info(_ title: String, kind: StoredModelInfo.Kind, url: URL, installed: Bool, downloadBytes: Int64) -> StoredModelInfo {
+            StoredModelInfo(
+                title: title, kind: kind, url: url, installed: installed,
+                sizeBytes: sizes ? sizeOnDisk(of: url) : 0, downloadBytes: downloadBytes,
+                existsOnDisk: FileManager.default.fileExists(atPath: url.path)
             )
         }
         let parakeet = parakeetDirectory(in: downloadBase)
-        models.append(info(
-            title: "Parakeet v3", kind: .parakeet, url: parakeet,
-            installed: cachedParakeetModels(in: downloadBase), downloadBytes: 470_000_000, sizes: sizes
-        ))
         let speakers = speakerKitDirectory(in: downloadBase)
-        models.append(info(
-            title: "Speaker labels", kind: .speakerLabels, url: speakers,
-            installed: hasSpeakerModels(in: speakers), downloadBytes: 11_000_000, sizes: sizes
-        ))
-        return models
-    }
-
-    private static func info(
-        title: String, kind: StoredModelInfo.Kind, url: URL, installed: Bool, downloadBytes: Int64, sizes: Bool
-    ) -> StoredModelInfo {
-        StoredModelInfo(
-            title: title, kind: kind, url: url,
-            installed: installed, sizeBytes: sizes ? sizeOnDisk(of: url) : 0, downloadBytes: downloadBytes,
-            existsOnDisk: FileManager.default.fileExists(atPath: url.path)
-        )
+        return SpeechModel.allCases.map { model in
+            let url = whisperDirectory(model, in: downloadBase)
+            return info("Whisper \(model.label)", kind: .whisper(model), url: url,
+                        installed: hasModelFiles(in: url), downloadBytes: model.downloadBytes)
+        } + [
+            info("Parakeet v3", kind: .parakeet, url: parakeet,
+                 installed: cachedParakeetModels(in: downloadBase), downloadBytes: 470_000_000),
+            info("Speaker labels", kind: .speakerLabels, url: speakers,
+                 installed: hasSpeakerModels(in: speakers), downloadBytes: 11_000_000),
+        ]
     }
 
     static func sizeOnDisk(of folder: URL) -> Int64 {
@@ -372,22 +363,24 @@ actor LocalTranscriber {
         case .parakeet:
             return try await transcribeParakeet(audio: audio, progressHandler: progressHandler)
         case .whisper:
+            let hints = hints.trimmingCharacters(in: .whitespacesAndNewlines)
+            var promptTokens: [Int]?
             return try await TranscriptionPasses.run(
                 audioURL: audioURL, languages: languages, hints: hints, settings: settings, audioReady: audioReady,
                 detectLanguages: {
                     let whisper = try await self.prepare(model: settings.model, progressHandler: progressHandler)
-                    return try await whisper.languageProbabilities(in: audio.load())
+                    return try await whisper.languageProbabilities(in: audio.load(), candidates: languages)
                 },
                 progressHandler: progressHandler
             ) { options, report in
                 let whisper = try await self.prepare(model: settings.model, progressHandler: progressHandler)
                 guard let language = options.language else { throw TranscriptionError.invalidLanguages }
                 var options = options
-                let hints = hints.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !hints.isEmpty {
+                if !hints.isEmpty, promptTokens == nil {
                     guard let tokenizer = whisper.tokenizer else { throw WhisperError.tokenizerUnavailable() }
-                    options.promptTokens = tokenizer.encode(text: " " + hints)
+                    promptTokens = tokenizer.encode(text: " " + hints)
                 }
+                options.promptTokens = promptTokens
                 report(0)
                 let samples = try await audio.load()
                 try Task.checkCancellation()
