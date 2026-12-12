@@ -14,19 +14,15 @@ extension UNNotificationCategory {
 enum MicrophoneMeeting {
     static let categoryID = "microphone-meeting"
     static let startActionID = "start-microphone-recording"
-    static let requestID = "microphone-meeting"
+    static let requestID = categoryID
 
     static let category = UNNotificationCategory.recordingAction(categoryID, action: startActionID, title: "Start recording")
 
     /// Names the app when Core Audio says which one holds the microphone.
     static func request(app: String?) -> UNNotificationRequest {
-        let content = UNMutableNotificationContent()
-        content.title = "A call seems to be running"
-        content.body = app.map { "\($0) is using the microphone. Record the call?" }
+        let message = app.map { "\($0) is using the microphone. Record the call?" }
             ?? "Another app has been using the microphone. Record it?"
-        content.categoryIdentifier = categoryID
-        content.sound = .default
-        return UNNotificationRequest(identifier: requestID, content: content, trigger: nil)
+        return MeetingNotifications.request(requestID, title: "A call seems to be running", message: message, category: categoryID)
     }
 }
 
@@ -41,14 +37,10 @@ enum CallEnded {
     static let category = UNNotificationCategory.recordingAction(categoryID, action: stopActionID, title: "Stop recording")
 
     static func request(recording: UUID, app: String?) -> UNNotificationRequest {
-        let content = UNMutableNotificationContent()
-        content.title = "The call seems to have ended"
-        content.body = app.map { "\($0) stopped using the microphone. Stop recording?" }
+        let message = app.map { "\($0) stopped using the microphone. Stop recording?" }
             ?? "Other apps stopped using the microphone. Stop recording?"
-        content.categoryIdentifier = categoryID
-        content.userInfo = [recordingKey: recording.uuidString]
-        content.sound = .default
-        return UNNotificationRequest(identifier: requestID(recording), content: content, trigger: nil)
+        return MeetingNotifications.request(requestID(recording), title: "The call seems to have ended", message: message,
+                                            category: categoryID, info: [recordingKey: recording.uuidString])
     }
 
     static func recording(in request: UNNotificationRequest) -> UUID? {
@@ -184,13 +176,12 @@ final class SystemMicrophoneUse: MicrophoneUse {
 
     func stop() {
         leaveDevice()
-        if let defaultDeviceListener {
+        if let listener = defaultDeviceListener.take() {
             var address = Self.address(kAudioHardwarePropertyDefaultInputDevice)
             AudioObjectRemovePropertyListenerBlock(
-                AudioObjectID(kAudioObjectSystemObject), &address, .main, defaultDeviceListener
+                AudioObjectID(kAudioObjectSystemObject), &address, .main, listener
             )
         }
-        defaultDeviceListener = nil
         report = nil
     }
 
@@ -209,10 +200,9 @@ final class SystemMicrophoneUse: MicrophoneUse {
     }
 
     private func leaveDevice() {
-        guard let deviceListener, device != AudioObjectID(kAudioObjectUnknown) else { return }
+        guard device != AudioObjectID(kAudioObjectUnknown), let listener = deviceListener.take() else { return }
         var address = Self.address(kAudioDevicePropertyDeviceIsRunningSomewhere)
-        AudioObjectRemovePropertyListenerBlock(device, &address, .main, deviceListener)
-        self.deviceListener = nil
+        AudioObjectRemovePropertyListenerBlock(device, &address, .main, listener)
         device = AudioObjectID(kAudioObjectUnknown)
     }
 
@@ -364,14 +354,12 @@ final class MeetingDetector {
     }
 
     func recordingEnded() {
-        endWatch?.cancel()
-        endWatch = nil
+        endWatch.take()?.cancel()
         withdrawEndOffer()
     }
 
     private func withdrawEndOffer() {
-        if let endOfferID { remove(endOfferID) }
-        endOfferID = nil
+        if let id = endOfferID.take() { remove(id) }
     }
 
     private func suggest() async {
@@ -382,8 +370,7 @@ final class MeetingDetector {
 
     private func withdraw(stopping: Bool) {
         if stopping { recordingEnded() }
-        waiting?.cancel()
-        waiting = nil
+        waiting.take()?.cancel()
         if suggested { remove(MicrophoneMeeting.requestID) }
         suggested = false
         if stopping { source.stop() }

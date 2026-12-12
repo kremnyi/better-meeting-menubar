@@ -45,7 +45,13 @@ final class AppModel: ObservableObject {
     }
     private(set) var hasCompletedTranscript = false
     @Published private(set) var outputRoot: URL
-    @Published private(set) var privacyPermission: PrivacyPermission?
+    var privacyPermission: PrivacyPermission? {
+        switch lastError as? RecorderError {
+        case .screenPermissionDenied: .screenRecording
+        case .microphonePermissionDenied: .microphone
+        default: nil
+        }
+    }
     @Published private(set) var transcriptionHistory: [MeetingHistoryItem] = []
     @Published private(set) var historyError: String?
     var allMeetingCount: Int { meetingsByRecency.count }
@@ -172,7 +178,13 @@ final class AppModel: ObservableObject {
     private(set) var historyRefreshTask: Task<Void, Never>?
     private var historyRefreshStart = ContinuousClock.now - .seconds(1)
     private var meetingsByRecency: [MeetingHistoryItem] = [] {
-        didSet { updateRetryableMeeting() }
+        didSet {
+            updateRetryableMeeting()
+            let unfinished = meetingsByRecency.filter(\.needsTranscription)
+            if unfinished != unfinishedRecordings { unfinishedRecordings = unfinished }
+            let total = meetingsByRecency.reduce(0) { $0 + $1.totalBytes }
+            if total != historyTotalBytes { historyTotalBytes = total }
+        }
     }
     private(set) var modelPreparationSettings: SpeechSettings?
 
@@ -180,7 +192,7 @@ final class AppModel: ObservableObject {
 
     private func updateRetryableMeeting() {
         retryableMeeting = completedFolder.flatMap { folder in
-            meetingsByRecency.first { $0.folderURL == folder } ?? MeetingArtifacts.meeting(in: folder)
+            meetingsByRecency.first { $0.folderURL == folder } ?? MeetingArtifacts.meeting(in: folder, measuringSize: false)
         }
     }
 
@@ -521,7 +533,6 @@ final class AppModel: ObservableObject {
         if state != .failed {
             completedFolder = nil
             lastError = nil
-            privacyPermission = nil
         }
         processing.show(item)
     }
@@ -540,7 +551,6 @@ final class AppModel: ObservableObject {
         guard state == .failed else { return }
         recording.state = .idle
         lastError = nil
-        privacyPermission = nil
         meetingTitle = ""
         refreshHistory()
     }
@@ -550,8 +560,8 @@ final class AppModel: ObservableObject {
         historyError = nil
         defaults.set(url, forKey: "outputFolder")
         updateFailedTranscriptionFolders { $0.removeAll() }
-        unfinishedRecordings = []
         meetingsByRecency = []
+        attemptCounts = [:]
         transcriptionHistory = []
         // Cancel now: a pending search over the old folder must not publish before the new scan.
         historySearchTask?.cancel()
@@ -597,16 +607,10 @@ final class AppModel: ObservableObject {
         guard !Task.isCancelled else { return }
         if attempts != attemptCounts { attemptCounts = attempts }
         if historyError != nil { historyError = nil }
-        if meetings != meetingsByRecency {
-            meetingsByRecency = meetings
-            let unfinished = meetings.filter(\.needsTranscription)
-            if unfinished != unfinishedRecordings { unfinishedRecordings = unfinished }
-        }
+        if meetings != meetingsByRecency { meetingsByRecency = meetings }
         if !failedTranscriptionFolders.isEmpty {
             updateFailedTranscriptionFolders { $0.formIntersection(meetings.lazy.map { $0.folderURL.standardizedFileURL }) }
         }
-        let totalBytes = meetings.reduce(0) { $0 + $1.totalBytes }
-        if totalBytes != historyTotalBytes { historyTotalBytes = totalBytes }
         searchHistory()
     }
 
@@ -685,7 +689,6 @@ final class AppModel: ObservableObject {
         lastError = nil
         transcriptionError = nil
         completedFolder = nil
-        privacyPermission = nil
         recording.start(calendarEvent: calendarEvent, mode: mode)
     }
 
@@ -694,10 +697,7 @@ final class AppModel: ObservableObject {
     func processingDidFinish() {
         guard !isCapturing else { return }
         elapsed = 0
-        if state == .idle {
-            lastError = nil
-            privacyPermission = nil
-        }
+        if state == .idle { lastError = nil }
     }
 
     func showJobResult(in folder: URL) {
@@ -730,8 +730,7 @@ final class AppModel: ObservableObject {
     }
 
     func cancelModelUnload() {
-        modelUnloadTask?.cancel()
-        modelUnloadTask = nil
+        modelUnloadTask.take()?.cancel()
     }
 
     func scheduleModelUnload() {
@@ -767,15 +766,6 @@ final class AppModel: ObservableObject {
         }
         refreshHistory()
         completeTermination(false)
-
-        switch error as? RecorderError {
-        case .screenPermissionDenied:
-            privacyPermission = .screenRecording
-        case .microphonePermissionDenied:
-            privacyPermission = .microphone
-        default:
-            privacyPermission = nil
-        }
     }
 }
 

@@ -19,8 +19,7 @@ extension AppModel {
     }
 
     var showsRecordingOptionsAction: Bool {
-        guard let error = lastError as? RecorderError else { return false }
-        return switch error {
+        switch lastError as? RecorderError {
         case .noDisplay, .noMicrophone: true
         default: false
         }
@@ -73,13 +72,13 @@ extension AppModel {
 
         if !screenReady {
             return (microphone == .authorized
-                ? "Screen Recording access needed"
+                ? PrivacyPermission.screenRecording.accessNeededText
                 : "Screen Recording and microphone access needed", false)
         }
 
         return microphone == .notDetermined
             ? ("Start recording to grant microphone access", false)
-            : ("Microphone access needed", false)
+            : (PrivacyPermission.microphone.accessNeededText, false)
     }
 
     var captureAccessSettingsURL: URL? {
@@ -114,7 +113,7 @@ extension AppModel {
             restartApplication()
         } else if state == .failed, retryableMeeting != nil {
             retryFailedTranscription()
-        } else if state == .idle || state == .failed {
+        } else if !isCapturing {
             startRecording(mode: state == .failed ? recording.captureMode : .screen)
         }
     }

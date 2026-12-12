@@ -2,13 +2,15 @@ import ServiceManagement
 import SwiftUI
 
 struct CaptureOptionsView: View {
-    enum Page: String {
+    enum Page: String, Identifiable {
         case options = "Options"
         case meetings = "Meetings"
         case advanced = "Advanced transcription"
         case aiApps = "AI apps"
         case appSettings = "App & updates"
         case about = "About"
+
+        var id: Self { self }
     }
 
     /// Cached and read off the main thread: each read is a slow login-items round trip and the view redraws often.
@@ -351,24 +353,22 @@ struct RetranscriptionView: View {
     let start: ([String], String, SpeechSettings) -> Void
 
     var body: some View {
+        let action = meeting.needsTranscription ? "Transcribe" : "Re-transcribe"
+        let heading = action + " meeting"
         VStack(alignment: .leading, spacing: 14) {
             if advancedPresented {
-                OptionsPageHeader(title: "Advanced transcription", backTo: meeting.needsTranscription ? "Transcribe meeting" : "Re-transcribe meeting") {
-                    advancedPresented = false
-                }
+                OptionsPageHeader(title: CaptureOptionsView.Page.advanced.rawValue, backTo: heading) { advancedPresented = false }
                 AdvancedTranscriptionView(
                     settings: $settings, languages: $languages, hints: $hints, caption: "Applies to this transcription only."
                 )
             } else {
                 HStack {
-                    Text(meeting.needsTranscription ? "Transcribe meeting" : "Re-transcribe meeting").font(.headline)
+                    Text(heading).font(.headline)
                     Spacer()
-                    Button { advancedPresented = true } label: {
-                        Label("Advanced…", systemImage: "waveform")
-                    }
-                    .buttonStyle(.bordered)
-                    .accessibilityLabel("Advanced transcription")
-                    .help("Engine, languages, speaker labels, model, vocabulary, and decoding options")
+                    Button("Advanced…", systemImage: "waveform") { advancedPresented = true }
+                        .buttonStyle(.bordered)
+                        .accessibilityLabel(CaptureOptionsView.Page.advanced.rawValue)
+                        .help("Engine, languages, speaker labels, model, vocabulary, and decoding options")
                 }
                 Text(meeting.title).lineLimit(2)
                 Text(summary)
@@ -382,7 +382,7 @@ struct RetranscriptionView: View {
             HStack {
                 Spacer()
                 Button("Cancel", action: dismiss).keyboardShortcut(.cancelAction)
-                Button(meeting.needsTranscription ? "Transcribe" : "Re-transcribe") {
+                Button(action) {
                     dismiss()
                     start(languages, hints, settings)
                 }
