@@ -89,10 +89,6 @@ final class MeetingLibrary: Sendable {
         return (found.order.map { meetings[$0] }, found.query)
     }
 
-    private static func transcript(of meeting: MeetingHistoryItem) -> String {
-        (try? String(contentsOf: meeting.folderURL.appendingPathComponent("transcript.md"), encoding: .utf8)) ?? ""
-    }
-
     /// nil when the task was cancelled part-way, so a half-built index is never kept.
     private func searchSnapshot(for meetings: [MeetingHistoryItem]) -> SearchSnapshot? {
         let old = searchCache.withLock { $0 }
@@ -108,24 +104,27 @@ final class MeetingLibrary: Sendable {
                 stale.append((meeting, key))
             }
         }
-        // Tokenizing a 2-hour transcript takes about 30 ms, so a cold library is indexed on all cores, a few meetings at a time
-        // so that a cancelled search stops soon.
+        if stale.isEmpty && old.entries.count == next.entries.count { return old }
+        // Limit outstanding work when a keystroke cancels a cold search.
+        let built = OSAllocatedUnfairLock(initialState: next.entries)
         for start in stride(from: 0, to: stale.count, by: 16) {
             guard !Task.isCancelled else { return nil }
-            let batch = Array(stale[start..<min(start + 16, stale.count)])
-            let built = OSAllocatedUnfairLock(initialState: [MeetingSearch.Index?](repeating: nil, count: batch.count))
+            let batch = stale[start..<min(start + 16, stale.count)]
             DispatchQueue.concurrentPerform(iterations: batch.count) { offset in
-                let meeting = batch[offset].meeting
+                let (meeting, key) = batch[start + offset]
+                let file = meeting.folderURL.appendingPathComponent("transcript.md")
                 let index = MeetingSearch.Index(title: meeting.title, calendar: MeetingCalendar.searchFields(in: meeting.folderURL),
-                                                transcript: Self.transcript(of: meeting))
-                built.withLock { $0[offset] = index }
+                                                transcript: (try? Data(contentsOf: file)) ?? Data())
+                built.withLock { $0[meeting.folderURL] = (key, index) }
             }
-            let indexes = built.withLock { $0 }
-            for (offset, item) in batch.enumerated() { next.entries[item.meeting.folderURL] = (item.key, indexes[offset]!) }
         }
-        // The sorted vocabulary serves prefix and typo matches; rebuild it only when a meeting changed.
-        let changed = !stale.isEmpty || old.entries.count != next.entries.count
-        next.vocabulary = changed ? Set(next.entries.values.lazy.flatMap { $0.index.terms.keys }).sorted() : old.vocabulary
+        next.entries = built.withLock { $0 }
+        var vocabulary = Set<String>()
+        for entry in next.entries.values {
+            guard !Task.isCancelled else { return nil }
+            vocabulary.formUnion(entry.index.terms.keys)
+        }
+        next.vocabulary = vocabulary.sorted()
         guard !Task.isCancelled else { return nil }
         searchCache.withLock { [next] in $0 = next }
         return next
@@ -135,8 +134,8 @@ final class MeetingLibrary: Sendable {
     func passages(in markdown: Data, for meeting: MeetingHistoryItem, matching query: MeetingSearch.Query,
                   limit: Int) -> [(time: TimeInterval?, text: String)] {
         let cached = searchCache.withLock { $0.entries[meeting.folderURL]?.index }
-        let index = cached.flatMap { $0.digest == markdown.withUnsafeBytes(MeetingSearch.digest) ? $0 : nil }
-            ?? MeetingSearch.Index(title: "", calendar: [], transcript: String(data: markdown, encoding: .utf8) ?? "")
+        let index = cached.flatMap { $0.digest == MeetingSearch.digest(markdown) ? $0 : nil }
+            ?? MeetingSearch.Index(title: "", calendar: [], transcript: markdown)
         return index.passages(in: markdown, matching: query, limit: limit)
     }
 }
@@ -150,9 +149,9 @@ final class MeetingLibrary: Sendable {
 /// words) comes from the MIT-licensed Hex app, src/meeting/query.rs; the code here is written fresh.
 enum MeetingSearch {
     // Offsets must refer to identical UTF-8 bytes, even when two Unicode strings compare equal.
-    static func digest(_ bytes: UnsafeRawBufferPointer) -> Int {
+    static func digest(_ data: Data) -> Int {
         var hasher = Hasher()
-        hasher.combine(bytes: bytes)
+        data.withUnsafeBytes { hasher.combine(bytes: $0) }
         return hasher.finalize()
     }
 
@@ -169,13 +168,28 @@ enum MeetingSearch {
         private var lines: [Line] = []
         var length: Float { Float(max(1, sequence.count - 2)) }
 
-        init(title: String, calendar: [String], transcript: String) {
-            var transcript = transcript
-            digest = transcript.withUTF8 { MeetingSearch.digest(UnsafeRawBufferPointer($0)) }
+        init(title: String, calendar: [String], transcript: Data) {
+            digest = MeetingSearch.digest(transcript)
             var slots: [String: Int32] = [:]
-            func add(_ words: [String], weight: Float) {
-                for word in words {
-                    // Intern each distinct word once. All forms of a stem share an ID.
+            // Keep the original line offsets, but tokenize each field only once.
+            // Split on the LF byte, including in CRLF files. Keep the BOM and empty lines in the byte offsets.
+            let text = String(validating: transcript, as: UTF8.self) ?? ""
+            let raw = text.utf8.split(separator: 10, omittingEmptySubsequences: false).map { String(decoding: $0, as: UTF8.self) }
+            let start = raw.firstIndex { $0.hasPrefix("## Transcript") }.map { $0 + 1 } ?? 0
+            let body = raw[start...]
+            var offset = raw[..<start].reduce(0) { $0 + $1.utf8.count + 1 }
+            var first = 0
+            var line = start
+            func endLine() {
+                let end = offset + raw[line].utf8.count
+                lines.append(Line(bytes: offset..<end, words: first..<sequence.count))
+                offset = end + 1
+                first = sequence.count
+                line += 1
+            }
+            func add(_ text: String, weight: Float, newline: () -> Void = {}) {
+                forEachToken(in: text) { word in
+                    // All forms of a stem share an ID. Stem each spelling once.
                     let id = slots[word] ?? {
                         let stem = MeetingSearch.stem(word)
                         let id = terms[stem] ?? Int32(counts.count)
@@ -188,27 +202,17 @@ enum MeetingSearch {
                     }()
                     counts[Int(id)] += weight
                     sequence.append(id)
-                }
+                } newline: { newline() }
             }
             // Phrases can cross transcript lines, but cannot cross fields.
-            add(tokens(title), weight: 5)
+            add(title, weight: 5)
             sequence.append(-1)
-            add(tokens(calendar.joined(separator: "\n")), weight: 3)
+            add(calendar.joined(separator: "\n"), weight: 3)
             sequence.append(-1)
-            let raw = transcript.components(separatedBy: "\n")
-            let start = raw.firstIndex { $0.hasPrefix("## Transcript") }.map { $0 + 1 } ?? 0
-            // Fold the transcript once, keeping the token boundaries of the original lines.
-            let body = raw[start...]
-            let base = sequence.count
-            var ends = [base]
-            let words = tokens(body.map(spokenPart).joined(separator: "\n")) { ends.append(base + $0) }
-            add(words, weight: 1)
-            ends.append(sequence.count)
-            var offset = raw[..<start].reduce(0) { $0 + $1.utf8.count + 1 }
-            for (i, line) in body.enumerated() {
-                let end = offset + line.utf8.count
-                lines.append(Line(bytes: offset..<end, words: ends[i]..<ends[i + 1]))
-                offset = end + 1
+            first = sequence.count
+            if !body.isEmpty {
+                add(body.map(spokenPart).joined(separator: "\n"), weight: 1, newline: endLine)
+                endLine()
             }
         }
 
@@ -289,7 +293,8 @@ enum MeetingSearch {
     /// A meeting must match every word, as the old substring search did. A phrase in quotes is required, not only preferred.
     static func rank(_ text: String, indexes: [Index], vocabulary: [String])
         -> (order: [Int], query: Query)? {
-        let words = tokens(text)
+        var words: [String] = []
+        forEachToken(in: text) { words.append($0) }
         guard !words.isEmpty, !indexes.isEmpty else { return nil }
         let stemmed = words.map(stem)
         var variants = stemmed.map { [$0: Float(1)] }
@@ -342,35 +347,30 @@ enum MeetingSearch {
     /// Lowercase words without accents; letters and digits only. An apostrophe joins a word, as in "п'ять".
     /// Works on UTF-8 bytes, about six times faster than walking Unicode scalars over a whole transcript.
     /// Any non-ASCII letter counts as a word byte; only the Latin-1 and general punctuation blocks ("«", "—", "…") split.
-    static func tokens(_ text: String, onNewline: ((Int) -> Void)? = nil) -> [String] {
-        var folded = text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
-        return folded.withUTF8 { bytes in
-            var words: [String] = []
-            var start = -1
+    private static func forEachToken(in text: String, _ emit: (String) -> Void, newline: () -> Void = {}) {
+        // Foundation returns an NSString. Convert it in bulk instead of copying one Unicode scalar at a time.
+        let folded = text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil) as NSString
+        guard let data = folded.data(using: String.Encoding.utf8.rawValue) else { return }
+        data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            var start = 0
             var apostrophe = false
-            var inWord = false
             func finish(at end: Int) {
-                guard start >= 0 else { return }
+                guard start < end else { return }
                 let word = UnsafeBufferPointer(rebasing: bytes[start..<end])
-                words.append(apostrophe ? String(decoding: word.filter { $0 != 0x27 }, as: UTF8.self) : String(decoding: word, as: UTF8.self))
-                start = -1
+                emit(apostrophe ? String(decoding: word.filter { $0 != 0x27 }, as: UTF8.self) : String(decoding: word, as: UTF8.self))
                 apostrophe = false
             }
-            for (index, byte) in bytes.enumerated() {
-                // A continuation byte (10xxxxxx) belongs to the character before it and keeps that character's class.
-                if byte & 0xC0 != 0x80 {
-                    inWord = (byte >= 0x30 && byte <= 0x39) || (byte >= 0x61 && byte <= 0x7A) || (byte >= 0x80 && byte != 0xC2 && byte != 0xE2)
-                    if byte == 0x27, start >= 0 { apostrophe = true; inWord = true }
-                }
-                if inWord {
-                    if start < 0 { start = index }
-                } else {
-                    finish(at: index)
-                    if byte == 10 { onNewline?(words.count) }
-                }
+            for (i, byte) in bytes.enumerated() {
+                if byte >= 0x80 && byte != 0xC2 && byte != 0xE2 { continue }
+                if (0x30...0x39).contains(byte) || (0x61...0x7A).contains(byte) { continue }
+                if byte == 0x27 && start < i { apostrophe = true; continue }
+                finish(at: i)
+                if byte == 10 { newline() }
+                // The two punctuation blocks occupy two or three bytes including their continuation bytes.
+                start = i + (byte == 0xC2 ? 2 : byte == 0xE2 ? 3 : 1)
             }
             finish(at: bytes.count)
-            return words
         }
     }
 
