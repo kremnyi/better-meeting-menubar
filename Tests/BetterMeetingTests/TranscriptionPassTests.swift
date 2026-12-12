@@ -37,6 +37,15 @@ final class TranscriptionPassTests: XCTestCase {
         XCTAssertEqual(TranscriptionPasses.merge([
             segment(0, 5, "en", -0.2), segment(4, 12, "uk", -0.3)
         ]).map(\.lang), ["en", "uk"])
+        // The first two lines overlap by a second. Their union covers exactly half of a 12 s line.
+        let boundary = 12.0
+        for end in [boundary.nextDown, boundary, boundary.nextUp] {
+            let choice = TranscriptionPasses.merge([
+                segment(0, 3, "en", -0.1), segment(2, 6, "en", -0.2),
+                segment(0, end, "uk", -0.3), segment(6, 14, "ru", -0.4)
+            ])
+            XCTAssertEqual(choice.dropFirst(2).first?.lang, end < boundary ? "ru" : "uk")
+        }
         // A copy that ends 0.5 s later reaches less than 1 s past the cursor, so the pause after it does not bring it back.
         XCTAssertEqual(TranscriptionPasses.merge([
             segment(3, 9.5, "en", -0.2), segment(3, 10, "uk", -0.25), segment(12, 16, "ru", -0.3)
