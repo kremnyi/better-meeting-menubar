@@ -108,7 +108,7 @@ final class MeetingSearchTests: XCTestCase {
 
         // A paragraph edited between ranking and reading must use the new bytes and the preceding timestamp.
         let query = try XCTUnwrap(library.ranked([meeting], query: "second topic").query)
-        let edited = Data("## Transcript\r\n[00:02:09] résumé\r\nSecond topic changed".utf8)
+        let edited = Data("\u{feff}Title\r\n## Transcript\r\n[00:02:09] résumé\r\nSecond topic changed".utf8)
         let passages = library.passages(in: edited, for: meeting, matching: query, limit: 3)
         XCTAssertEqual(passages.first?.time, 129)
         XCTAssertEqual(passages.first?.text, "Second topic changed")
