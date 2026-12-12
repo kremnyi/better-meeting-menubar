@@ -1,40 +1,31 @@
 import CoreML
 import Foundation
-import os
 import WhisperKit
 
 final class MeetingWhisperKit: WhisperKit {
-    /// Bound per call, so a pass never sees another pass's failure on the shared instance.
-    @TaskLocal private static var chunkFailure: OSAllocatedUnfairLock<(any Error)?>?
-
-    /// WhisperKit 1.1.1 only logs a failed VAD chunk and returns the rest; fail the pass instead of saving a gap.
-    override func transcribe(
-        audioArray: [Float], decodeOptions: DecodingOptions? = nil,
-        callback: TranscriptionCallback? = nil, segmentCallback: SegmentDiscoveryCallback? = nil
+    /// The caller owns the chunks for one recording. Language and prompt changes don't change its VAD cuts.
+    func transcribePass(
+        _ audioArray: [Float], options: DecodingOptions, chunks: inout [AudioChunk]
     ) async throws -> [TranscriptionResult] {
-        let failure = OSAllocatedUnfairLock<(any Error)?>(initialState: nil)
-        let results = try await Self.$chunkFailure.withValue(failure) {
-            try await super.transcribe(
-                audioArray: audioArray, decodeOptions: decodeOptions, callback: callback, segmentCallback: segmentCallback
-            )
+        let window = featureExtractor.windowSamples ?? Constants.defaultWindowSamples
+        guard audioArray.count > window, options.chunkingStrategy == .vad else {
+            return try await transcribe(audioArray: audioArray, decodeOptions: options)
         }
-        if let error = failure.withLock({ $0 }) { throw error }
-        return results
-    }
-
-    override func transcribeWithOptions(
-        audioArrays: [[Float]], decodeOptionsArray: [DecodingOptions?] = [nil],
-        seekOffsets: [Int]? = nil, callback: TranscriptionCallback? = nil
-    ) async -> [Result<[TranscriptionResult], any Error>] {
-        let results = await super.transcribeWithOptions(
-            audioArrays: audioArrays, decodeOptionsArray: decodeOptionsArray, seekOffsets: seekOffsets, callback: callback
-        )
-        // Cancellation is checked by the caller; any other chunk error is kept.
-        for case .failure(let error) in results where !(error is CancellationError) {
-            Self.chunkFailure?.withLock { $0 = $0 ?? error }
-            break
+        let chunker = VADAudioChunker(vad: voiceActivityDetector)
+        if chunks.isEmpty {
+            chunks = try await chunker.chunkAll(audioArray: audioArray, maxChunkLength: window, decodeOptions: options)
         }
-        return results
+        try Task.checkCancellation()
+        progress.totalUnitCount = max(progress.totalUnitCount, Int64(chunks.count))
+        var options = options
+        options.clipTimestamps = []
+        let results = await transcribeWithOptions(
+            audioArrays: chunks.map(\.audioSamples), decodeOptionsArray: Array(repeating: options, count: chunks.count),
+            seekOffsets: chunks.map(\.seekOffsetIndex))
+        // WhisperKit 1.1.1 only logs a failed chunk when joining. Fail the pass before it can save a gap.
+        try Task.checkCancellation()
+        for case .failure(let error) in results { throw error }
+        return chunker.updateSeekOffsetsForResults(chunkedResults: results, audioChunks: chunks)
     }
 
     override func setupTranscribeTask(

@@ -8,6 +8,8 @@ struct ScoredSegment: Codable, Equatable, Sendable {
     let lang: String
     let score: Float
     let nospeech: Float
+    // Older passes only contain the window score, which still controls the silence filter.
+    var lineScore: Float? = nil
 
     var transcript: TranscriptSegment {
         TranscriptSegment(start: start, end: end, text: text, language: lang)
@@ -111,13 +113,14 @@ enum TranscriptionPasses {
             let url = cacheFolder.appendingPathComponent("pass_\(language).json")
             let options = settings.decodingOptions(language: language)
             let encoded = try encoder.encode(options)
+            let pass: [ScoredSegment]
             if let stamp, let data = try? Data(contentsOf: url),
                let cache = try? JSONDecoder().decode(Cache.self, from: data),
                cache.model == settings.model.rawValue, cache.backend == backend, cache.options == encoded,
                (cache.hints ?? "") == hints, cache.audioSize == stamp.size, cache.audioModified == stamp.modified {
-                segments.append(contentsOf: cache.segments)
+                pass = cache.segments
             } else {
-                let pass = try await transcribe(options, report)
+                pass = try await transcribe(options, report)
                 try Task.checkCancellation()
                 if stamp == nil, let audioReady {
                     try await audioReady()
@@ -129,8 +132,8 @@ enum TranscriptionPasses {
                     audioModified: stamp?.modified, segments: pass
                 )
                 try encoder.encode(cache).write(to: url, options: .atomic)
-                segments.append(contentsOf: pass)
             }
+            if index == 0 { segments = pass } else { segments.append(contentsOf: pass) }
             report(1)
         }
         // Saved only after every chosen pass is cached; a failed write costs one more detection, not the transcript.
@@ -140,13 +143,8 @@ enum TranscriptionPasses {
                 audioSize: stamp.size, audioModified: stamp.modified, candidates: languages, languages: detected
             )).write(to: detectionURL, options: .atomic)
         }
-        let noSpeechThreshold = settings.noSpeechThreshold, logProbThreshold = settings.logProbThreshold
-        // One pass has nothing to choose between; merge's cursor rules could drop its short or overlapping lines.
-        return (total > 1
-            ? merge(segments, noSpeechThreshold: noSpeechThreshold, logProbThreshold: logProbThreshold)
-            : withoutSilence(segments, noSpeechThreshold: noSpeechThreshold, logProbThreshold: logProbThreshold)
-                .sorted { $0.start < $1.start }
-        ).map(\.transcript)
+        return merge(segments, singlePass: total == 1, noSpeechThreshold: settings.noSpeechThreshold,
+                     logProbThreshold: settings.logProbThreshold).map(\.transcript)
     }
 
     static func withoutSilence(_ segments: [ScoredSegment], noSpeechThreshold: Float, logProbThreshold: Float) -> [ScoredSegment] {
@@ -156,13 +154,21 @@ enum TranscriptionPasses {
     // Port of GivenFLY/better-meeting merge_passes as in its PR #7 (4b4e1bc); a pass is a language, and the segments are one flat list.
     // A line crossing the cursor must reach past it and be half uncovered, or sentences repeat; one that fails stays in reserve.
     static func merge(
-        _ passes: [ScoredSegment],
+        _ passes: [ScoredSegment], singlePass: Bool = false,
         noSpeechThreshold: Float = SpeechSettings().noSpeechThreshold,
         logProbThreshold: Float = SpeechSettings().logProbThreshold
     ) -> [ScoredSegment] {
         var segments = withoutSilence(passes, noSpeechThreshold: noSpeechThreshold, logProbThreshold: logProbThreshold)
         segments.sort { $0.start < $1.start }
-        guard var cursor = segments.first?.start else { return [] }
+        // The cursor rules could drop short or overlapping lines even when no other language competes.
+        guard !singlePass, var cursor = segments.first?.start else { return segments }
+        // A resumed job can mix old and new passes. Compare every candidate on the same scale.
+        let useLines = segments.allSatisfy { $0.lineScore != nil }
+        func preferred(_ first: ScoredSegment?, _ second: ScoredSegment?) -> ScoredSegment? {
+            guard let first, let second else { return first ?? second }
+            if useLines, let a = first.lineScore, let b = second.lineScore { return b > a ? second : first }
+            return second.score > first.score ? second : first
+        }
         var merged: [ScoredSegment] = []
         // The cursor only moves forward, so the reachable segments form a growing prefix.
         var reached = 0
@@ -189,23 +195,16 @@ enum TranscriptionPasses {
             }
             // A winner 1 s or more past the cursor would leave a gap, so crossing lines compete too.
             if (best?.start ?? .infinity) >= cursor + 1 { best = preferred(reserve, best) }
-            while following < segments.count, segments[following].start <= cursor { following += 1 }
             if let best {
                 merged.append(best)
                 cursor = best.end
-            } else if following < segments.count {
-                cursor = segments[following].start
             } else {
-                break
+                while following < segments.count, segments[following].start <= cursor { following += 1 }
+                guard following < segments.count else { break }
+                cursor = segments[following].start
             }
         }
         return merged
-    }
-
-    // Both groups are visited in stable start order, and any competing reserve starts before the delayed winner.
-    private static func preferred(_ first: ScoredSegment?, _ second: ScoredSegment?) -> ScoredSegment? {
-        guard let first, let second else { return first ?? second }
-        return second.score > first.score ? second : first
     }
 
     // End times increase, so walking backward counts each overlap once, even when a later line starts earlier.
