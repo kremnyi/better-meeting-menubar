@@ -74,14 +74,13 @@ final class AppModel: ObservableObject {
     @Published private(set) var modelSetupFraction: Double?
     @Published private(set) var modelSetupError: String?
     @Published private(set) var storedModels: [StoredModelInfo] = []
-    @Published private(set) var modelDownload: (id: String, fraction: Double)?
+    @Published private(set) var modelDownload: (id: String, kind: StoredModelInfo.Kind, fraction: Double)?
     @Published private(set) var modelDownloadError: String?
-    private(set) var modelPreparationTask: Task<Void, Error>?
+    @Published private(set) var modelPreparationTask: Task<Void, Error>?
     private var modelPreparationToken = 0
     private(set) var modelDownloadTask: Task<Void, Never>?
     var modelTransferInProgress: Bool { modelPreparationTask != nil || modelDownloadTask != nil }
     var modelWorkInProgress: Bool { isBusy || modelTransferInProgress }
-    private(set) var modelDownloadKind: StoredModelInfo.Kind?
     @Published private(set) var displays: [(id: CGDirectDisplayID, name: String)] = []
     @Published private(set) var microphones: [(id: String, name: String)] = []
     private var inputWatches: [AnyCancellable] = []
@@ -186,7 +185,7 @@ final class AppModel: ObservableObject {
             if total != historyTotalBytes { historyTotalBytes = total }
         }
     }
-    private(set) var modelPreparationSettings: SpeechSettings?
+    private(set) var modelPreparationKind: StoredModelInfo.Kind?
 
     private(set) var retryableMeeting: MeetingHistoryItem?
 
@@ -228,11 +227,7 @@ final class AppModel: ObservableObject {
             speechSettings.engine = .whisper
         }
         if speechSettings != loadedSettings { defaults.set(try? JSONEncoder().encode(speechSettings), forKey: "speechSettings") }
-        storedModels = LocalTranscriber.storedModels(sizes: false)
-        modelReady = storedModels.contains {
-            if case .speakerLabels = $0.kind { return false }
-            return $0.installed && $0.kind.isUsed(by: speechSettings)
-        }
+        modelReady = Self.modelIsCached(speechSettings)
         grantedAccess = captureAccess()
         updates.allowsBetaUpdates = betaUpdates
         forwardedChanges = [recording.objectWillChange, processing.objectWillChange].map { $0.sink { [weak self] in self?.objectWillChange.send() } }
@@ -304,13 +299,9 @@ final class AppModel: ObservableObject {
     // Download-only; each engine loads on first transcription so picking one never compiles in the background.
     func prepareSpeechModel() {
         guard !modelReady, !processing.isProcessing, modelDownloadTask == nil, state == .idle || state == .recording else { return }
-        let settings = speechSettings
+        let kind = StoredModelInfo.Kind(speechSettings)
         prepareSpeechModel { [transcriber] progress in
-            let report: @Sendable (Double) -> Void = { progress(.downloadingModel($0)) }
-            switch settings.selectedEngine {
-            case .whisper: try await transcriber.download(model: settings.model, progress: report)
-            case .parakeet: try await transcriber.downloadParakeet(progress: report)
-            }
+            try await transcriber.download(kind) { progress(.downloadingModel($0)) }
         }
     }
 
@@ -320,7 +311,7 @@ final class AppModel: ObservableObject {
         modelPreparationTask?.cancel()
         modelPreparationToken += 1
         let token = modelPreparationToken
-        modelPreparationSettings = speechSettings
+        modelPreparationKind = StoredModelInfo.Kind(speechSettings)
         modelReady = false
         modelSetupError = nil
         modelSetupFraction = nil
@@ -329,12 +320,14 @@ final class AppModel: ObservableObject {
             defer {
                 if modelPreparationToken == token {
                     modelPreparationTask = nil
-                    modelPreparationSettings = nil
+                    modelPreparationKind = nil
                 }
             }
             do {
                 try await prepare { [weak self] progress in
-                    Task { @MainActor [weak self] in self?.updateModelSetupProgress(progress) }
+                    Task { @MainActor [weak self] in
+                        if self?.modelPreparationToken == token { self?.updateModelSetupProgress(progress) }
+                    }
                 }
                 guard modelPreparationToken == token else { return }
                 modelReady = true
@@ -378,14 +371,7 @@ final class AppModel: ObservableObject {
 
     func downloadStoredModel(_ item: StoredModelInfo) {
         downloadStoredModel(item) { [transcriber] report in
-            switch item.kind {
-            case .whisper(let model):
-                try await transcriber.download(model: model, progress: report)
-            case .parakeet:
-                try await transcriber.downloadParakeet(progress: report)
-            case .speakerLabels:
-                try await transcriber.downloadSpeakerModels()
-            }
+            try await transcriber.download(item.kind, progress: report)
         }
     }
 
@@ -394,24 +380,21 @@ final class AppModel: ObservableObject {
     ) {
         guard !modelWorkInProgress else { return }
         modelDownloadError = nil
-        modelDownload = (item.id, 0)
-        modelDownloadKind = item.kind
+        modelDownload = (item.id, item.kind, 0)
         modelDownloadTask = Task {
             defer {
                 modelDownload = nil
-                modelDownloadKind = nil
                 modelDownloadTask = nil
             }
             let report: @Sendable (Double) -> Void = { [weak self] fraction in
                 Task { @MainActor [weak self] in
                     guard let self, let shown = modelDownload, shown.id == item.id,
                           Self.shownPercent(fraction) != Self.shownPercent(shown.fraction) else { return }
-                    modelDownload = (item.id, fraction)
+                    modelDownload = (item.id, item.kind, fraction)
                 }
             }
             do {
                 try await download(report)
-                modelDownload = nil
                 modelReady = Self.modelIsCached(speechSettings)
                 await refreshStoredModels()
             } catch {
