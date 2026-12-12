@@ -26,6 +26,15 @@ final class TranscriptionPassTests: XCTestCase {
         XCTAssertEqual(TranscriptionPasses.merge([
             segment(0, 2, "uk", -0.2), segment(0, 2, "ru", -0.2)
         ]).first?.lang, "uk")
+        var switched = segment(0, 2, "ru", -0.4)
+        switched.lineScore = -0.05
+        XCTAssertEqual(TranscriptionPasses.merge([segments[0], switched]), [segments[0]], "Old passes require window scores")
+        var original = segments[0]
+        original.lineScore = -0.3
+        XCTAssertEqual(TranscriptionPasses.merge([original, switched]), [switched])
+        var silent = segment(0, 2, "ru", -1.5, silence: 0.9)
+        silent.lineScore = -0.01
+        XCTAssertTrue(TranscriptionPasses.merge([silent]).isEmpty)
     }
 
     func testMergeSkipsSentencesAnotherPassAlreadyCovered() {
@@ -304,10 +313,12 @@ final class TranscriptionPassTests: XCTestCase {
         // Without model files every 30 s chunk fails; WhisperKit only logs a failed chunk and returns the others.
         let whisper = try await MeetingWhisperKit(verbose: false, load: false, download: false)
         let samples = [Float](repeating: 0, count: WhisperKit.sampleRate * 70)
+        var chunks: [AudioChunk] = []
         do {
-            let results = try await whisper.transcribe(audioArray: samples, decodeOptions: SpeechSettings().decodingOptions(language: "en"))
+            let results = try await whisper.transcribePass(samples, options: SpeechSettings().decodingOptions(language: "en"), chunks: &chunks)
             XCTFail("A failed chunk must fail the pass, not save a transcript with a gap: \(results.count) results")
         } catch WhisperError.modelsUnavailable {}
+        XCTAssertGreaterThan(chunks.count, 1)
     }
 
     func testCancellationKeepsOnlyCompletedPasses() async throws {

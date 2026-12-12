@@ -228,11 +228,9 @@ enum OwnVoice {
         ])
         guard reader.canAdd(output) else { return [] }
         var energies = FrameEnergies()
-        try reader.readAudio(from: output, isCancelled: isCancelled) { buffer in
-            try buffer.withAudioBufferList { list, _ in
-                guard let data = list.first?.mData?.assumingMemoryBound(to: Float.self) else { return }
-                energies.append(UnsafeBufferPointer(start: data, count: Int(list[0].mDataByteSize) / MemoryLayout<Float>.size))
-            }
+        try reader.readAudio(from: output, isCancelled: isCancelled) { list, _ in
+            guard let data = list.first?.mData?.assumingMemoryBound(to: Float.self) else { return }
+            energies.append(UnsafeBufferPointer(start: data, count: Int(list[0].mDataByteSize) / MemoryLayout<Float>.size))
         }
         return energies.finish()
     }

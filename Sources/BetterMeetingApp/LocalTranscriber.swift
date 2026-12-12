@@ -48,8 +48,7 @@ struct StoredModelInfo: Identifiable, Sendable {
 }
 
 actor LocalTranscriber {
-    private var whisper: WhisperKit?
-    private var loadedModel: SpeechModel?
+    private var whisper: (model: SpeechModel, kit: MeetingWhisperKit)?
     private var parakeet: AsrManager?
     private var speakerKit: SpeakerKit?
     private var activeTranscriptions = 0
@@ -171,9 +170,9 @@ actor LocalTranscriber {
     func prepare(
         model: SpeechModel = .turbo,
         progressHandler: @escaping @Sendable (LocalTranscriptionProgress) -> Void
-    ) async throws -> WhisperKit {
+    ) async throws -> MeetingWhisperKit {
         try Task.checkCancellation()
-        if let whisper, loadedModel == model { return whisper }
+        if let whisper, whisper.model == model { return whisper.kit }
         await unloadLoadedModels()
         try Task.checkCancellation()
         progressHandler(.preparingModel)
@@ -192,20 +191,14 @@ actor LocalTranscriber {
                 download: false
             )
         }
-        whisper = loaded
-        loadedModel = model
+        whisper = (model, loaded)
         try Task.checkCancellation()
         return loaded
     }
 
     /// Each step re-checks, so a job that starts during an unload keeps the engine it just loaded.
     func unloadIfIdle() async {
-        guard activeTranscriptions == 0 else { return }
-        await unloadWhisper()
-        guard activeTranscriptions == 0 else { return }
-        await unloadParakeet()
-        guard activeTranscriptions == 0 else { return }
-        await unloadSpeakerKit()
+        await unloadLoadedModels(onlyIfIdle: true)
     }
 
     /// The downloader reuses existing files, even when their contents are damaged, so a CoreML load failure removes the folder.
@@ -223,34 +216,24 @@ actor LocalTranscriber {
         throw WhisperError.modelsUnavailable("Speech model files could not be loaded. Retry to download them again.")
     }
 
-    private func unloadLoadedModels() async {
-        await unloadWhisper()
-        await unloadParakeet()
-        await unloadSpeakerKit()
-    }
-
-    // Forget the engine before awaiting cleanup, so a transcription that starts meanwhile loads a fresh one.
-    private func unloadWhisper() async {
-        loadedModel = nil
-        await whisper.take()?.unloadModels()
-    }
-
-    private func unloadParakeet() async {
+    // Take each engine before awaiting cleanup, so a new job can safely load its own instance.
+    private func unloadLoadedModels(onlyIfIdle: Bool = false) async {
+        guard !onlyIfIdle || activeTranscriptions == 0 else { return }
+        await whisper.take()?.kit.unloadModels()
+        guard !onlyIfIdle || activeTranscriptions == 0 else { return }
         await parakeet.take()?.cleanup()
-    }
-
-    private func unloadSpeakerKit() async {
+        guard !onlyIfIdle || activeTranscriptions == 0 else { return }
         await speakerKit.take()?.unloadModels()
     }
 
     func deleteStoredModel(at url: URL) async throws {
         let path = url.standardizedFileURL.path
         func holds(_ folder: URL) -> Bool { folder.standardizedFileURL.path == path }
-        if let loadedModel, holds(Self.whisperDirectory(loadedModel, in: downloadBase)) {
-            await unloadWhisper()
+        if let model = whisper?.model, holds(Self.whisperDirectory(model, in: downloadBase)) {
+            await whisper.take()?.kit.unloadModels()
         }
-        if parakeet != nil, holds(Self.parakeetDirectory(in: downloadBase)) { await unloadParakeet() }
-        if speakerKit != nil, holds(Self.speakerKitDirectory(in: downloadBase)) { await unloadSpeakerKit() }
+        if parakeet != nil, holds(Self.parakeetDirectory(in: downloadBase)) { await parakeet.take()?.cleanup() }
+        if speakerKit != nil, holds(Self.speakerKitDirectory(in: downloadBase)) { await speakerKit.take()?.unloadModels() }
         try FileManager.default.removeItem(at: url)
     }
 
@@ -314,7 +297,7 @@ actor LocalTranscriber {
             return try await SpeakerLabels.detect(audio: audio, kit: kit, progress: progress)
         } catch {
             // A failed run may leave the models in an unknown state; load them fresh next time.
-            if !(error is CancellationError), speakerKit === kit { await unloadSpeakerKit() }
+            if !(error is CancellationError), speakerKit === kit { await speakerKit.take()?.unloadModels() }
             throw error
         }
     }
@@ -327,9 +310,10 @@ actor LocalTranscriber {
         try Task.checkCancellation()
         progressHandler(.preparingModel)
         try repairParakeetVocabulary()
-        let models = try await Self.removingDamagedModel(at: Self.parakeetDirectory(in: downloadBase)) {
+        let folder = Self.parakeetDirectory(in: downloadBase)
+        let models = try await Self.removingDamagedModel(at: folder) {
             try await AsrModels.downloadAndLoad(
-                to: Self.parakeetDirectory(in: downloadBase),
+                to: folder,
                 version: Self.parakeetVersion,
                 progressHandler: { progress in
                     switch progress.phase {
@@ -370,6 +354,7 @@ actor LocalTranscriber {
         case .whisper:
             let hints = hints.trimmingCharacters(in: .whitespacesAndNewlines)
             var promptTokens: [Int]?
+            var chunks: [AudioChunk] = []
             return try await TranscriptionPasses.run(
                 audioURL: audioURL, languages: languages, hints: hints, settings: settings, audioReady: audioReady,
                 detectLanguages: {
@@ -400,14 +385,23 @@ actor LocalTranscriber {
                     })
                 }
                 defer { whisper.segmentDiscoveryCallback = nil }
-                let results = try await whisper.transcribe(audioArray: samples, decodeOptions: options)
+                let results = try await whisper.transcribePass(samples, options: options, chunks: &chunks)
                 try Task.checkCancellation()
                 return results.lazy.flatMap(\.segments).compactMap { segment in
                     let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !text.isEmpty else { return nil }
+                    // A decoding window may span a language change. Average this line's tokens,
+                    // including its timestamps, just as WhisperKit does for the whole window.
+                    var sum: Float = 0, count = 0
+                    for (token, probabilities) in zip(segment.tokens, segment.tokenLogProbs) {
+                        guard let logP = probabilities[token], logP.isFinite else { continue }
+                        sum += logP
+                        count += 1
+                    }
                     return ScoredSegment(
                         start: Double(segment.start), end: Double(segment.end), text: text,
-                        lang: language, score: segment.avgLogprob, nospeech: segment.noSpeechProb
+                        lang: language, score: segment.avgLogprob, nospeech: segment.noSpeechProb,
+                        lineScore: count == 0 ? nil : sum / Float(count)
                     )
                 }
             }
@@ -456,7 +450,7 @@ actor LocalTranscriber {
             let sentenceEnd = words[index].word.last.map { ".!?…".contains($0) } == true
             let nextGap = isLast ? 0 : words[index + 1].startTime - words[index].endTime
             guard isLast || longEnough || sentenceEnd || nextGap > 1.0 else { continue }
-            let text = words[start...index].map(\.word).joined(separator: " ")
+            let text = words[start...index].lazy.map(\.word).joined(separator: " ")
                 .replacingOccurrences(of: " ,", with: ",")
                 .replacingOccurrences(of: " .", with: ".")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
