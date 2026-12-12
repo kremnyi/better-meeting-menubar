@@ -32,8 +32,8 @@ struct MeetingTools {
     /// The longest text in one reply.
     let textLimit: Int
     let allowed: () -> Bool
-    /// Kept between calls so a search reuses the transcript index while the files stay the same.
-    private let library = MeetingLibrary()
+    // The server may read while the app replaces files. Only the app can recover a staged transcript.
+    private let library = MeetingLibrary { MeetingArtifacts.savedMeeting(in: $0) }
 
     init(root: URL, clipsFolder: URL = Self.defaultClipsFolder, textLimit: Int = Self.maxTextCharacters,
          allowed: @escaping () -> Bool) {
@@ -146,8 +146,7 @@ struct MeetingTools {
         let matches = try meetings().filter { meeting in
             since.map { meeting.recordedAt >= $0 } ?? true && until.map { meeting.recordedAt <= $0 } ?? true
         }
-        return fitting(matches.prefix(limit).map(summary), total: matches.count,
-                       note: "Ask with since and until, or with a smaller limit.")
+        return fitting(matches, limit: limit, note: "Ask with since and until, or with a smaller limit.") { summary($0) }
     }
 
     func searchMeetings(_ arguments: JSON) throws -> JSON {
@@ -156,11 +155,10 @@ struct MeetingTools {
         }
         let limit = try Self.limit(arguments["limit"], default: 20, maximum: 100)
         let found = library.ranked(try meetings(), query: query)
-        let matches = found.meetings
-        let results: [JSON] = matches.prefix(limit).map { meeting in
-            let markdown = (try? String(contentsOf: meeting.folderURL.appendingPathComponent("transcript.md"), encoding: .utf8)) ?? ""
+        return fitting(found.meetings, limit: limit, note: "Ask with a smaller limit or a more exact query.") { meeting in
+            let markdown = (try? Data(contentsOf: meeting.folderURL.appendingPathComponent("transcript.md"))) ?? Data()
             // A few short passages keep the reply small; get_transcript with from and to reads the rest.
-            let passages = found.query.map { MeetingSearch.passages(in: markdown, matching: $0, limit: 3) } ?? []
+            let passages = found.query.map { library.passages(in: markdown, for: meeting, matching: $0, limit: 3) } ?? []
             guard case .object(var fields) = summary(meeting) else { return [:] }
             fields["matching_passages"] = .array(passages.map { passage in
                 var entry: [String: JSON] = ["text": .string(String(passage.text.prefix(200)))]
@@ -169,22 +167,23 @@ struct MeetingTools {
             })
             return .object(fields)
         }
-        return fitting(results, total: matches.count, note: "Ask with a smaller limit or a more exact query.")
     }
 
     /// Keeps the meetings that fit in one reply, so a long list does not pass the AI app's limit for a tool result.
-    private func fitting(_ meetings: [JSON], total: Int, note: String) -> JSON {
+    private func fitting(_ meetings: [MeetingHistoryItem], limit: Int, note: String,
+                         describe: (MeetingHistoryItem) -> JSON) -> JSON {
         var kept: [JSON] = []
         var size = 0
-        for meeting in meetings {
+        for item in meetings.prefix(limit) {
+            let meeting = describe(item)
             size += meeting.encoded().count + 1
             if size > textLimit {
-                return ["total": .int(total), "meetings": .array(kept), "truncated": true,
+                return ["total": .int(meetings.count), "meetings": .array(kept), "truncated": true,
                         "note": .string("Only \(kept.count) meetings fit in one reply. " + note)]
             }
             kept.append(meeting)
         }
-        return ["total": .int(total), "meetings": .array(kept)]
+        return ["total": .int(meetings.count), "meetings": .array(kept)]
     }
 
     func meetingDetails(_ arguments: JSON) throws -> JSON {
@@ -217,9 +216,8 @@ struct MeetingTools {
             guard let markdown = try? String(contentsOf: meeting.folderURL.appendingPathComponent("transcript.md"), encoding: .utf8) else {
                 throw ToolError("This meeting has no transcript yet.")
             }
-            // Cut the range first: a turn keeps only its first timecode, so a turn that starts before `from` would drop its later lines.
-            let text = Self.markdown(markdown, from: from, to: to, limit: textLimit)
-            return ["type": "text", "text": .string(arguments["turns"]?.bool == false ? text : Self.turns(text))]
+            let text = Self.markdown(markdown, from: from, to: to, limit: textLimit, turns: arguments["turns"]?.bool != false)
+            return ["type": "text", "text": .string(text)]
         case "segments":
             guard let data = try? Data(contentsOf: meeting.folderURL.appendingPathComponent("transcript.json")),
                   let segments = try? JSONDecoder().decode([TranscriptSegment].self, from: data) else {
@@ -231,55 +229,52 @@ struct MeetingTools {
         }
     }
 
-    /// Keeps the header and the lines in the range. A line without a timecode, such as an edited paragraph,
-    /// belongs to the timecode above it.
-    static func markdown(_ text: String, from: TimeInterval, to: TimeInterval, limit: Int = maxTextCharacters) -> String {
-        let lines = text.components(separatedBy: "\n")
-        var output: [String] = []
-        var size = 0
-        var current: TimeInterval?
-        var timedLines = 0
-        var cut: TimeInterval??
-        for (index, line) in lines.enumerated() {
-            if let time = timecode(atStartOf: line) { current = time }
-            if let current, current < from || current > to { continue }
-            if size + line.utf16.count + 1 > limit {
-                if timedLines == 0, let time = current {
-                    // One timed part is longer than a reply. Send its start and continue at the next timecode,
-                    // or a request from this timecode would get the same cut again.
-                    output.append(String(line.prefix(max(0, limit - size - 4))) + " […]")
-                    cut = .some(lines[(index + 1)...].lazy.compactMap(timecode(atStartOf:)).first { $0 > time && $0 <= to })
-                } else {
-                    cut = .some(current)
-                }
-                break
-            }
-            output.append(line)
-            size += line.utf16.count + 1
-            if current != nil { timedLines += 1 }
-        }
-        if case .some(let time) = cut {
-            output.append(time.map {
-                "\n[Cut at \(Timecode.string($0)) to keep the reply short. Call get_transcript with from \"\(Timecode.string($0))\" to read more.]"
-            } ?? "\n[Cut to keep the reply short.]")
-        } else if timedLines == 0, from > 0 || to < .infinity {
-            output.append("\n[No transcript lines in this time range.]")
-        }
-        return output.joined(separator: "\n")
-    }
-
     /// The longest turn, so a monologue still has timecodes to cut and continue at.
     static let maxTurnSeconds: TimeInterval = 60
     static let maxTurnCharacters = 1_000
 
-    /// Joins a speaker's consecutive transcript lines into one line at the first line's timecode. A line per segment repeats
-    /// the timecode, language, and speaker every few words; turns cut 13% of the characters in real transcripts. Edited lines that do
-    /// not start with a timecode end a turn and stay as they are.
-    static func turns(_ text: String) -> String {
+    /// Cut on original timestamps and lengths before joining a speaker's consecutive lines.
+    /// Edited paragraphs follow the previous timestamp and always end a turn.
+    static func markdown(_ text: String, from: TimeInterval, to: TimeInterval,
+                         limit: Int = maxTextCharacters, turns: Bool = false) -> String {
+        if !turns, from == 0, to == .infinity, text.utf16.count < limit { return text }
+        var lines = text.utf8.lazy.split(separator: 10, omittingEmptySubsequences: false)
+            .map { String(decoding: $0, as: UTF8.self) }.makeIterator()
         var output: [String] = []
+        var size = 0
+        var current: TimeInterval?
+        var firstTime: TimeInterval?
         var turn: (start: TimeInterval, speaker: String?, length: Int)?
-        for line in text.components(separatedBy: "\n") {
-            guard let time = timecode(atStartOf: line), let close = line.firstIndex(of: "]") else {
+        while let line = lines.next() {
+            let time = timecode(atStartOf: line)
+            if let time { current = time }
+            if let current, current < from || current > to { continue }
+            let length = line.utf16.count + 1
+            if size + length > limit {
+                var next = current
+                if let current, firstTime == nil || firstTime == current {
+                    // The first timestamp can span multiple lines. Never send a reader back to it.
+                    output.append(String(line.prefix(max(0, limit - size - 4))) + " […]")
+                    next = nil
+                    while let later = lines.next() {
+                        if let t = timecode(atStartOf: later), t > current, t <= to {
+                            next = t
+                            break
+                        }
+                    }
+                }
+                if let next {
+                    // Rounding down an edited timecode can send the next request back to this same page.
+                    let stamp = Int(exactly: next) == nil ? String(next) : Timecode.string(next)
+                    output.append("\n[Cut at \(stamp) to keep the reply short. Call get_transcript with from \"\(stamp)\" to read more.]")
+                } else {
+                    output.append("\n[Cut to keep the reply short.]")
+                }
+                return output.joined(separator: "\n")
+            }
+            size += length
+            if firstTime == nil { firstTime = current }
+            guard turns, let time, let close = line.firstIndex(of: "]") else {
                 turn = nil
                 output.append(line)
                 continue
@@ -291,14 +286,20 @@ struct MeetingTools {
             }
             let speaker = speakerLabel(atStartOf: body)
             let words = speaker.map { body.dropFirst($0.count + 1).drop(while: { $0 == " " }) } ?? body
+            let wordCount = words.count
             if let current = turn, current.speaker == speaker, time - current.start <= maxTurnSeconds,
-               current.length + words.count < maxTurnCharacters, !words.isEmpty, let last = output.indices.last {
+               current.length + wordCount < maxTurnCharacters, !words.isEmpty, let last = output.indices.last {
+                let crlf = output[last].last == "\r"
+                if crlf { output[last].removeLast() }
                 output[last] += " " + words
-                turn?.length += words.count + 1
+                turn?.length += wordCount + (crlf ? 0 : 1)
             } else {
                 output.append(line)
                 turn = (time, speaker, line.count)
             }
+        }
+        if firstTime == nil, from > 0 || to < .infinity {
+            output.append("\n[No transcript lines in this time range.]")
         }
         return output.joined(separator: "\n")
     }
@@ -333,7 +334,7 @@ struct MeetingTools {
         var result: [String: JSON] = ["id": .string(id), "segments": .array(items)]
         if let nextFrom {
             result["truncated"] = true
-            result["next_from"] = .double(rounded(nextFrom))
+            result["next_from"] = .double(nextFrom)
         }
         return .object(result)
     }
@@ -439,30 +440,7 @@ struct MeetingTools {
         let input = AVAssetWriterInput(mediaType: .audio, outputSettings: clipSettings)
         input.expectsMediaDataInRealTime = false
         writer.add(input)
-        guard reader.startReading(), writer.startWriting() else {
-            throw reader.error ?? writer.error ?? ToolError("The audio clip cannot be made from this recording.")
-        }
-        writer.startSession(atSourceTime: range.start)
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            var done = false
-            input.requestMediaDataWhenReady(on: DispatchQueue(label: "Better Meeting MCP clip")) {
-                while !done, input.isReadyForMoreMediaData {
-                    if let buffer = samples.copyNextSampleBuffer(), input.append(buffer) { continue }
-                    done = true
-                    input.markAsFinished()
-                    if reader.status == .reading { reader.cancelReading() }
-                    if let error = reader.status == .failed ? reader.error : writer.status == .failed ? writer.error : nil {
-                        continuation.resume(throwing: error)
-                    } else {
-                        continuation.resume()
-                    }
-                }
-            }
-        }
-        await writer.finishWriting()
-        guard writer.status == .completed else {
-            throw writer.error ?? ToolError("The audio clip cannot be made from this recording.")
-        }
+        _ = try await MediaPump.run([MediaPump(output: samples, input: input)], reader: reader, writer: writer, start: range.start)
         return end
     }
 
@@ -513,16 +491,9 @@ struct MeetingTools {
 
     // MARK: Meetings
 
-    /// Reads without `MeetingArtifacts.meeting(in:)`, which can restore transcript files while the app writes them.
     func meetings() throws -> [MeetingHistoryItem] {
-        let folders: [URL]
-        do {
-            folders = try FileManager.default.contentsOfDirectory(
-                at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
-        } catch {
-            throw ToolError("The meeting folder \(root.path) cannot be read.")
-        }
-        return folders.compactMap { MeetingArtifacts.savedMeeting(in: $0) }.sorted { $0.recordedAt > $1.recordedAt }
+        do { return try library.meetings(in: root) }
+        catch { throw ToolError("The meeting folder \(root.path) cannot be read.") }
     }
 
     private func findMeeting(_ arguments: JSON) throws -> MeetingHistoryItem {
@@ -562,22 +533,25 @@ struct MeetingTools {
     static func seconds(_ value: JSON?, name: String) throws -> TimeInterval? {
         guard let value, value != .null else { return nil }
         if let number = value.number, number >= 0, number.isFinite { return number }
-        if let text = value.string?.trimmingCharacters(in: .whitespaces) {
-            let parts = text.split(separator: ":", omittingEmptySubsequences: false)
-            let numbers = parts.compactMap { Double($0) }.filter { $0 >= 0 && $0.isFinite }
-            if (1...3).contains(parts.count), numbers.count == parts.count {
-                return numbers.reduce(0) { $0 * 60 + $1 }
-            }
-        }
+        if let text = value.string, let seconds = parseTime(text[...]) { return seconds }
         throw ToolError("\(name) must be seconds, such as \"75\", or a time, such as \"00:01:15\".")
     }
 
+    private static func parseTime(_ text: Substring) -> TimeInterval? {
+        let trimmed = text.first?.isWhitespace == true || text.last?.isWhitespace == true
+            ? text.trimmingCharacters(in: .whitespaces)[...] : text
+        var seconds = 0.0
+        for field in trimmed.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false) {
+            guard let value = Double(field), value >= 0 else { return nil }
+            seconds = seconds * 60 + value
+        }
+        return seconds.isFinite ? seconds : nil
+    }
+
     static func timecode(atStartOf line: String) -> TimeInterval? {
-        guard line.hasPrefix("["), let close = line.firstIndex(of: "]") else { return nil }
-        let inside = String(line[line.index(after: line.startIndex)..<close])
-        // "[uk]" after the timecode is a language tag.
-        guard inside.contains(":") else { return nil }
-        return try? seconds(.string(inside), name: "")
+        guard line.first == "[", let close = line.firstIndex(of: "]") else { return nil }
+        let inside = line[line.index(after: line.startIndex)..<close]
+        return inside.contains(":") ? parseTime(inside) : nil
     }
 
     static func date(_ value: JSON?, name: String, endOfDay: Bool, now: Date = Date()) throws -> Date? {
@@ -617,7 +591,7 @@ struct MeetingTools {
         return min(Int(number), maximum)
     }
 
-    static func iso(_ date: Date) -> String { ISO8601DateFormatter().string(from: date) }
+    static func iso(_ date: Date) -> String { date.ISO8601Format() }
 
     private static func rounded(_ value: TimeInterval) -> Double { (value * 100).rounded() / 100 }
 

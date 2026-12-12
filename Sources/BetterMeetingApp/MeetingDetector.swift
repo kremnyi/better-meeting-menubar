@@ -3,26 +3,26 @@ import CoreAudio
 import Foundation
 import UserNotifications
 
+extension UNNotificationCategory {
+    static func recordingAction(_ category: String, action: String, title: String) -> UNNotificationCategory {
+        UNNotificationCategory(identifier: category, actions: [
+            UNNotificationAction(identifier: action, title: title, options: [.foreground, .authenticationRequired])
+        ], intentIdentifiers: [])
+    }
+}
+
 enum MicrophoneMeeting {
     static let categoryID = "microphone-meeting"
     static let startActionID = "start-microphone-recording"
-    static let requestID = "microphone-meeting"
+    static let requestID = categoryID
 
-    static var category: UNNotificationCategory {
-        UNNotificationCategory(identifier: categoryID, actions: [
-            UNNotificationAction(identifier: startActionID, title: "Start recording", options: [.foreground, .authenticationRequired])
-        ], intentIdentifiers: [])
-    }
+    static let category = UNNotificationCategory.recordingAction(categoryID, action: startActionID, title: "Start recording")
 
     /// Names the app when Core Audio says which one holds the microphone.
     static func request(app: String?) -> UNNotificationRequest {
-        let content = UNMutableNotificationContent()
-        content.title = "A call seems to be running"
-        content.body = app.map { "\($0) is using the microphone. Record the call?" }
+        let message = app.map { "\($0) is using the microphone. Record the call?" }
             ?? "Another app has been using the microphone. Record it?"
-        content.categoryIdentifier = categoryID
-        content.sound = .default
-        return UNNotificationRequest(identifier: requestID, content: content, trigger: nil)
+        return MeetingNotifications.request(requestID, title: "A call seems to be running", message: message, category: categoryID)
     }
 }
 
@@ -34,21 +34,13 @@ enum CallEnded {
 
     static func requestID(_ recording: UUID) -> String { "call-ended-" + recording.uuidString }
 
-    static var category: UNNotificationCategory {
-        UNNotificationCategory(identifier: categoryID, actions: [
-            UNNotificationAction(identifier: stopActionID, title: "Stop recording", options: [.foreground, .authenticationRequired])
-        ], intentIdentifiers: [])
-    }
+    static let category = UNNotificationCategory.recordingAction(categoryID, action: stopActionID, title: "Stop recording")
 
     static func request(recording: UUID, app: String?) -> UNNotificationRequest {
-        let content = UNMutableNotificationContent()
-        content.title = "The call seems to have ended"
-        content.body = app.map { "\($0) stopped using the microphone. Stop recording?" }
+        let message = app.map { "\($0) stopped using the microphone. Stop recording?" }
             ?? "Other apps stopped using the microphone. Stop recording?"
-        content.categoryIdentifier = categoryID
-        content.userInfo = [recordingKey: recording.uuidString]
-        content.sound = .default
-        return UNNotificationRequest(identifier: requestID(recording), content: content, trigger: nil)
+        return MeetingNotifications.request(requestID(recording), title: "The call seems to have ended", message: message,
+                                            category: categoryID, info: [recordingKey: recording.uuidString])
     }
 
     static func recording(in request: UNNotificationRequest) -> UUID? {
@@ -110,10 +102,6 @@ protocol MicrophoneUse: AnyObject {
     func apps() -> [String]
 }
 
-extension MicrophoneUse {
-    func apps() -> [String] { [] }
-}
-
 /// Apps that hold the microphone, by the bundle ID of the process that holds it.
 enum CallApps {
     /// These hold the microphone only for calls, so they are offered sooner. Messengers (Telegram, WhatsApp, Slack) also
@@ -143,7 +131,7 @@ enum CallApps {
     static func name(of app: String) -> String {
         if let match = names.first(where: { app.hasPrefix($0.prefix) }) { return match.name }
         // A helper such as `com.example.App.helper` belongs to the app its ID starts with.
-        var parts = app.split(separator: ".").map(String.init)
+        var parts = app.split(separator: ".")
         while parts.count >= 2 {
             if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: parts.joined(separator: ".")) {
                 return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
@@ -156,68 +144,57 @@ enum CallApps {
     /// The app to name in an offer: a call app first, else the only other app on the microphone.
     static func offered(_ apps: [String]) -> String? {
         if let call = apps.first(where: isCall) { return name(of: call) }
-        let names = Set(apps.map(name(of:)))
-        return names.count == 1 ? names.first : nil
+        guard let first = apps.first else { return nil }
+        let firstName = name(of: first)
+        return apps.dropFirst().allSatisfy { $0 == first || name(of: $0) == firstName } ? firstName : nil
     }
 }
 
 /// Core Audio says only whether a device is recording somewhere, so this needs no microphone access.
 @MainActor
 final class SystemMicrophoneUse: MicrophoneUse {
-    private var device = AudioObjectID(kAudioObjectUnknown)
-    private var deviceListener: AudioObjectPropertyListenerBlock?
-    private var defaultDeviceListener: AudioObjectPropertyListenerBlock?
+    private var watched: (device: AudioObjectID, cancel: () -> Void)?
+    private var stopFollowing: (() -> Void)?
     private var report: ((Bool) -> Void)?
 
     func start(_ onChange: @escaping (Bool) -> Void) {
         guard report == nil else { return }
         report = onChange
-        // Registered on the main queue, so the block already runs on the main actor.
-        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            MainActor.assumeIsolated { self?.followDefaultDevice() }
+        stopFollowing = listen(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice) { [weak self] in
+            self?.followDefaultDevice()
         }
-        defaultDeviceListener = listener
-        var address = Self.address(kAudioHardwarePropertyDefaultInputDevice)
-        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, listener)
         followDefaultDevice()
     }
 
     func stop() {
-        leaveDevice()
-        if let defaultDeviceListener {
-            var address = Self.address(kAudioHardwarePropertyDefaultInputDevice)
-            AudioObjectRemovePropertyListenerBlock(
-                AudioObjectID(kAudioObjectSystemObject), &address, .main, defaultDeviceListener
-            )
-        }
-        defaultDeviceListener = nil
+        watched.take()?.cancel()
+        stopFollowing.take()?()
         report = nil
     }
 
     private func followDefaultDevice() {
-        guard report != nil else { return }
-        leaveDevice()
-        device = Self.defaultInputDevice()
-        guard device != AudioObjectID(kAudioObjectUnknown) else { return report?(false) ?? () }
-        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            MainActor.assumeIsolated { self?.publish() }
+        guard let report else { return }
+        let device = Self.defaultInputDevice()
+        if watched?.device != device {
+            watched.take()?.cancel()
+            guard device != AudioObjectID(kAudioObjectUnknown) else { return report(false) }
+            let cancel = listen(device, kAudioDevicePropertyDeviceIsRunningSomewhere) { [weak self] in
+                guard self?.watched?.device == device else { return }
+                self?.report?(Self.isRecording(device))
+            }
+            if let cancel { watched = (device, cancel) }
         }
-        deviceListener = listener
-        var address = Self.address(kAudioDevicePropertyDeviceIsRunningSomewhere)
-        AudioObjectAddPropertyListenerBlock(device, &address, .main, listener)
-        publish()
+        report(Self.isRecording(device))
     }
 
-    private func leaveDevice() {
-        guard let deviceListener, device != AudioObjectID(kAudioObjectUnknown) else { return }
-        var address = Self.address(kAudioDevicePropertyDeviceIsRunningSomewhere)
-        AudioObjectRemovePropertyListenerBlock(device, &address, .main, deviceListener)
-        self.deviceListener = nil
-        device = AudioObjectID(kAudioObjectUnknown)
-    }
-
-    private func publish() {
-        report?(Self.isRecording(device))
+    private func listen(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
+                        onChange: @escaping @MainActor () -> Void) -> (() -> Void)? {
+        var address = Self.address(selector)
+        let listener: AudioObjectPropertyListenerBlock = { _, _ in
+            MainActor.assumeIsolated { onChange() }
+        }
+        guard AudioObjectAddPropertyListenerBlock(object, &address, .main, listener) == noErr else { return nil }
+        return { AudioObjectRemovePropertyListenerBlock(object, &address, .main, listener) }
     }
 
     func apps() -> [String] {
@@ -229,15 +206,10 @@ final class SystemMicrophoneUse: MicrophoneUse {
         guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &processes) == noErr else { return [] }
         let own = ProcessInfo.processInfo.processIdentifier
         return processes.compactMap { process in
-            var running = UInt32(0)
-            var runningSize = UInt32(MemoryLayout<UInt32>.size)
-            var runningAddress = Self.address(kAudioProcessPropertyIsRunningInput)
-            guard AudioObjectGetPropertyData(process, &runningAddress, 0, nil, &runningSize, &running) == noErr,
-                  running != 0 else { return nil }
-            var pid = pid_t(0)
-            var pidSize = UInt32(MemoryLayout<pid_t>.size)
-            var pidAddress = Self.address(kAudioProcessPropertyPID)
-            guard AudioObjectGetPropertyData(process, &pidAddress, 0, nil, &pidSize, &pid) == noErr, pid != own else { return nil }
+            guard let running = Self.property(kAudioProcessPropertyIsRunningInput, of: process), running != 0,
+                  let id = Self.property(kAudioProcessPropertyPID, of: process) else { return nil }
+            let pid = pid_t(bitPattern: id)
+            guard pid != own else { return nil }
             var bundle: Unmanaged<CFString>?
             var bundleSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
             var bundleAddress = Self.address(kAudioProcessPropertyBundleID)
@@ -257,22 +229,20 @@ final class SystemMicrophoneUse: MicrophoneUse {
         )
     }
 
+    private static func property(_ selector: AudioObjectPropertySelector, of object: AudioObjectID) -> UInt32? {
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var address = address(selector)
+        return AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr ? value : nil
+    }
+
     static func defaultInputDevice() -> AudioObjectID {
-        var device = AudioObjectID(kAudioObjectUnknown)
-        var size = UInt32(MemoryLayout<AudioObjectID>.size)
-        var address = address(kAudioHardwarePropertyDefaultInputDevice)
-        let status = AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device
-        )
-        return status == noErr ? device : AudioObjectID(kAudioObjectUnknown)
+        property(kAudioHardwarePropertyDefaultInputDevice, of: AudioObjectID(kAudioObjectSystemObject))
+            ?? AudioObjectID(kAudioObjectUnknown)
     }
 
     static func isRecording(_ device: AudioObjectID) -> Bool {
-        var running = UInt32(0)
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        var address = address(kAudioDevicePropertyDeviceIsRunningSomewhere)
-        let status = AudioObjectGetPropertyData(device, &address, 0, nil, &size, &running)
-        return status == noErr && running != 0
+        (property(kAudioDevicePropertyDeviceIsRunningSomewhere, of: device) ?? 0) != 0
     }
 }
 
@@ -371,14 +341,12 @@ final class MeetingDetector {
     }
 
     func recordingEnded() {
-        endWatch?.cancel()
-        endWatch = nil
+        endWatch.take()?.cancel()
         withdrawEndOffer()
     }
 
     private func withdrawEndOffer() {
-        if let endOfferID { remove(endOfferID) }
-        endOfferID = nil
+        if let id = endOfferID.take() { remove(id) }
     }
 
     private func suggest() async {
@@ -389,8 +357,7 @@ final class MeetingDetector {
 
     private func withdraw(stopping: Bool) {
         if stopping { recordingEnded() }
-        waiting?.cancel()
-        waiting = nil
+        waiting.take()?.cancel()
         if suggested { remove(MicrophoneMeeting.requestID) }
         suggested = false
         if stopping { source.stop() }

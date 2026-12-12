@@ -359,8 +359,7 @@ enum SwiftSource {
             for k in from..<min(to, chars.count) where chars[k] != "\n" { chars[k] = " " }
         }
         func at(_ k: Int, _ s: String) -> Bool {
-            let pattern = Array(s)
-            return k + pattern.count <= chars.count && Array(chars[k..<k + pattern.count]) == pattern
+            k < chars.count && chars[k] == s.first && chars[k...].starts(with: s)
         }
         /// Returns the index after a string literal that starts at `start` (at its first `#` or quote).
         func skipString(_ start: Int) -> Int {
@@ -370,16 +369,18 @@ enum SwiftSource {
             let pounds = String(repeating: "#", count: hashes)
             let multiline = at(k, "\"\"\"")
             let quote = multiline ? "\"\"\"" : "\""
+            let escape = "\\" + pounds
+            let closing = quote + pounds
             k += quote.count
             while k < chars.count {
-                if at(k, "\\" + pounds) {
+                if at(k, escape) {
                     let next = k + 1 + hashes
                     if next < chars.count, chars[next] == "(" {
-                        k = skipCode(next + 1, until: ")")
+                        k = skipCode(next + 1)
                     } else {
                         k = next + 1
                     }
-                } else if at(k, quote + pounds) {
+                } else if at(k, closing) {
                     return k + quote.count + hashes
                 } else if !multiline, chars[k] == "\n" {
                     return k
@@ -390,7 +391,7 @@ enum SwiftSource {
             return k
         }
         /// Skips code inside an interpolation up to its closing parenthesis, and returns the index after it.
-        func skipCode(_ start: Int, until closing: Character) -> Int {
+        func skipCode(_ start: Int) -> Int {
             var k = start
             var depth = 0
             while k < chars.count {
@@ -409,12 +410,12 @@ enum SwiftSource {
             return k
         }
         while i < chars.count {
-            if at(i, "//") {
+            if chars[i] == "/", at(i, "//") {
                 var end = i
                 while end < chars.count, chars[end] != "\n" { end += 1 }
                 clear(i, end)
                 i = end
-            } else if at(i, "/*") {
+            } else if chars[i] == "/", at(i, "/*") {
                 var depth = 0
                 var end = i
                 while end < chars.count {

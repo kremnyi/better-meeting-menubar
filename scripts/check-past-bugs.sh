@@ -22,9 +22,9 @@ for patch in "${patches[@]}"; do
     fi
     git apply "$patch"
     trap 'git apply -R "$patch"' EXIT
+    output=$(swift test --filter "$expected" 2>&1)
     IFS='|' read -ra tests <<< "$expected"
     for test in "${tests[@]}"; do
-        output=$(swift test --filter "$test" 2>&1)
         # An assertion in the named test must fail; a build error or a crash proves nothing.
         if grep -Eq "error: -\[BetterMeetingTests\.([A-Za-z]+ )?[A-Za-z ]*$test[A-Za-z ]*\] : " <<< "$output"; then
             echo "ok   $test catches $(basename "$patch")"

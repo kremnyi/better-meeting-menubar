@@ -1,5 +1,12 @@
 import SwiftUI
 
+extension AppUpdater {
+    var waitingMessage: String? {
+        if installationWaiting { return "The update will install when this meeting finishes." }
+        return isBusy() ? "Finish recording or processing before updating." : nil
+    }
+}
+
 struct UpdateOptionsView: View {
     @ObservedObject var updates: AppUpdater
     var version: String?
@@ -32,11 +39,7 @@ struct UpdateOptionsView: View {
             if let error = updates.errorMessage {
                 ErrorPanel(message: error)
             }
-            if updates.installationWaiting {
-                Text("The update will install when this meeting finishes.").wrappingCaption()
-            } else if updates.isBusy() {
-                Text("Finish recording or processing before updating.").wrappingCaption()
-            }
+            if let message = updates.waitingMessage { Text(message).wrappingCaption() }
 
             HStack {
                 Text(version.map { "Better Meeting · Installed \($0)" } ?? "Better Meeting · Development build")

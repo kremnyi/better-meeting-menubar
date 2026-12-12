@@ -2,51 +2,50 @@ import ServiceManagement
 import SwiftUI
 
 struct CaptureOptionsView: View {
-    enum Page {
-        case options, meetings, advanced, aiApps, appSettings, about
-    }
+    enum Page: String, Identifiable {
+        case options = "Options"
+        case meetings = "Meetings"
+        case advanced = "Advanced transcription"
+        case aiApps = "AI apps"
+        case appSettings = "App & updates"
+        case about = "About"
 
-    /// Cached and read off the main thread: each read is a slow login-items round trip and the view redraws often.
-    private(set) static var knownLaunchAtLoginStatus: SMAppService.Status?
-
-    static func refreshLaunchAtLoginStatusInBackground(updating state: Binding<SMAppService.Status?>? = nil) {
-        Task.detached(priority: .utility) {
-            let status = SMAppService.mainApp.status
-            await MainActor.run {
-                knownLaunchAtLoginStatus = status
-                state?.wrappedValue = status
-            }
-        }
+        var id: Self { self }
     }
 
     @EnvironmentObject private var model: AppModel
     @State var page: Page = .options
-    @State var launchAtLoginStatus: SMAppService.Status? = Self.knownLaunchAtLoginStatus
+    @State var launchAtLoginStatus: SMAppService.Status?
     @State var launchAtLoginError: String?
+    @State private var loginRefresh = 0
     var version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if page != .options {
+                let parent: Page = page == .about ? .appSettings : .options
+                OptionsPageHeader(title: page.rawValue, backTo: parent.rawValue) { page = parent }
+            }
             switch page {
             case .meetings:
-                OptionsPageHeader(title: "Meetings") { page = .options }
                 MeetingOptionsView(calendar: model.calendar, detectsMeetings: $model.detectsMeetings)
             case .advanced:
-                OptionsPageHeader(title: "Advanced transcription") { page = .options }
                 AdvancedTranscriptionView(
                     settings: $model.speechSettings, languages: $model.transcriptionLanguages, hints: $model.transcriptionHints,
                     modelSelectionDisabled: model.modelTransferInProgress
                 )
                 .disabled(model.processing.isProcessing)
             case .aiApps:
-                OptionsPageHeader(title: "AI apps") { page = .options }
                 AIAppsOptionsView(allowed: $model.allowsAIApps, defaults: model.defaults)
             case .about:
-                OptionsPageHeader(title: "About", backTo: "App & updates") { page = .appSettings }
                 AboutView(version: version)
             case .appSettings:
-                OptionsPageHeader(title: "App & updates") { page = .options }
-                appSettings
+                appSettings.task(id: loginRefresh) {
+                    // Login Items makes a slow round trip. Only this page needs its status.
+                    guard launchAtLoginStatus == nil else { return }
+                    let status = await Task.detached(priority: .utility) { SMAppService.mainApp.status }.value
+                    if !Task.isCancelled { launchAtLoginStatus = status }
+                }
             case .options:
                 basicOptions
                 if let notice = model.settingsLockNotice {
@@ -54,22 +53,14 @@ struct CaptureOptionsView: View {
                 }
                 Divider()
                 VStack(alignment: .leading, spacing: 2) {
-                    OptionsNavigationRow(title: "Meetings", systemImage: "calendar.badge.clock",
-                                         help: "Calendars, and when to suggest a recording") {
-                        page = .meetings
-                    }
-                    OptionsNavigationRow(title: "Advanced transcription", systemImage: "waveform",
-                                         help: "Engine, languages, speaker labels, model, vocabulary, decoding, and downloaded models") {
-                        page = .advanced
-                    }
-                    OptionsNavigationRow(title: "AI apps", systemImage: "sparkles",
-                                         help: "Let Claude and Codex search and read your meetings through MCP") {
-                        page = .aiApps
-                    }
-                    OptionsNavigationRow(title: "App & updates", systemImage: "gearshape",
-                                         help: "Launch at login, menu bar recording time, updates, and the installed version") {
-                        page = .appSettings
-                    }
+                    navigationRow(.meetings, systemImage: "calendar.badge.clock",
+                                  help: "Calendars, and when to suggest a recording")
+                    navigationRow(.advanced, systemImage: "waveform",
+                                  help: "Engine, languages, speaker labels, model, vocabulary, decoding, and downloaded models")
+                    navigationRow(.aiApps, systemImage: "sparkles",
+                                  help: "Let Claude and Codex search and read your meetings through MCP")
+                    navigationRow(.appSettings, systemImage: "gearshape",
+                                  help: "Launch at login, menu bar recording time, updates, and the installed version")
                 }
                 // Hover highlights extend past the content edge while titles stay aligned with the rows above.
                 .padding(.horizontal, -6)
@@ -83,8 +74,9 @@ struct CaptureOptionsView: View {
         .onChange(of: model.speechSettings.model) { model.speechModelChanged() }
         .onChange(of: model.speechSettings.engine) { model.speechModelChanged() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            Self.refreshLaunchAtLoginStatusInBackground(updating: $launchAtLoginStatus)
+            launchAtLoginStatus = nil
             launchAtLoginError = nil
+            loginRefresh += 1
         }
     }
 
@@ -129,18 +121,43 @@ struct CaptureOptionsView: View {
                 UpdateOptionsView(updates: model.updates, version: version)
             }
             Divider()
-            OptionsNavigationRow(title: "About Better Meeting", systemImage: "info.circle",
-                                 help: "Version, author, links, and license") {
-                page = .about
-            }
-            .padding(.horizontal, -6)
+            navigationRow(.about, systemImage: "info.circle", help: "Version, author, links, and license")
+                .padding(.horizontal, -6)
         }
         .toggleStyle(.checkbox)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var videoQualityLabel: String {
-        model.captureResolution.label + " · \(model.captureQuality.rawValue) fps"
+    private func deviceRow<ID: Hashable>(
+        _ title: LocalizedStringKey, selection: Binding<ID>, devices: [(id: ID, name: String)],
+        fallback: (id: ID, title: LocalizedStringKey), unavailable: LocalizedStringKey, help: LocalizedStringKey
+    ) -> some View {
+        GridRow {
+            Text(title)
+            Picker(title, selection: selection) {
+                Text(fallback.title).tag(fallback.id)
+                ForEach(devices, id: \.id) { device in
+                    Text(device.name).tag(device.id)
+                }
+                if selection.wrappedValue != fallback.id && !devices.contains(where: { $0.id == selection.wrappedValue }) {
+                    Text(unavailable).tag(selection.wrappedValue)
+                }
+            }
+            .gridPicker(title, disabled: model.isCapturing)
+            .help(help)
+        }
+    }
+
+    private func videoPicker<Value: CaseIterable & Hashable>(
+        _ title: LocalizedStringKey, selection: Binding<Value>, label: @escaping (Value) -> String
+    ) -> some View where Value.AllCases: RandomAccessCollection {
+        Section(title) {
+            Picker(title, selection: selection) {
+                ForEach(Value.allCases, id: \.self) { Text(label($0)).tag($0) }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        }
     }
 
     private var basicOptions: some View {
@@ -148,55 +165,16 @@ struct CaptureOptionsView: View {
             GridRow {
                 Text("Recording").font(.headline).gridCellColumns(2)
             }
+            deviceRow("Display", selection: $model.selectedDisplayID, devices: model.displays,
+                      fallback: (0, "Main display"), unavailable: "Unavailable display", help: "The entire selected display is recorded")
+            deviceRow("Microphone", selection: $model.selectedMicrophoneID, devices: model.microphones,
+                      fallback: ("", "System default"), unavailable: "Unavailable microphone", help: "Recorded along with system audio")
             GridRow {
-                Text("Display")
-                Picker("Display", selection: $model.selectedDisplayID) {
-                    Text("Main display").tag(UInt32(0))
-                    ForEach(model.displays, id: \.id) { display in
-                        Text(display.name).tag(display.id)
-                    }
-                    if model.selectedDisplayID != 0 && !model.displays.contains(where: { $0.id == model.selectedDisplayID }) {
-                        Text("Unavailable display").tag(model.selectedDisplayID)
-                    }
-                }
-                .gridPicker("Display", disabled: model.isCapturing)
-                .help("The entire selected display is recorded")
-            }
-            GridRow {
-                Text("Microphone")
-                Picker("Microphone", selection: $model.selectedMicrophoneID) {
-                    Text("System default").tag("")
-                    ForEach(model.microphones, id: \.id) { microphone in
-                        Text(microphone.name).tag(microphone.id)
-                    }
-                    if !model.selectedMicrophoneID.isEmpty && !model.microphones.contains(where: { $0.id == model.selectedMicrophoneID }) {
-                        Text("Unavailable microphone").tag(model.selectedMicrophoneID)
-                    }
-                }
-                .gridPicker("Microphone", disabled: model.isCapturing)
-                .help("Recorded along with system audio")
-            }
-            GridRow {
+                let videoQualityLabel = model.captureResolution.label + " · \(model.captureQuality.rawValue) fps"
                 Text("Video")
                 Menu(videoQualityLabel) {
-                    Section("Resolution") {
-                        Picker("Resolution", selection: $model.captureResolution) {
-                            ForEach(CaptureResolution.allCases, id: \.self) { resolution in
-                                Text(resolution.label).tag(resolution)
-                            }
-                        }
-                        .pickerStyle(.inline)
-                        .labelsHidden()
-                    }
-                    Section("Frame rate") {
-                        Picker("Frame rate", selection: $model.captureQuality) {
-                            ForEach(CaptureQuality.allCases, id: \.self) { quality in
-                                Text(quality.label).tag(quality)
-                            }
-                        }
-                        .pickerStyle(.inline)
-                        .labelsHidden()
-                    }
+                    videoPicker("Resolution", selection: $model.captureResolution, label: \.label)
+                    videoPicker("Frame rate", selection: $model.captureQuality, label: \.label)
                 }
                 .lineLimit(1)
                 .frame(minWidth: 0, maxWidth: .infinity)
@@ -248,8 +226,7 @@ struct CaptureOptionsView: View {
         } catch {
             launchAtLoginError = error.localizedDescription
         }
-        Self.knownLaunchAtLoginStatus = service.status
-        launchAtLoginStatus = Self.knownLaunchAtLoginStatus
+        launchAtLoginStatus = service.status
     }
 
     private var destinationButton: some View {
@@ -281,24 +258,6 @@ struct TranscriptionLanguagePicker: View {
 
     private static let commonCodes = ["uk", "ru", "en", "de", "fr", "es", "pt"]
 
-    private var selectedLanguages: [TranscriptionLanguage] {
-        languages.compactMap(TranscriptionLanguage.init(rawValue:))
-    }
-
-    private var commonLanguages: [TranscriptionLanguage] {
-        Self.commonCodes.compactMap(TranscriptionLanguage.init(rawValue:))
-            .filter { !languages.contains($0.rawValue) }
-    }
-
-    private var remainingLanguages: [TranscriptionLanguage] {
-        let excluded = Set(languages + Self.commonCodes)
-        return TranscriptionLanguage.allCases.filter { !excluded.contains($0.rawValue) }
-    }
-
-    private var results: [TranscriptionLanguage] {
-        Self.orderedLanguages(query: query, selected: languages)
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Spoken languages")
@@ -309,23 +268,22 @@ struct TranscriptionLanguagePicker: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        if !selectedLanguages.isEmpty {
-                            sectionHeader("Selected")
-                            ForEach(selectedLanguages, id: \.rawValue) { languageRow($0) }
-                        }
-                        if !commonLanguages.isEmpty {
-                            sectionHeader("Common")
-                            ForEach(commonLanguages, id: \.rawValue) { languageRow($0) }
-                        }
-                        sectionHeader("All languages")
-                        ForEach(remainingLanguages, id: \.rawValue) { languageRow($0) }
-                    } else if !results.isEmpty {
-                        sectionHeader("Results")
-                        ForEach(results, id: \.rawValue) { languageRow($0) }
+                        let excluded = Set(languages + Self.commonCodes)
+                        let selected = languages.compactMap(TranscriptionLanguage.init(rawValue:))
+                        let common = Self.commonCodes.compactMap(TranscriptionLanguage.init(rawValue:))
+                            .filter { !languages.contains($0.rawValue) }
+                        if !selected.isEmpty { section("Selected", selected) }
+                        if !common.isEmpty { section("Common", common) }
+                        section("All languages", TranscriptionLanguage.allCases.filter { !excluded.contains($0.rawValue) })
                     } else {
-                        Text("No matching languages")
-                            .foregroundStyle(.secondary)
-                            .padding(.vertical, 12)
+                        let results = Self.orderedLanguages(query: query, selected: languages)
+                        if results.isEmpty {
+                            Text("No matching languages")
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 12)
+                        } else {
+                            section("Results", results)
+                        }
                     }
                 }
                 .padding(.horizontal, 10)
@@ -337,22 +295,22 @@ struct TranscriptionLanguagePicker: View {
         .frame(width: 300, height: 360)
     }
 
-    private func sectionHeader(_ title: String) -> some View {
+    @ViewBuilder
+    private func section(_ title: String, _ choices: [TranscriptionLanguage]) -> some View {
         Text(title)
             .font(.caption.weight(.semibold))
             .foregroundStyle(.secondary)
             .padding(.top, 8)
             .padding(.bottom, 4)
-    }
-
-    private func languageRow(_ language: TranscriptionLanguage) -> some View {
-        Toggle(language.label, isOn: Binding(
-            get: { languages.contains(language.rawValue) },
-            set: { _ in languages = Self.toggled(language.rawValue, in: languages) }
-        ))
-        .toggleStyle(.checkbox)
-        .disabled(languages.contains(language.rawValue) && languages.count == 1)
-        .padding(.vertical, 5)
+        ForEach(choices, id: \.rawValue) { language in
+            Toggle(language.label, isOn: Binding(
+                get: { languages.contains(language.rawValue) },
+                set: { _ in languages = Self.toggled(language.rawValue, in: languages) }
+            ))
+            .toggleStyle(.checkbox)
+            .disabled(languages.contains(language.rawValue) && languages.count == 1)
+            .padding(.vertical, 5)
+        }
     }
 
     static func toggled(_ rawValue: String, in languages: [String]) -> [String] {
@@ -373,12 +331,8 @@ struct TranscriptionLanguagePicker: View {
             language.label.localizedStandardContains(trimmed)
                 || language.rawValue.localizedStandardContains(trimmed)
         }
-        return matches.sorted {
-            let leftSelected = selectedSet.contains($0.rawValue)
-            let rightSelected = selectedSet.contains($1.rawValue)
-            if leftSelected != rightSelected { return leftSelected }
-            return $0.label.localizedStandardCompare($1.label) == .orderedAscending
-        }
+        // allCases is already sorted by the localized label.
+        return matches.filter { selectedSet.contains($0.rawValue) } + matches.filter { !selectedSet.contains($0.rawValue) }
     }
 }
 
@@ -392,24 +346,22 @@ struct RetranscriptionView: View {
     let start: ([String], String, SpeechSettings) -> Void
 
     var body: some View {
+        let action = meeting.needsTranscription ? "Transcribe" : "Re-transcribe"
+        let heading = action + " meeting"
         VStack(alignment: .leading, spacing: 14) {
             if advancedPresented {
-                OptionsPageHeader(title: "Advanced transcription", backTo: meeting.needsTranscription ? "Transcribe meeting" : "Re-transcribe meeting") {
-                    advancedPresented = false
-                }
+                OptionsPageHeader(title: CaptureOptionsView.Page.advanced.rawValue, backTo: heading) { advancedPresented = false }
                 AdvancedTranscriptionView(
                     settings: $settings, languages: $languages, hints: $hints, caption: "Applies to this transcription only."
                 )
             } else {
                 HStack {
-                    Text(meeting.needsTranscription ? "Transcribe meeting" : "Re-transcribe meeting").font(.headline)
+                    Text(heading).font(.headline)
                     Spacer()
-                    Button { advancedPresented = true } label: {
-                        Label("Advanced…", systemImage: "waveform")
-                    }
-                    .buttonStyle(.bordered)
-                    .accessibilityLabel("Advanced transcription")
-                    .help("Engine, languages, speaker labels, model, vocabulary, and decoding options")
+                    Button("Advanced…", systemImage: "waveform") { advancedPresented = true }
+                        .buttonStyle(.bordered)
+                        .accessibilityLabel(CaptureOptionsView.Page.advanced.rawValue)
+                        .help("Engine, languages, speaker labels, model, vocabulary, and decoding options")
                 }
                 Text(meeting.title).lineLimit(2)
                 Text(summary)
@@ -423,7 +375,7 @@ struct RetranscriptionView: View {
             HStack {
                 Spacer()
                 Button("Cancel", action: dismiss).keyboardShortcut(.cancelAction)
-                Button(meeting.needsTranscription ? "Transcribe" : "Re-transcribe") {
+                Button(action) {
                     dismiss()
                     start(languages, hints, settings)
                 }
@@ -436,9 +388,7 @@ struct RetranscriptionView: View {
     }
 
     private var summary: String {
-        let engine = settings.usesWhisperOptions
-            ? "Whisper (" + languages.compactMap { TranscriptionLanguage(rawValue: $0)?.label }.joined(separator: ", ") + ")"
-            : "Parakeet"
+        let engine = settings.usesWhisperOptions ? "Whisper (" + languageNames(languages) + ")" : "Parakeet"
         return "Uses \(engine), " + (settings.speakerLabels == true ? "with speaker labels." : "without speaker labels.")
     }
 }
@@ -463,9 +413,7 @@ struct AdvancedTranscriptionView: View {
                 GridRow {
                     Text("Engine")
                     Picker("Engine", selection: Binding(get: { settings.selectedEngine }, set: { settings.engine = $0 })) {
-                        ForEach(TranscriptionEngine.allCases, id: \.self) { engine in
-                            Text(engine.label).tag(engine)
-                        }
+                        ForEach(TranscriptionEngine.allCases, id: \.self) { Text($0.label).tag($0) }
                     }
                     .gridPicker("Engine", disabled: modelSelectionDisabled)
                 }
@@ -567,15 +515,16 @@ struct AdvancedTranscriptionView: View {
     }
 }
 
+private func languageNames(_ codes: [String]) -> String {
+    codes.compactMap { TranscriptionLanguage(rawValue: $0)?.label }.joined(separator: ", ")
+}
+
 private struct LanguagesRow: View {
     @Binding var languages: [String]
     @State private var pickerPresented = false
 
-    private var names: String {
-        languages.compactMap { TranscriptionLanguage(rawValue: $0)?.label }.joined(separator: ", ")
-    }
-
     var body: some View {
+        let names = languageNames(languages)
         GridRow {
             Text("Languages")
             Button {
@@ -632,7 +581,7 @@ private struct HelpPopover: View {
 
 private struct OptionsPageHeader: View {
     let title: String
-    var backTo = "Options"
+    let backTo: String
     let back: () -> Void
 
     var body: some View {
@@ -655,17 +604,12 @@ private struct OptionsPageHeader: View {
     }
 }
 
-private struct OptionsNavigationRow: View {
-    let title: String
-    let systemImage: String
-    let help: String
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
+private extension CaptureOptionsView {
+    func navigationRow(_ destination: Page, systemImage: String, help: String) -> some View {
+        Button { page = destination } label: {
             HStack(spacing: 8) {
                 Label {
-                    Text(title)
+                    Text(destination == .about ? "About Better Meeting" : destination.rawValue)
                 } icon: {
                     Image(systemName: systemImage)
                         .frame(width: 18)

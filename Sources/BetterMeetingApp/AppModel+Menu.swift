@@ -19,14 +19,13 @@ extension AppModel {
     }
 
     var showsRecordingOptionsAction: Bool {
-        guard let error = lastError as? RecorderError else { return false }
-        return switch error {
+        switch lastError as? RecorderError {
         case .noDisplay, .noMicrophone: true
         default: false
         }
     }
 
-    var fileSettingsLocked: Bool { isCapturing || processing.isProcessing }
+    var fileSettingsLocked: Bool { isBusy }
     var settingsLockNotice: String? {
         switch (isCapturing, processing.isProcessing) {
         case (true, true): "Recording, transcription, and file settings unlock when recording and processing finish."
@@ -73,13 +72,13 @@ extension AppModel {
 
         if !screenReady {
             return (microphone == .authorized
-                ? "Screen Recording access needed"
+                ? PrivacyPermission.screenRecording.accessNeededText
                 : "Screen Recording and microphone access needed", false)
         }
 
         return microphone == .notDetermined
             ? ("Start recording to grant microphone access", false)
-            : ("Microphone access needed", false)
+            : (PrivacyPermission.microphone.accessNeededText, false)
     }
 
     var captureAccessSettingsURL: URL? {
@@ -114,7 +113,7 @@ extension AppModel {
             restartApplication()
         } else if state == .failed, retryableMeeting != nil {
             retryFailedTranscription()
-        } else if state == .idle || state == .failed {
+        } else if !isCapturing {
             startRecording(mode: state == .failed ? recording.captureMode : .screen)
         }
     }
@@ -122,9 +121,7 @@ extension AppModel {
     func terminationReply(
         confirm: @MainActor (NSAlert) -> NSApplication.ModalResponse = { $0.runActive() }
     ) -> NSApplication.TerminateReply {
-        guard isCapturing || processing.isProcessing else {
-            return .terminateNow
-        }
+        guard isBusy else { return .terminateNow }
         quitWhenFinished = false
         let alert = NSAlert()
         if state == .preparing {

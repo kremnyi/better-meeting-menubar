@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 enum BrandAssets {
@@ -51,72 +52,22 @@ enum BrandAssets {
     }
 }
 
-struct MenuBarStatusIcon: View {
-    @Environment(\.colorScheme) private var colorScheme
-
-    let state: AppState
-    var processing = false
-    var processingFrame = 0
-    var attention = false
-    var breath: Double = 1
-
-    var body: some View {
-        Group {
-            if processing, state == .idle {
-                Image(nsImage: BrandAssets.processingMenuBarFrames[processingFrame])
-            } else if state == .failed {
-                Image(systemName: "exclamationmark.triangle.fill")
-            } else if attention, state == .idle {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(Color.attention(colorScheme))
-            } else {
-                Image(
-                    nsImage: state == .recording
-                        ? BrandAssets.recordingMenuBarIcon(for: colorScheme)
-                        : BrandAssets.menuBarIcon
-                )
-            }
-        }
-        .frame(width: 18, height: 18)
-        .opacity(state == .recording ? breath : 1)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilityLabel)
-    }
-
-    private var accessibilityLabel: String {
-        if processing, state == .idle { return "Better Meeting, processing recording" }
-        if attention, state == .idle { return "Better Meeting, needs attention" }
-        return switch state {
-        case .idle: "Better Meeting"
-        case .preparing: "Better Meeting, preparing to record"
-        case .recording: "Better Meeting, recording"
-        case .stopping: "Better Meeting, stopping recording"
-        case .failed: "Better Meeting, needs attention"
-        }
-    }
-}
-
 /// Separate object so the 10 Hz frames redraw only the label, not the whole App scene.
 @MainActor
 final class MenuBarSpinner: ObservableObject {
     @Published private(set) var frame = 0
-    private var timer: Timer?
+    private var timer: AnyCancellable?
 
     func setAnimating(_ animate: Bool) {
-        timer?.invalidate()
         timer = nil
         frame = 0
         guard animate else { return }
         let count = BrandAssets.processingMenuBarFrames.count
-        // Added to the main run loop, so the callback already runs on the main actor.
-        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
+        timer = Timer.publish(every: 0.1, on: .main, in: .common).autoconnect()
+            .sink { [weak self] _ in
                 guard let self else { return }
                 self.frame = (self.frame + 1) % count
             }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
     }
 }
 
@@ -141,13 +92,40 @@ struct MenuBarStatusLabel: View {
         return Int(elapsed / 2) % 2 == 0 ? 1 : 0.45
     }
 
+    private func icon(_ image: Image, _ label: String) -> some View {
+        image.frame(width: 18, height: 18)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(label)
+    }
+
+    @ViewBuilder private var statusIcon: some View {
+        switch state {
+        case .idle where processing:
+            icon(Image(nsImage: BrandAssets.processingMenuBarFrames[spinner.frame]), "Better Meeting, processing recording")
+        case .idle where attention:
+            icon(Image(systemName: "exclamationmark.triangle.fill"), "Better Meeting, needs attention")
+                .foregroundStyle(Color.attention(colorScheme))
+        case .failed:
+            icon(Image(systemName: "exclamationmark.triangle.fill"), "Better Meeting, needs attention")
+        case .recording:
+            let breath = Self.recordingBreath(elapsed: clock.elapsed, reduceMotion: reduceMotion)
+            icon(Image(nsImage: BrandAssets.recordingMenuBarIcon(for: colorScheme)), "Better Meeting, recording")
+                .opacity(breath)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.6), value: breath)
+        case .idle:
+            icon(Image(nsImage: BrandAssets.menuBarIcon), "Better Meeting")
+        case .preparing:
+            icon(Image(nsImage: BrandAssets.menuBarIcon), "Better Meeting, preparing to record")
+        case .stopping:
+            icon(Image(nsImage: BrandAssets.menuBarIcon), "Better Meeting, stopping recording")
+        }
+    }
+
     var body: some View {
-        let breath = Self.recordingBreath(elapsed: clock.elapsed, reduceMotion: reduceMotion)
         if state == .recording, showRecordingTime {
             let elapsed = Timecode.compact(clock.elapsed)
             HStack(spacing: 5) {
-                MenuBarStatusIcon(state: state, breath: breath)
-                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.6), value: breath)
+                statusIcon
                 Text(elapsed)
                     .monospacedDigit()
             }
@@ -169,9 +147,7 @@ struct MenuBarStatusLabel: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Better Meeting, next meeting \(event.title), \(relative)")
         } else {
-            MenuBarStatusIcon(state: state, processing: processing, processingFrame: spinner.frame,
-                              attention: attention, breath: breath)
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.6), value: breath)
+            statusIcon
         }
     }
 

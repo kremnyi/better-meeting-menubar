@@ -20,30 +20,21 @@ enum ProcessingPhase: Equatable {
     case extractingScreens
     case exportingBundle
 
-    var stepText: String {
-        switch self {
-        case .finalizingRecording: "Step 1 of 5"
-        case .preparingAudio: "Step 2 of 5"
-        case .preparingModel, .downloadingModel, .loadingModel: "Step 3 of 5"
-        case .transcribing, .labelingSpeakers: "Step 4 of 5"
-        case .writingFiles: "Step 5 of 5"
-        case .extractingScreens: "Step 1 of 2"
-        case .exportingBundle: "Step 2 of 2"
-        }
-    }
+    var stepText: String { labels.step }
+    var statusText: String { labels.status }
 
-    var statusText: String {
+    private var labels: (step: String, status: String) {
         switch self {
-        case .finalizingRecording: "Finalizing the recording…"
-        case .preparingAudio: "Preparing audio for transcription…"
-        case .preparingModel: "Checking the speech model…"
-        case .downloadingModel: "Downloading the speech model…"
-        case .loadingModel: "Loading the speech model…"
-        case .transcribing: "Transcribing…"
-        case .labelingSpeakers: "Preparing speaker labels…"
-        case .writingFiles: "Writing transcript.md…"
-        case .extractingScreens: "Extracting screenshots and screen text…"
-        case .exportingBundle: "Writing the export bundle…"
+        case .finalizingRecording: ("Step 1 of 5", "Finalizing the recording…")
+        case .preparingAudio: ("Step 2 of 5", "Preparing audio for transcription…")
+        case .preparingModel: ("Step 3 of 5", "Checking the speech model…")
+        case .downloadingModel: ("Step 3 of 5", "Downloading the speech model…")
+        case .loadingModel: ("Step 3 of 5", "Loading the speech model…")
+        case .transcribing: ("Step 4 of 5", "Transcribing…")
+        case .labelingSpeakers: ("Step 4 of 5", "Preparing speaker labels…")
+        case .writingFiles: ("Step 5 of 5", "Writing transcript.md…")
+        case .extractingScreens: ("Step 1 of 2", "Extracting screenshots and screen text…")
+        case .exportingBundle: ("Step 2 of 2", "Writing the export bundle…")
         }
     }
 }
@@ -72,9 +63,6 @@ enum AppError: LocalizedError {
     case missingRecording
 
     var errorDescription: String? {
-        switch self {
-        case .missingRecording:
-            "The active recording folder is missing. Start a new recording."
-        }
+        "The active recording folder is missing. Start a new recording."
     }
 }

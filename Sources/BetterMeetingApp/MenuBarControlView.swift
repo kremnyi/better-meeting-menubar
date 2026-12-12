@@ -6,10 +6,13 @@ struct MenuBarControlView: View {
     @EnvironmentObject private var updates: AppUpdater
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State var captureOptionsPresented = false
-    @State private var optionsPage: CaptureOptionsView.Page = .options
+    @State private var optionsPage: CaptureOptionsView.Page?
     @State private var retranscribingMeeting: MeetingHistoryItem?
     @State private var copiedTranscript = false
+
+    init(captureOptionsPresented: Bool = false) {
+        _optionsPage = State(initialValue: captureOptionsPresented ? .options : nil)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -19,11 +22,8 @@ struct MenuBarControlView: View {
             Divider()
 
             HStack(spacing: 8) {
-                Button {
-                    captureOptionsPresented.toggle()
-                } label: {
-                    Label("Options", systemImage: "slider.horizontal.3")
-                        .contentShape(Rectangle())
+                Button { optionsPage = optionsPage == nil ? .options : nil } label: {
+                    Label("Options", systemImage: "slider.horizontal.3").contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .font(.callout)
@@ -31,25 +31,18 @@ struct MenuBarControlView: View {
                 .help("Recording and app options (⌘,)")
                 .accessibilityLabel("Options")
                 // Trailing edge: below the footer a tall page runs off screen and AppKit flips the popover to the top.
-                .popover(isPresented: $captureOptionsPresented, arrowEdge: .trailing) {
-                    CaptureOptionsView(page: optionsPage)
-                }
-                .onChange(of: captureOptionsPresented) { _, presented in
-                    if !presented {
-                        optionsPage = .options
-                    }
+                .popover(item: $optionsPage, arrowEdge: .trailing) { page in
+                    CaptureOptionsView(page: page)
                 }
 
-                updateStatus
+                updateStatus.buttonStyle(.plain).font(.caption)
 
                 Spacer()
 
-                Button("Quit") {
-                    NSApp.terminate(nil)
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut("q")
-                .help("Quit Better Meeting (⌘Q)")
+                Button("Quit") { NSApp.terminate(nil) }
+                    .buttonStyle(.plain)
+                    .keyboardShortcut("q")
+                    .help("Quit Better Meeting (⌘Q)")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -69,7 +62,6 @@ struct MenuBarControlView: View {
         .onAppear {
             model.refreshHistory()
             model.refreshCaptureAccess()
-            CaptureOptionsView.refreshLaunchAtLoginStatusInBackground()
         }
         .onChange(of: model.completionMessage) { copiedTranscript = false }
         .onDisappear {
@@ -90,33 +82,17 @@ struct MenuBarControlView: View {
                     .accessibilityHidden(true)
                 Text(updates.status.message)
             }
-            .font(.caption)
             .foregroundStyle(.secondary)
         case .available, .downloaded, .ready:
+            let enabled = updates.canPerformAction
             Button(updates.actionTitle, action: updates.performAction)
-            .buttonStyle(.plain)
-            .font(.caption)
-            .foregroundStyle(updates.canPerformAction ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
-            .disabled(!updates.canPerformAction)
-            .help(updates.installationWaiting
-                ? "The update will install when this meeting finishes."
-                : updates.isBusy()
-                    ? "Finish recording or processing before updating."
-                    : "Download and install the update, then relaunch Better Meeting")
+                .foregroundStyle(enabled ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                .disabled(!enabled)
+                .help(updates.waitingMessage ?? "Download and install the update, then relaunch Better Meeting")
         case .failed:
-            Button {
-                optionsPage = .appSettings
-                captureOptionsPresented = true
-            } label: {
-                Label {
-                    Text("Update failed")
-                } icon: {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(Color.attention(colorScheme))
-                }
+            Button { optionsPage = .appSettings } label: {
+                Label { Text("Update failed") } icon: { warningIcon }
             }
-            .buttonStyle(.plain)
-            .font(.caption)
             .help("Update failed. Open update settings for details.")
             .accessibilityLabel("Update failed. View details")
         default:
@@ -127,14 +103,10 @@ struct MenuBarControlView: View {
     @ViewBuilder
     private var content: some View {
         switch model.state {
-        case .idle:
-            idleContent
-        case .preparing, .stopping:
-            preparingContent
-        case .recording:
-            recordingContent
-        case .failed:
-            failedContent
+        case .idle: idleContent
+        case .preparing, .stopping: preparingContent
+        case .recording: recordingContent
+        case .failed: failedContent
         }
     }
 
@@ -169,7 +141,6 @@ struct MenuBarControlView: View {
 
         UpcomingMeetingView(calendar: model.calendar) {
             optionsPage = .meetings
-            captureOptionsPresented = true
         } record: { event in
             model.startRecording(calendarEvent: event)
         }
@@ -224,16 +195,20 @@ struct MenuBarControlView: View {
                         .foregroundStyle(.secondary)
                 }
                 if let folder = model.completedFolder {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 12) { completionActions(folder) }
-                        VStack(alignment: .leading, spacing: 4) { completionActions(folder) }
-                    }
-                    .buttonStyle(.link)
-                    .controlSize(.small)
+                    actionLayout(completionActions(folder), horizontal: 12, vertical: 4)
+                        .buttonStyle(.link)
+                        .controlSize(.small)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+        }
+    }
+
+    private func actionLayout(_ actions: some View, horizontal: CGFloat, vertical: CGFloat) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: horizontal) { actions }
+            VStack(alignment: .leading, spacing: vertical) { actions }
         }
     }
 
@@ -261,11 +236,7 @@ struct MenuBarControlView: View {
             VStack(alignment: .leading, spacing: 6) {
                 if let error = model.modelSetupError {
                     Text("Speech model unavailable. You can still record.")
-                    Text(error)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Text(error).wrappingCaption().textSelection(.enabled)
                     Button("Retry setup", action: model.prepareSpeechModel)
                 } else {
                     Text(model.modelSetupStatus)
@@ -313,12 +284,7 @@ struct MenuBarControlView: View {
                     .opacity(model.recording.audioWarning ? 0 : 1)
                     .accessibilityHidden(model.recording.audioWarning)
                 VStack(alignment: .leading, spacing: 2) {
-                    Label {
-                        Text(model.recording.audioWarningTitle).fontWeight(.medium)
-                    } icon: {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(Color.attention(colorScheme))
-                    }
+                    Label { Text(model.recording.audioWarningTitle).fontWeight(.medium) } icon: { warningIcon }
                     Text(model.recording.audioWarningDetail)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -344,11 +310,14 @@ struct MenuBarControlView: View {
 
             if model.processing.isProcessing {
                 Text("Transcribing \(model.processing.title.isEmpty ? "the previous meeting" : model.processing.title) in the background…")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .wrappingCaption()
             }
         }
+    }
+
+    private var warningIcon: some View {
+        Image(systemName: "exclamationmark.triangle.fill")
+            .foregroundStyle(Color.attention(colorScheme))
     }
 
     @ViewBuilder
@@ -358,56 +327,58 @@ struct MenuBarControlView: View {
                 Label("Low recording disk space", systemImage: "externaldrive.badge.exclamationmark")
                     .font(.callout.weight(.medium))
                     .foregroundStyle(Color.attention(colorScheme))
-                Text(space.warning)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Text(space.warning).wrappingCaption()
             }
         }
     }
 
     @ViewBuilder
     private var processingStatus: some View {
+        let processing = model.processing
+        let batch = model.isTranscribingBatch
+        let exporting = processing.isExportingBundle
+        let headline = batch ? "Transcribing \(processing.batchIndex) of \(processing.batchTotal)"
+            : exporting ? "Exporting bundle" : "Transcribing"
+        let subject = processing.title.isEmpty ? "Untitled meeting" : processing.title
         Divider()
 
         HStack(spacing: 8) {
-            Image(systemName: model.processing.isExportingBundle ? "shippingbox" : "waveform")
+            Image(systemName: exporting ? "shippingbox" : "waveform")
                 .font(.title2)
                 .foregroundStyle(.tint)
                 .contentTransition(.symbolEffect(.replace))
                 .symbolEffect(.variableColor.iterative.dimInactiveLayers, options: .repeating,
-                              isActive: !reduceMotion && !model.processing.isExportingBundle)
+                              isActive: !reduceMotion && !exporting)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(processingHeadline)
+                Text(headline)
                     .font(.callout.weight(.medium))
-                Text(processingSubject)
+                Text(subject)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .help(processingSubject)
+                    .help(subject)
             }
             Spacer(minLength: 0)
             Button("Cancel", action: model.cancelTranscription)
-                .disabled(!model.processing.canCancel)
-                .accessibilityLabel(model.isTranscribingBatch ? "Cancel transcription queue"
-                    : model.processing.isExportingBundle ? "Cancel export" : "Cancel transcription")
-                .help(model.isTranscribingBatch ? "Stops the queue and keeps saved transcripts and recordings"
-                    : model.processing.isExportingBundle ? "Keeps the transcript and previous export bundle"
+                .disabled(!processing.canCancel)
+                .accessibilityLabel(batch ? "Cancel transcription queue" : exporting ? "Cancel export" : "Cancel transcription")
+                .help(batch ? "Stops the queue and keeps saved transcripts and recordings"
+                    : exporting ? "Keeps the transcript and previous export bundle"
                     : "Keeps the recording and completed language passes so you can resume later")
         }
 
         processingIndicator
-            .accessibilityLabel(model.processing.statusText)
+            .accessibilityLabel(processing.statusText)
 
         HStack(alignment: .top) {
-            Text(model.processing.statusText)
+            Text(processing.statusText)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
-            if model.isTranscribingBatch {
+            if batch {
                 Text("\(model.transcriptionBatchWaiting) waiting")
                     .fixedSize()
-            } else if let phase = model.processing.phase {
+            } else if let phase = processing.phase {
                 Text(phase.stepText)
                     .fixedSize()
             }
@@ -418,27 +389,11 @@ struct MenuBarControlView: View {
         Divider()
     }
 
-    private var processingHeadline: String {
-        if model.isTranscribingBatch {
-            return "Transcribing \(model.processing.batchIndex) of \(model.processing.batchTotal)"
-        }
-        return model.processing.isExportingBundle ? "Exporting bundle" : "Transcribing"
-    }
-
-    private var processingSubject: String {
-        model.processing.title.isEmpty ? "Untitled meeting" : model.processing.title
-    }
-
-    @ViewBuilder
     private var processingIndicator: some View {
         // Steps without a known fraction keep the same bar and percentage slot, so the layout holds between steps.
         let fraction = model.processing.fraction
-        HStack(spacing: 8) {
-            if let fraction {
-                ProgressView(value: fraction)
-            } else {
-                ProgressView()
-            }
+        return HStack(spacing: 8) {
+            ProgressView(value: fraction)
 
             Text(fraction ?? 0, format: .percent.precision(.fractionLength(0)))
                 .font(.caption.monospacedDigit())
@@ -460,34 +415,25 @@ struct MenuBarControlView: View {
             }
 
             if let permission = model.privacyPermission {
-                Button {
+                settingsButton("Open System Settings", symbol: "gearshape") {
                     if let url = permission.settingsURL { NSWorkspace.shared.open(url) }
-                } label: {
-                    Label("Open System Settings", systemImage: "gearshape")
-                        .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
             } else if model.showsRecordingOptionsAction {
                 // Trying again with the same missing device fails the same way; choosing another comes first.
-                Button {
-                    captureOptionsPresented = true
-                } label: {
-                    Label("Open Recording Options", systemImage: "slider.horizontal.3")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+                settingsButton("Open Recording Options", symbol: "slider.horizontal.3") { optionsPage = .options }
             } else {
                 primaryActionButton
             }
 
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { failureSecondaryActions }
-                VStack(alignment: .leading, spacing: 8) { failureSecondaryActions }
-            }
-            .buttonStyle(.bordered)
+            actionLayout(failureSecondaryActions, horizontal: 8, vertical: 8)
+                .buttonStyle(.bordered)
         }
+    }
+
+    private func settingsButton(_ title: LocalizedStringKey, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { Label(title, systemImage: symbol).frame(maxWidth: .infinity) }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
     }
 
     @ViewBuilder
@@ -505,14 +451,9 @@ struct MenuBarControlView: View {
 
     private var primaryActionButton: some View {
         Button(action: model.primaryAction) {
-            Label {
-                Text(model.primaryButtonTitle)
-                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-            } icon: {
-                Image(systemName: model.primaryButtonSymbol)
-                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-            }
-            .frame(maxWidth: .infinity)
+            Label(model.primaryButtonTitle, systemImage: model.primaryButtonSymbol)
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                .frame(maxWidth: .infinity)
         }
         .buttonStyle(.borderedProminent)
         .controlSize(.large)
@@ -581,13 +522,9 @@ private struct StartRecordingButton: View {
             let event = Self.imminentEvent(in: calendar, title: meetingTitle, at: context.date)
             Button { start(event, .screen) } label: {
                 HStack(spacing: 0) {
-                    Label {
-                        Text(event.map { "Record “\($0.title)”" } ?? "Start recording")
-                            .lineLimit(1)
-                    } icon: {
-                        Image(systemName: "record.circle")
-                    }
-                    .frame(maxWidth: .infinity)
+                    Label(event.map { "Record “\($0.title)”" } ?? "Start recording", systemImage: "record.circle")
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
                     Color.white.opacity(0.25)
                         .frame(width: 1, height: 14)
                         .accessibilityHidden(true)
@@ -635,20 +572,21 @@ private struct RecordingElapsed: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let elapsed = Timecode.compact(clock.elapsed)
         HStack(spacing: 8) {
             Image(systemName: "circle.fill")
                 .font(.body)
                 .foregroundStyle(colorScheme == .dark ? Color.signalCoralBright : Color.signalCoral)
                 .symbolEffect(.pulse, options: .repeating.speed(0.5), isActive: !reduceMotion)
                 .accessibilityHidden(true)
-            Text(Timecode.compact(clock.elapsed))
+            Text(elapsed)
                 .font(.system(.largeTitle, design: .rounded).weight(.medium).monospacedDigit())
                 .contentTransition(reduceMotion ? .identity : .numericText(value: clock.elapsed))
                 .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: clock.elapsed)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Recording time")
-        .accessibilityValue(Timecode.compact(clock.elapsed))
+        .accessibilityValue(elapsed)
     }
 }
 

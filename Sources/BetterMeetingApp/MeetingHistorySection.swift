@@ -24,14 +24,16 @@ struct MeetingHistorySection: View {
                 }
                 .buttonStyle(.bordered)
             }
-            if !model.transcribableRecordings.isEmpty, model.state == .idle, !model.processing.isProcessing {
-                let count = model.transcribableRecordings.count
+            let idle = model.state == .idle && !model.processing.isProcessing
+            let recordings = idle ? model.transcribableRecordings : []
+            if !recordings.isEmpty {
+                let count = recordings.count
                 HStack(spacing: 8) {
                     Text("\(count) not transcribed")
                         .font(.callout)
                     Spacer(minLength: 0)
                     Menu {
-                        ForEach(model.transcribableRecordings) { item in
+                        ForEach(recordings) { item in
                             Button("\(item.title) · \(item.recordedAt.formatted(date: .abbreviated, time: .shortened))") {
                                 model.retryTranscription(item)
                             }
@@ -93,6 +95,10 @@ struct MeetingHistorySection: View {
                          ? "Finished meetings will appear here. Click one to open its transcript."
                          : "No matching meetings.")
                 } else {
+                    let active = model.processing.isProcessing ? model.processing.folder?.standardizedFileURL.path : nil
+                    let queued = Set(model.processing.queuedFolders.lazy.map { $0.standardizedFileURL.path })
+                    let canEdit = idle && model.historyError == nil
+                    let today = Calendar.current.startOfDay(for: Date())
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(model.transcriptionHistory) { item in
@@ -100,8 +106,8 @@ struct MeetingHistorySection: View {
                                     item,
                                     isNew: item.folderURL == model.completedFolder
                                         && !model.failedTranscriptionFolders.contains(item.folderURL.standardizedFileURL),
-                                    canEdit: model.state == .idle && !model.processing.isProcessing && model.historyError == nil,
-                                    status: rowStatus(item), stops: model.appStops(item)
+                                    canEdit: canEdit, status: rowStatus(item, active: active, queued: queued),
+                                    stops: model.appStops(item), today: today
                                 )
                                 .frame(height: Self.rowHeight)
                                 .overlay(alignment: .top) {
@@ -148,49 +154,45 @@ struct MeetingHistorySection: View {
             : day.formatted(.dateTime.month(.abbreviated).day().year())
     }
 
-    private func rowStatus(_ item: MeetingHistoryItem) -> MeetingRowStatus? {
-        let path = item.folderURL.standardizedFileURL.path
-        if model.processing.isProcessing, model.processing.folder?.standardizedFileURL.path == path {
+    private func rowStatus(_ item: MeetingHistoryItem, active: String?, queued: Set<String>) -> MeetingRowStatus? {
+        guard active != nil || !queued.isEmpty || !model.failedTranscriptionFolders.isEmpty else { return nil }
+        let folder = item.folderURL.standardizedFileURL
+        if let active, active == folder.path {
             let verb = model.processing.phase == .finalizingRecording ? "Saving"
                 : model.processing.isExportingBundle ? "Exporting" : "Transcribing"
             guard let fraction = model.processing.fraction else { return .working(verb) }
             return .working("\(verb) · \(fraction.formatted(.percent.precision(.fractionLength(0))))")
         }
-        if model.processing.queuedFolders.contains(where: { $0.standardizedFileURL.path == path }) { return .queued }
-        if model.failedTranscriptionFolders.contains(item.folderURL.standardizedFileURL) { return .failed }
-        return item.needsTranscription ? .notTranscribed : nil
+        if !queued.isEmpty, queued.contains(folder.path) { return .queued }
+        return model.failedTranscriptionFolders.contains(folder) ? .failed : nil
     }
 
-    func historyRow(_ item: MeetingHistoryItem, isNew: Bool, canEdit: Bool, status: MeetingRowStatus? = nil, stops: Int = 0) -> some View {
-        let badge: MeetingRowStatus? = item.recoveryFolder != nil ? .recoveryRequired
-            : status ?? (item.needsTranscription ? .notTranscribed : nil)
-        // Not while a job works on the row, or the row waits in the queue or shows a failure.
-        let heldNote: String? = stops >= MeetingArtifacts.deathLimit && (status == nil || status == .notTranscribed)
-            ? "Stopped the app \(stops == 2 ? "twice" : "\(stops) times"). Transcribe it alone." : nil
-        return HStack(spacing: 10) {
-            Button {
-                open(item)
-            } label: {
+    /// Progress in another row must not reformat this meeting's dates, file size and VoiceOver text.
+    private struct OpenMeetingButton: View, Equatable {
+        let item: MeetingHistoryItem
+        let isNew: Bool
+        let showsRetry: Bool
+        let badge: MeetingRowStatus?
+        let heldStops: Int?
+        let today: Date
+
+        var body: some View {
+            Button { MeetingHistorySection.open(item) } label: {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(item.title)
                             .lineLimit(1)
-                        if isNew {
-                            capsule("New", tinted: true)
-                                .help("Just saved")
-                        }
-                        if let badge, !(badge == .failed && canEdit) {
-                            capsule(badge.text, tinted: badge.isWorking)
-                        }
+                        if isNew { MeetingRowStatus.new.help("Just saved") }
+                        if let badge, !showsRetry { badge }
                     }
                     .font(.callout)
 
                     HStack(spacing: 4) {
-                        if let heldNote {
+                        if let stops = heldStops {
                             // Short on purpose: the row is one line tall. The tooltip holds the full text.
-                            Text(heldNote)
+                            Text("Stopped the app \(stops == 2 ? "twice" : "\(stops) times"). Transcribe it alone.")
                         } else {
-                            Text(Self.dayTitle(item.recordedAt) + ", " + item.recordedAt.formatted(date: .omitted, time: .shortened))
+                            Text(MeetingHistorySection.dayTitle(item.recordedAt, now: today) + ", " + item.recordedAt.formatted(date: .omitted, time: .shortened))
                             // A recording that is still being saved has no duration yet; "0 sec" would read as empty.
                             if item.duration >= 1 {
                                 Text("·")
@@ -206,11 +208,24 @@ struct MeetingHistorySection: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(Self.rowHelp(item) + (heldNote == nil ? "" : "\n" + AppModel.heldMessage(stops: stops)))
+            .help(MeetingHistorySection.rowHelp(item) + (heldStops.map { "\n" + AppModel.heldMessage(stops: $0) } ?? ""))
             .accessibilityLabel(item.needsTranscription
                 ? "Open \(item.title), \(item.recordedAt.formatted(date: .abbreviated, time: .standard)), in Finder"
                 : "Open transcript of \(item.title), \(item.recordedAt.formatted(date: .abbreviated, time: .standard))")
-            .accessibilityValue([isNew ? "New" : nil, badge?.text].compactMap { $0 }.joined(separator: ", "))
+            .accessibilityValue([isNew ? MeetingRowStatus.new.text : nil, badge?.text].compactMap { $0 }.joined(separator: ", "))
+        }
+    }
+
+    func historyRow(_ item: MeetingHistoryItem, isNew: Bool, canEdit: Bool, status: MeetingRowStatus? = nil,
+                    stops: Int = 0, today: Date = Date()) -> some View {
+        let badge: MeetingRowStatus? = item.recoveryFolder != nil ? .recoveryRequired
+            : status ?? (item.needsTranscription ? .notTranscribed : nil)
+        // A running, queued or failed job takes precedence over a previous stop.
+        let held = stops >= MeetingArtifacts.deathLimit && (status == nil || status == .notTranscribed)
+        let showsRetry = badge == .failed && canEdit
+        return HStack(spacing: 10) {
+            OpenMeetingButton(item: item, isNew: isNew, showsRetry: showsRetry, badge: badge,
+                              heldStops: held ? stops : nil, today: today).equatable()
 
             // Beside the row button, not inside its label, so it stays its own control for VoiceOver.
             if item.recoveryFolder != nil, canEdit {
@@ -219,7 +234,7 @@ struct MeetingHistorySection: View {
                     .controlSize(.small)
                     .help(item.recoveryError ?? "Restore the previous transcript before transcribing")
                     .accessibilityLabel("Retry transcript recovery for \(item.title)")
-            } else if badge == .failed, canEdit {
+            } else if showsRetry {
                 Button("Retry") { model.retryTranscription(item) }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -252,18 +267,7 @@ struct MeetingHistorySection: View {
         }
     }
 
-    private func capsule(_ text: String, tinted: Bool) -> some View {
-        Text(text)
-            .font(.caption.monospacedDigit())
-            .foregroundStyle(tinted ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
-            .lineLimit(1)
-            .fixedSize()
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1)
-            .background((tinted ? Color.accentColor : Color.secondary).opacity(0.15), in: Capsule())
-    }
-
-    private func open(_ item: MeetingHistoryItem) {
+    private static func open(_ item: MeetingHistoryItem) {
         if item.needsTranscription {
             NSWorkspace.shared.open(item.folderURL)
         } else {
@@ -273,7 +277,7 @@ struct MeetingHistorySection: View {
 
     @ViewBuilder
     private func meetingActions(_ item: MeetingHistoryItem, canEdit: Bool) -> some View {
-        Button("Open Transcript") { open(item) }
+        Button("Open Transcript") { Self.open(item) }
             .disabled(item.needsTranscription)
         Button("Show in Finder") {
             NSWorkspace.shared.activateFileViewerSelecting([item.folderURL])
@@ -301,33 +305,33 @@ struct MeetingHistorySection: View {
     }
 }
 
-enum MeetingRowStatus: Equatable {
-    case working(String)
-    case queued
-    case notTranscribed
-    case recoveryRequired
-    case failed
+struct MeetingRowStatus: View, Equatable {
+    let text: String
+    let tinted: Bool
 
-    var text: String {
-        switch self {
-        case .working(let text): text
-        case .queued: "Queued"
-        case .notTranscribed: "Not transcribed"
-        case .recoveryRequired: "Recovery required"
-        case .failed: "Failed"
-        }
-    }
+    static let new = Self(text: "New", tinted: true)
+    static let queued = Self(text: "Queued", tinted: false)
+    static let notTranscribed = Self(text: "Not transcribed", tinted: false)
+    static let recoveryRequired = Self(text: "Recovery required", tinted: false)
+    static let failed = Self(text: "Failed", tinted: false)
+    static func working(_ text: String) -> Self { Self(text: text, tinted: true) }
 
-    var isWorking: Bool {
-        if case .working = self { return true }
-        return false
+    var body: some View {
+        Text(text)
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(tinted ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1)
+            .background((tinted ? Color.accentColor : Color.secondary).opacity(0.15), in: Capsule())
     }
 }
 
 private struct MeetingSearchField: NSViewRepresentable {
     @Binding var text: String
-    var focusRequest = 0
-    var placeholder = "Search meetings"
+    let focusRequest: Int
+    let placeholder: String
 
     func makeNSView(context: Context) -> NSSearchField {
         let field = NSSearchField()
@@ -335,7 +339,7 @@ private struct MeetingSearchField: NSViewRepresentable {
         field.toolTip = "Search titles, transcripts, and calendar attendees (⌘F)"
         field.setAccessibilityLabel("Search all meetings")
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        field.sendsSearchStringImmediately = false
+        field.sendsSearchStringImmediately = true
         field.sendsWholeSearchString = false
         field.target = context.coordinator
         field.action = #selector(Coordinator.search(_:))
@@ -343,35 +347,28 @@ private struct MeetingSearchField: NSViewRepresentable {
     }
 
     func updateNSView(_ field: NSSearchField, context: Context) {
-        context.coordinator.text = $text
         if field.stringValue != text { field.stringValue = text }
         if field.placeholderString != placeholder { field.placeholderString = placeholder }
-        if context.coordinator.focusRequest != focusRequest {
-            context.coordinator.focusRequest = focusRequest
-            field.window?.makeFirstResponder(field)
-        }
+        let focusChanged = context.coordinator.field.focusRequest != focusRequest
+        context.coordinator.field = self
+        if focusChanged { field.window?.makeFirstResponder(field) }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(text: $text, focusRequest: focusRequest) }
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     final class Coordinator: NSObject, NSSearchFieldDelegate {
-        var text: Binding<String>
-        var focusRequest: Int
-
-        init(text: Binding<String>, focusRequest: Int) {
-            self.text = text
-            self.focusRequest = focusRequest
-        }
+        var field: MeetingSearchField
+        init(_ field: MeetingSearchField) { self.field = field }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
             guard commandSelector == #selector(NSResponder.cancelOperation(_:)) else { return false }
             control.stringValue = ""
-            text.wrappedValue = ""
+            field.text = ""
             return true
         }
 
-        @objc func search(_ field: NSSearchField) {
-            text.wrappedValue = field.stringValue
+        @objc func search(_ sender: NSSearchField) {
+            field.text = sender.stringValue
         }
     }
 }

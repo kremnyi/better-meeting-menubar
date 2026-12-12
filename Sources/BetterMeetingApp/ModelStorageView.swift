@@ -8,6 +8,7 @@ struct ModelStorageView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if model.storedModels.isEmpty { ProgressView("Checking downloaded models…") }
             ForEach(model.storedModels) { item in
                 row(item)
             }
@@ -73,9 +74,10 @@ struct ModelStorageView: View {
     }
 
     private func size(_ item: StoredModelInfo) -> String {
-        let bytes = ByteCountFormatter.string(fromByteCount: item.sizeBytes, countStyle: .file)
-        if item.installed { return item.sizeBytes > 0 ? bytes : "Downloaded" }
-        if item.existsOnDisk { return "Partial download · " + bytes }
-        return "Not downloaded · about \(ByteCountFormatter.string(fromByteCount: item.downloadBytes, countStyle: .file))"
+        if item.installed, item.sizeBytes <= 0 { return "Downloaded" }
+        let bytes = item.installed || item.existsOnDisk ? item.sizeBytes : item.downloadBytes
+        let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        if item.installed { return size }
+        return (item.existsOnDisk ? "Partial download · " : "Not downloaded · about ") + size
     }
 }

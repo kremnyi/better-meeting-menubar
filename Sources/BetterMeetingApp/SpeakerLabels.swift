@@ -30,9 +30,9 @@ enum SpeakerLabels {
         // A pending export has no cache yet; its turns are keyed on the m4a once it is written.
         let stamp = try audioReady == nil ? AudioStamp(of: audioURL) : nil
         let cacheURL = audioURL.deletingLastPathComponent().appendingPathComponent("speaker_turns.json")
-        let cache = (try? Data(contentsOf: cacheURL)).flatMap { try? JSONDecoder().decode(Cache.self, from: $0) }
         let turns: [Turn]
-        if let cache, let stamp, cache.backend == backend, cache.audioSize == stamp.size,
+        if let stamp, let data = try? Data(contentsOf: cacheURL), let cache = try? JSONDecoder().decode(Cache.self, from: data),
+           cache.backend == backend, cache.audioSize == stamp.size,
            cache.audioModified == stamp.modified, cache.turns.allSatisfy(\.isValid) {
             turns = cache.turns
         } else {
@@ -70,36 +70,43 @@ enum SpeakerLabels {
 
     // shortcut: one label per transcript segment; use word timings if mid-segment speaker changes need splitting.
     static func assign(_ turns: [Turn], to segments: [TranscriptSegment]) -> [TranscriptSegment] {
-        // The sort is stable, so equal starts keep their input order.
-        let sorted = turns.filter(\.isValid).sorted { $0.start < $1.start }
-        var furthestEnd: [Double] = []
-        furthestEnd.reserveCapacity(sorted.count)
-        for turn in sorted { furthestEnd.append(max(furthestEnd.last ?? -.infinity, turn.end)) }
-        return segments.map { segment in
-            var labeled = segment
-            var overlap: [Int: Double] = [:]
-            var index = firstIndex(in: furthestEnd) { $0 > segment.start }
-            while index < sorted.count, sorted[index].start < segment.end {
-                let turn = sorted[index]
+        // Sweep by start time, so one long turn never makes us revisit all the shorter turns that ended under it.
+        var pending = turns.lazy.filter(\.isValid).sorted { $0.start < $1.start }[...]
+        var active: [Turn] = []
+        var overlap: [Int: Double] = [:]
+        var labeled = segments
+        for index in segments.indices.sorted(by: { segments[$0].start < segments[$1].start }) {
+            let segment = segments[index]
+            active.removeAll { $0.end <= segment.start }
+            while let turn = pending.first, turn.start <= segment.start {
+                if turn.end > segment.start { active.append(turn) }
+                pending.removeFirst()
+            }
+            if active.count <= 1, (pending.first?.start ?? .infinity) >= segment.end {
+                labeled[index].speaker = segment.end > segment.start ? active.first?.speaker : nil
+                continue
+            }
+            overlap.removeAll(keepingCapacity: true)
+            func add(_ turn: Turn) {
                 let seconds = min(segment.end, turn.end) - max(segment.start, turn.start)
                 if seconds > 0 { overlap[turn.speaker, default: 0] += seconds }
-                index += 1
             }
-            let best = overlap.values.max()
-            let matches = overlap.filter { $0.value == best }.map(\.key)
-            labeled.speaker = matches.count == 1 ? matches[0] : nil
-            return labeled
+            for turn in active { add(turn) }
+            for turn in pending {
+                guard turn.start < segment.end else { break }
+                add(turn)
+            }
+            var best = 0.0
+            labeled[index].speaker = nil
+            for (speaker, seconds) in overlap {
+                if seconds > best {
+                    best = seconds
+                    labeled[index].speaker = speaker
+                } else if seconds == best {
+                    labeled[index].speaker = nil
+                }
+            }
         }
-    }
-
-    /// `predicate` must flip from false to true once over `values`.
-    private static func firstIndex(in values: [Double], where predicate: (Double) -> Bool) -> Int {
-        var low = 0
-        var high = values.count
-        while low < high {
-            let middle = (low + high) / 2
-            if predicate(values[middle]) { high = middle } else { low = middle + 1 }
-        }
-        return low
+        return labeled
     }
 }

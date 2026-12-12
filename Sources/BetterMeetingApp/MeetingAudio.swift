@@ -15,6 +15,13 @@ struct AudioStamp: Sendable {
     }
 }
 
+extension Task where Failure == Error {
+    /// Only for work owned by one job. Shared downloads must continue when a job is cancelled.
+    func cancellableValue() async throws -> Success {
+        try await withTaskCancellationHandler { try await value } onCancel: { cancel() }
+    }
+}
+
 private struct Waiting<T> {
     var cancelled = false
     var continuation: CheckedContinuation<T, Error>?
@@ -26,11 +33,7 @@ final class MeetingAudio: Sendable {
     private let decode = OSAllocatedUnfairLock<Task<[Float], Error>?>(initialState: nil)
 
     /// Decodes with AudioExtractor's track mix, so transcription need not wait for the m4a export.
-    convenience init(url: URL) {
-        self.init(url: url, decoder: Self.decode)
-    }
-
-    init(url: URL, decoder: @escaping @Sendable (URL) async throws -> [Float]) {
+    init(url: URL, decoder: @escaping @Sendable (URL) async throws -> [Float] = MeetingAudio.decode) {
         self.url = url
         self.decoder = decoder
     }
@@ -46,11 +49,7 @@ final class MeetingAudio: Sendable {
             task = started
             return started
         }
-        let samples = try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            task.cancel()
-        }
+        let samples = try await task.cancellableValue()
         try Task.checkCancellation()
         return samples
     }
@@ -90,17 +89,17 @@ final class MeetingAudio: Sendable {
         let allTracks = try await asset.loadTracks(withMediaType: .audio)
         // The m4a export leaves out disabled tracks, keeps the source rate, and has at most two channels.
         var tracks: [AVAssetTrack] = []
-        for track in allTracks where try await track.load(.isEnabled) { tracks.append(track) }
-        guard !tracks.isEmpty else { throw AudioExtractionError.cannotCreateExporter }
         var rate = 0.0
         var channels = 1
-        for track in tracks {
+        for track in allTracks where try await track.load(.isEnabled) {
+            tracks.append(track)
             for description in try await track.load(.formatDescriptions) {
                 guard let format = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee else { continue }
                 rate = max(rate, format.mSampleRate)
                 channels = max(channels, Int(format.mChannelsPerFrame))
             }
         }
+        guard !tracks.isEmpty else { throw AudioExtractionError.cannotCreateExporter }
         let seconds = try await asset.load(.duration).seconds
         let mix = AudioExtractor.mix(for: url, tracks: allTracks)
         let (readTracks, readRate, readChannels) = (tracks, rate > 0 ? rate : 48_000, min(channels, 2))
@@ -114,74 +113,82 @@ final class MeetingAudio: Sendable {
         _ asset: AVURLAsset, tracks: [AVAssetTrack], mix: AVAudioMix?, rate: Double, channels: Int,
         seconds: Double, isCancelled: @Sendable () -> Bool
     ) throws -> [Float] {
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: AVAudioChannelCount(channels))
+        else { throw AudioExtractionError.cannotCreateExporter }
         let reader = try AVAssetReader(asset: asset)
-        let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: [
-            AVFormatIDKey: kAudioFormatLinearPCM,
-            AVSampleRateKey: rate,
-            AVNumberOfChannelsKey: channels,
-            AVLinearPCMBitDepthKey: 32,
-            AVLinearPCMIsFloatKey: true,
-            AVLinearPCMIsNonInterleaved: true,
-            AVLinearPCMIsBigEndianKey: false,
-        ])
+        let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: format.settings)
         output.audioMix = mix
         guard reader.canAdd(output) else { throw AudioExtractionError.cannotCreateExporter }
-        reader.add(output)
-        guard let format = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32, sampleRate: rate,
-            channels: AVAudioChannelCount(channels), interleaved: false
-        ), let chunk = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: Constants.defaultAudioReadFrameSize),
-           let chunkData = chunk.floatChannelData
-        else { throw AudioExtractionError.cannotCreateExporter }
-        guard reader.startReading() else { throw reader.error ?? AudioExtractionError.cannotCreateExporter }
-        defer { reader.cancelReading() }
 
         let sampleRate = Double(WhisperKit.sampleRate)
         var samples: [Float] = []
         // Grown by appends, the array would briefly hold two copies of a long meeting while reallocating.
         samples.reserveCapacity(Int(seconds * sampleRate) + WhisperKit.sampleRate)
+        if rate == sampleRate, channels == 1 {
+            try reader.readAudio(from: output, isCancelled: isCancelled) { list, frames in
+                guard list.count == 1, let data = list[0].mData?.assumingMemoryBound(to: Float.self)
+                else { throw AudioExtractionError.cannotCreateExporter }
+                samples.append(contentsOf: UnsafeBufferPointer(start: data, count: frames))
+            }
+            return samples
+        }
+        guard let chunk = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: Constants.defaultAudioReadFrameSize),
+              let chunkData = chunk.floatChannelData else { throw AudioExtractionError.cannotCreateExporter }
         // WhisperKit resamples each 10-minute window of its m4a decode alone; flush at the same frames so the samples match.
         let window = AVAudioFramePosition(600 * rate)
         var position: AVAudioFramePosition = 0
         func flush() throws {
             guard chunk.frameLength > 0 else { return }
             defer { chunk.frameLength = 0 }
-            if rate == sampleRate, channels == 1 {
-                samples.append(contentsOf: UnsafeBufferPointer(start: chunkData[0], count: Int(chunk.frameLength)))
-                return
-            }
             guard let mono = AudioProcessor.convertToMono(chunk, mode: .sumChannels(nil)),
                   let resampled = AudioProcessor.resampleAudio(fromBuffer: mono, toSampleRate: sampleRate, channelCount: 1),
                   let data = resampled.floatChannelData
             else { throw AudioExtractionError.cannotCreateExporter }
             samples.append(contentsOf: UnsafeBufferPointer(start: data[0], count: Int(resampled.frameLength)))
         }
-        while let buffer = output.copyNextSampleBuffer() {
-            if isCancelled() { throw CancellationError() }
-            let frames = CMSampleBufferGetNumSamples(buffer)
-            guard frames > 0 else { continue }
-            try buffer.withAudioBufferList { list, _ in
-                guard list.count == channels else { throw AudioExtractionError.cannotCreateExporter }
-                var offset = 0
-                while offset < frames {
-                    let toWindowEnd = Int(window - position % window)
-                    let room = Int(chunk.frameCapacity - chunk.frameLength)
-                    let count = min(frames - offset, room, toWindowEnd)
-                    for channel in 0..<channels {
-                        guard let source = list[channel].mData?.assumingMemoryBound(to: Float.self) else {
-                            throw AudioExtractionError.cannotCreateExporter
-                        }
-                        (chunkData[channel] + Int(chunk.frameLength)).update(from: source + offset, count: count)
+        try reader.readAudio(from: output, isCancelled: isCancelled) { list, frames in
+            guard list.count == channels else { throw AudioExtractionError.cannotCreateExporter }
+            var offset = 0
+            while offset < frames {
+                let toWindowEnd = Int(window - position % window)
+                let room = Int(chunk.frameCapacity - chunk.frameLength)
+                let count = min(frames - offset, room, toWindowEnd)
+                for channel in 0..<channels {
+                    guard let source = list[channel].mData?.assumingMemoryBound(to: Float.self) else {
+                        throw AudioExtractionError.cannotCreateExporter
                     }
-                    chunk.frameLength += AVAudioFrameCount(count)
-                    offset += count
-                    position += AVAudioFramePosition(count)
-                    if chunk.frameLength == chunk.frameCapacity || position % window == 0 { try flush() }
+                    (chunkData[channel] + Int(chunk.frameLength)).update(from: source + offset, count: count)
                 }
+                chunk.frameLength += AVAudioFrameCount(count)
+                offset += count
+                position += AVAudioFramePosition(count)
+                if chunk.frameLength == chunk.frameCapacity || position % window == 0 { try flush() }
             }
         }
-        if reader.status == .failed { throw reader.error ?? AudioExtractionError.cannotCreateExporter }
         try flush()
         return samples
+    }
+}
+
+extension AVAssetReader {
+    func readAudio(
+        from output: AVAssetReaderOutput, isCancelled: () -> Bool,
+        consume: (UnsafeMutableAudioBufferListPointer, Int) throws -> Void
+    ) throws {
+        output.alwaysCopiesSampleData = false
+        add(output)
+        guard startReading() else { throw error ?? AudioExtractionError.cannotCreateExporter }
+        defer { cancelReading() }
+        while let buffer = output.copyNextSampleBuffer() {
+            if isCancelled() { throw CancellationError() }
+            let frames = buffer.numSamples
+            guard frames > 0 else { continue }
+            try buffer.withAudioBufferList { list, _ in
+                guard list.allSatisfy({ Int($0.mDataByteSize) / MemoryLayout<Float>.size >= frames })
+                else { throw AudioExtractionError.cannotCreateExporter }
+                try consume(list, frames)
+            }
+        }
+        if status == .failed { throw error ?? AudioExtractionError.cannotCreateExporter }
     }
 }

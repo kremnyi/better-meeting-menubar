@@ -194,8 +194,7 @@ final class MeetingCalendarTests: XCTestCase {
     @MainActor
     func testReminderActionsRequireExplicitClickAndCurrentEventWithoutInterruptingCapture() async throws {
         _ = NSApplication.shared
-        let (defaults, suite, root) = try makeTempDefaults("ReminderAction")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, _) = try temporaryDefaults("ReminderAction")
         let reader = CalendarReaderFixture()
         reader.authorizationStatus = .fullAccess
         let event = try calendarEventFixture()
@@ -261,8 +260,7 @@ final class MeetingCalendarTests: XCTestCase {
     @MainActor
     func testStartingFromACalendarEventSavesItWithTheRecording() async throws {
         _ = NSApplication.shared
-        let (defaults, suite, root) = try makeTempDefaults("StartFromEvent")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("StartFromEvent")
         let event = try calendarEventFixture(id: "started-from-this", date: Date().addingTimeInterval(-1200))
         let reader = CalendarReaderFixture()
         reader.authorizationStatus = .fullAccess
@@ -289,8 +287,7 @@ final class MeetingCalendarTests: XCTestCase {
     @MainActor
     func testManualRecordingDoesNotReadTheCalendar() async throws {
         _ = NSApplication.shared
-        let (defaults, suite, root) = try makeTempDefaults("ManualStart")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("ManualStart")
         let reader = CalendarReaderFixture()
         reader.authorizationStatus = .fullAccess
         reader.events = [try calendarEventFixture(date: Date().addingTimeInterval(120))]
@@ -315,8 +312,7 @@ final class MeetingCalendarTests: XCTestCase {
     @MainActor
     func testQuitDuringSetupCancelsStartAndTerminates() async throws {
         _ = NSApplication.shared
-        let (defaults, suite, root) = try makeTempDefaults("SetupQuit")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("SetupQuit")
         let model = makeModel(defaults)
         model.startRecording(calendarEvent: try calendarEventFixture())
         XCTAssertEqual(model.state, .preparing)
@@ -367,8 +363,7 @@ final class MeetingCalendarTests: XCTestCase {
 
     @MainActor
     func testConcurrentRefreshesSerializeAndCoalesce() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("CalendarCoalesce")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, _) = try temporaryDefaults("CalendarCoalesce")
         let reader = CalendarReaderFixture()
         reader.authorizationStatus = .fullAccess
         let calendar = CalendarIntegration(defaults: defaults, reader: reader)
@@ -406,8 +401,7 @@ final class MeetingCalendarTests: XCTestCase {
     """
 
     func testCalendarSearchIsCaseInsensitiveAndLeavesSidecarIntact() throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let url = root.appendingPathComponent("calendar.json")
         try sidecar.write(to: url, atomically: true, encoding: .utf8)
         let item = MeetingHistoryItem(title: "Recording", recordedAt: Date(), duration: 30,
@@ -429,8 +423,7 @@ final class MeetingCalendarTests: XCTestCase {
 
     @MainActor
     func testUnfinishedMeetingCanBeFoundByAttendee() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingCalendar")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("BetterMeetingCalendar")
         let folder = try MeetingArtifacts.createDirectory(in: root, title: "Pending meeting", recordedAt: Date())
         try Data([1]).write(to: folder.appendingPathComponent("audio.m4a"))
         try sidecar.write(to: folder.appendingPathComponent("calendar.json"), atomically: true, encoding: .utf8)
@@ -447,8 +440,7 @@ final class MeetingCalendarTests: XCTestCase {
 
     @MainActor
     func testEventKitOptInSelectionRevocationAndStaleResults() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("CalendarOptIn")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, _) = try temporaryDefaults("CalendarOptIn")
         let reader = CalendarReaderFixture()
         let center = ReminderCenterFixture()
         let calendar = CalendarIntegration(defaults: defaults, reader: reader, reminders: CalendarReminders(center: center))
@@ -510,8 +502,7 @@ final class MeetingCalendarTests: XCTestCase {
 
     @MainActor
     func testExactOccurrenceOnlyAndPrivateSearchableSnapshot() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("CalendarSnapshot")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("CalendarSnapshot")
         let event = try calendarEventFixture()
         let reader = CalendarReaderFixture()
         reader.authorizationStatus = .fullAccess
@@ -588,8 +579,7 @@ final class MeetingCalendarTests: XCTestCase {
     @MainActor
     func testCalendarNativeLayouts() async throws {
         _ = NSApplication.shared
-        let (defaults, suite, root) = try makeTempDefaults("CalendarLayout")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, _) = try temporaryDefaults("CalendarLayout")
         let reader = CalendarReaderFixture()
         let notificationCenter = ReminderCenterFixture()
         let calendar = CalendarIntegration(defaults: defaults, reader: reader, reminders: CalendarReminders(center: notificationCenter))

@@ -27,18 +27,18 @@ enum MeetingBundle {
         }
         let markdown = try String(contentsOf: folder.appendingPathComponent("transcript.md"), encoding: .utf8)
         let recording = MeetingArtifacts.recordingURL(in: folder)
-        let hasRecording = MeetingArtifacts.hasMedia(in: folder)
+        let hasRecording = fm.fileExists(atPath: recording.path)
         let staging = folder.appendingPathComponent(".artifacts-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: staging, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: staging) }
         func write(_ text: String, to name: String) throws {
             try text.write(to: staging.appendingPathComponent(name), atomically: true, encoding: .utf8)
         }
-        let languages = Array(Set(segments.compactMap(\.language))).sorted()
         let asset = AVURLAsset(url: recording)
         let hasVideo = try await hasRecording ? !asset.loadTracks(withMediaType: .video).isEmpty : false
         let screens: [ScreenEvent]
         if hasVideo {
+            let languages = Set(segments.lazy.compactMap(\.language)).sorted()
             screens = try await ScreenExtractor.extract(
                 video: recording, to: staging,
                 languages: languages.isEmpty ? TranscriptionLanguage.defaultCandidates : languages,
@@ -60,7 +60,7 @@ enum MeetingBundle {
             : "- Recording: the original recording is unavailable; this bundle contains transcript data only."
         // The Markdown can still link to deleted video even when audio.m4a remains.
         let exportedMarkdown = MeetingArtifacts.mediaFilenames.reduce(markdown) { text, filename in
-            text.replacingOccurrences(of: MeetingArtifacts.recordingLink(filename), with: recordingNotice)
+            text.replacingOccurrences(of: MeetingArtifacts.recordingLink(filename), with: recordingNotice, options: .literal)
         }
         let screenNotice = hasVideo ? "" : !hasRecording
             ? "This is a transcript-only export. The original recording is unavailable, so screen files are empty."
@@ -146,25 +146,33 @@ enum MeetingBundle {
     }
 
     static func timeline(segments: [TranscriptSegment], screens: [ScreenEvent]) -> String {
-        var entries: [(time: Double, text: String)] = []
+        var timeline = ["# Meeting timeline", "", "Screen entries contain newly recognized text. Gaps are inferred from transcript timestamps.", ""]
+            .joined(separator: "\n\n")
+        var pending = screens.sorted { $0.time < $1.time }[...]
+        // Emit screens as we reach them. Speech and gaps precede screens on a tie.
+        func appendScreens(before time: Double? = nil) {
+            while let screen = pending.first, time.map({ screen.time < $0 }) ?? true {
+                pending.removeFirst()
+                let link = screen.screenshot.map { " [Screenshot](\($0))" } ?? ""
+                let lines = screen.added.map { "> " + $0 }.joined(separator: "\n")
+                timeline += "\n\n[\(Timecode.string(screen.time))] Screen:\(link)\n"
+                timeline += lines.isEmpty ? "> No new text recognized." : lines
+            }
+        }
         var previousEnd: Double?
         for segment in segments.sorted(by: { $0.start < $1.start }) {
             if let previousEnd, segment.start - previousEnd >= 8 {
-                entries.append((previousEnd, "Gap between speech segments: \(Int(segment.start - previousEnd)) seconds."))
+                appendScreens(before: previousEnd)
+                timeline += "\n\n[\(Timecode.string(previousEnd))] Gap between speech segments: \(Int(segment.start - previousEnd)) seconds."
             }
+            appendScreens(before: segment.start)
             let language = segment.language.map { " [\($0)]" } ?? ""
             let speaker = segment.speakerLabel.map { " (\($0))" } ?? ""
-            entries.append((segment.start, "Speech\(language)\(speaker): \(segment.text)"))
+            timeline += "\n\n[\(Timecode.string(segment.start))] Speech\(language)\(speaker): \(segment.text)"
             previousEnd = max(previousEnd ?? 0, segment.end)
         }
-        for screen in screens {
-            let link = screen.screenshot.map { " [Screenshot](\($0))" } ?? ""
-            let lines = screen.added.map { "> " + $0 }.joined(separator: "\n")
-            entries.append((screen.time, "Screen:\(link)\n" + (lines.isEmpty ? "> No new text recognized." : lines)))
-        }
-        let lines = entries.sorted { $0.time < $1.time }
-            .map { "[\(Timecode.string($0.time))] \($0.text)" }
-        return (["# Meeting timeline", "", "Screen entries contain newly recognized text. Gaps are inferred from transcript timestamps.", ""] + lines).joined(separator: "\n\n") + "\n"
+        appendScreens()
+        return timeline + "\n"
     }
 }
 
@@ -174,9 +182,9 @@ extension FileManager {
     /// Staging folders left in a meeting folder. A symbolic link is never one, so its target is never touched.
     func stagingFolders(in folder: URL, prefix: String) throws -> [URL] {
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
-        return try contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys)).filter {
-            let values = try? $0.resourceValues(forKeys: keys)
-            return $0.lastPathComponent.hasPrefix(prefix) && values?.isDirectory == true && values?.isSymbolicLink != true
+        return try contentsOfDirectory(at: folder, includingPropertiesForKeys: []).filter {
+            guard $0.lastPathComponent.hasPrefix(prefix), let values = try? $0.resourceValues(forKeys: keys) else { return false }
+            return values.isDirectory == true && values.isSymbolicLink != true
         }
     }
 }

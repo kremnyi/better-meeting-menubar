@@ -4,8 +4,7 @@ import XCTest
 
 final class ParakeetEngineTests: XCTestCase {
     func testMalformedVocabularyIsNotReadyAndRepairKeepsModels() async throws {
-        let root = makeTempRoot("ParakeetVocabulary")
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot("ParakeetVocabulary")
         let folder = root.appendingPathComponent("models/parakeet-tdt-0.6b-v3")
         let fm = FileManager.default
         for name in ["Preprocessor.mlmodelc", "Encoder.mlmodelc", "Decoder.mlmodelc", "JointDecisionv3.mlmodelc"] {
@@ -36,8 +35,7 @@ final class ParakeetEngineTests: XCTestCase {
     }
 
     func testTooShortAudioGivesAnEmptyTranscriptWithoutTheModel() async throws {
-        let root = makeTempRoot("ParakeetShortAudio")
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot("ParakeetShortAudio")
         // A folder where the vocabulary belongs makes any model access fail at once instead of downloading.
         try FileManager.default.createDirectory(
             at: root.appendingPathComponent("models/parakeet-tdt-0.6b-v3/parakeet_vocab.json"), withIntermediateDirectories: true

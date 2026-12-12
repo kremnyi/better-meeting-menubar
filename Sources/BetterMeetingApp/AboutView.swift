@@ -5,25 +5,15 @@ import SwiftUI
 struct AboutView: View {
     var version: String?
 
-    private struct AboutLink: Identifiable {
-        let title: String
-        let detail: String
-        let systemImage: String
-        let accessibilityLabel: String
-        let url: URL
-        var id: String { title }
-    }
-
     private static let links = [
-        AboutLink(title: "GitHub", detail: "better-meeting-menubar", systemImage: "chevron.left.forwardslash.chevron.right",
-                  accessibilityLabel: "Better Meeting on GitHub",
-                  url: URL(string: "https://github.com/kremnyi/better-meeting-menubar")!),
-        AboutLink(title: "Website", detail: "kremnyi.com", systemImage: "globe",
-                  accessibilityLabel: "Bohdan Kremnyi’s website", url: URL(string: "https://kremnyi.com")!),
-        AboutLink(title: "X", detail: "@kremnyi", systemImage: "at",
-                  accessibilityLabel: "Bohdan Kremnyi on X", url: URL(string: "https://x.com/kremnyi")!),
-        AboutLink(title: "LinkedIn", detail: "in/kremnyi", systemImage: "person.crop.square",
-                  accessibilityLabel: "Bohdan Kremnyi on LinkedIn", url: URL(string: "https://www.linkedin.com/in/kremnyi/")!),
+        (title: "GitHub", detail: "better-meeting-menubar", systemImage: "chevron.left.forwardslash.chevron.right",
+         accessibilityLabel: "Better Meeting on GitHub", url: URL(string: "https://github.com/kremnyi/better-meeting-menubar")!),
+        (title: "Website", detail: "kremnyi.com", systemImage: "globe",
+         accessibilityLabel: "Bohdan Kremnyi’s website", url: URL(string: "https://kremnyi.com")!),
+        (title: "X", detail: "@kremnyi", systemImage: "at",
+         accessibilityLabel: "Bohdan Kremnyi on X", url: URL(string: "https://x.com/kremnyi")!),
+        (title: "LinkedIn", detail: "in/kremnyi", systemImage: "person.crop.square",
+         accessibilityLabel: "Bohdan Kremnyi on LinkedIn", url: URL(string: "https://www.linkedin.com/in/kremnyi/")!),
     ]
 
     var body: some View {
@@ -45,7 +35,7 @@ struct AboutView: View {
             .frame(maxWidth: .infinity)
 
             VStack(spacing: 0) {
-                ForEach(Self.links) { link in
+                ForEach(Self.links, id: \.title) { link in
                     Link(destination: link.url) {
                         HStack(spacing: 10) {
                             Image(systemName: link.systemImage)
@@ -69,7 +59,7 @@ struct AboutView: View {
                     .hoverHighlight(cornerRadius: 5)
                     .help(link.url.absoluteString)
                     .accessibilityLabel(link.accessibilityLabel)
-                    if link.id != Self.links.last?.id {
+                    if link.title != Self.links.last?.title {
                         Divider().padding(.leading, 36)
                     }
                 }

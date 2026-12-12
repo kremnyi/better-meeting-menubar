@@ -165,8 +165,7 @@ final class MeetingActionTests: XCTestCase {
     }
 
     func testRenamePreservesMeetingContents() throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let date = Date(timeIntervalSince1970: 1_788_530_400)
         let folder = try MeetingArtifacts.createDirectory(in: root, title: "Original", recordedAt: date)
         try MeetingArtifacts.write(title: "Original", recordedAt: date, duration: 20, segments: [], to: folder)
@@ -217,8 +216,7 @@ final class MeetingActionTests: XCTestCase {
     }
 
     func testNotificationFollowsRenamedFolder() throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let date = Date()
         let folder = try MeetingArtifacts.createDirectory(in: root, title: "Original", recordedAt: date)
         let notification = try MeetingNotifications.content(title: "Original", folder: folder, failed: false)
@@ -269,8 +267,13 @@ final class MeetingActionTests: XCTestCase {
         model.recording.checkAudio(elapsed: 30, audioDetected: false)
         XCTAssertTrue(delegate.shouldPresentAudioWarning(request))
         model.recording.checkDiskSpace(RecordingDiskSpace(availableBytes: 1_000_000_000))
-        let disk = MeetingNotifications.diskWarning(recordingID: try XCTUnwrap(model.recording.id), message: "Low space")
+        let id = try XCTUnwrap(model.recording.id)
+        let disk = MeetingNotifications.diskWarning(recordingID: id, message: "Low space")
         XCTAssertTrue(delegate.shouldPresentDiskWarning(disk))
+        let stopped = MeetingNotifications.diskWarning(recordingID: id, message: "Recording stopped", stopped: true)
+        XCTAssertNotEqual(stopped.identifier, disk.identifier, "Withdrawing a warning must leave the stop alert in place")
+        XCTAssertFalse(MeetingNotifications.isRecordingWarning(stopped.content.categoryIdentifier))
+        XCTAssertNil(stopped.content.sound)
         delegate.openNotification(request)
         XCTAssertEqual(clicks.count, 1, "A click must activate the existing native menu button")
         let view = hostingView(MenuBarControlView(), model: model)
@@ -370,8 +373,7 @@ final class MeetingActionTests: XCTestCase {
 
     @MainActor
     func testMoveToTrashRemovesTheMeetingFromTheList() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingTrash")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("BetterMeetingTrash")
         let date = Date()
         for title in ["Keep me", "Trash me"] {
             let folder = try MeetingArtifacts.createDirectory(in: root, title: title, recordedAt: date)
@@ -394,8 +396,7 @@ final class MeetingActionTests: XCTestCase {
 
     @MainActor
     func testCancelRecordingTrashesOnlyTheActiveRecordingAfterConfirmation() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingCancel")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("BetterMeetingCancel")
         let date = Date()
         let kept = try MeetingArtifacts.createDirectory(in: root, title: "Earlier meeting", recordedAt: date)
         try MeetingArtifacts.write(title: "Earlier meeting", recordedAt: date, duration: 60, segments: [], to: kept)
@@ -482,8 +483,7 @@ final class MeetingActionTests: XCTestCase {
             XCTAssertEqual(Timecode.string(seconds), Duration.seconds(max(0, Int(seconds.rounded(.down)))).formatted(reference))
         }
 
-        let root = makeTempRoot("InvalidDuration")
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot("InvalidDuration")
         let folder = try MeetingArtifacts.createDirectory(in: root, title: "Keep this meeting", recordedAt: Date())
         try Data([1]).write(to: folder.appendingPathComponent("recording.mp4"))
         try MeetingArtifacts.writeMetadata(title: "Keep this meeting", recordedAt: Date(), duration: 1e20, to: folder)
@@ -506,8 +506,7 @@ final class MeetingActionTests: XCTestCase {
 
     func testIncompleteStagingFolderIsRemovedWithoutTouchingTranscript() throws {
         let fm = FileManager.default
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let date = Date()
         let folder = try MeetingArtifacts.createDirectory(in: root, title: "Saved meeting", recordedAt: date)
         try MeetingArtifacts.write(title: "Saved meeting", recordedAt: date, duration: 12,
@@ -527,8 +526,7 @@ final class MeetingActionTests: XCTestCase {
     }
 
     func testLibraryRereadsAFolderWhoseMetadataDateChanged() throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let date = Date(timeIntervalSince1970: 1_788_530_400)
         let folder = try MeetingArtifacts.createDirectory(in: root, title: "Alpha", recordedAt: date)
         try MeetingArtifacts.write(title: "Alpha", recordedAt: date, duration: 60, segments: [], to: folder)

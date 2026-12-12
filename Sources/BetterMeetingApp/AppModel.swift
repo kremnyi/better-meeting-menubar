@@ -21,7 +21,7 @@ final class AppModel: ObservableObject {
         let compression = VideoCompression()
         compression.isEnabled = { [weak self] in self?.compressesVideo ?? false }
         compression.didReplace = { [weak self] in self?.refreshHistory() }
-        compression.isBusy = { [weak self] in self.map { $0.isCapturing || $0.processing.isProcessing } ?? true }
+        compression.isBusy = { [weak self] in self?.isBusy ?? true }
         return compression
     }()
     private var forwardedChanges: [AnyCancellable] = []
@@ -45,37 +45,42 @@ final class AppModel: ObservableObject {
     }
     private(set) var hasCompletedTranscript = false
     @Published private(set) var outputRoot: URL
-    @Published private(set) var privacyPermission: PrivacyPermission?
+    var privacyPermission: PrivacyPermission? {
+        switch lastError as? RecorderError {
+        case .screenPermissionDenied: .screenRecording
+        case .microphonePermissionDenied: .microphone
+        default: nil
+        }
+    }
     @Published private(set) var transcriptionHistory: [MeetingHistoryItem] = []
     @Published private(set) var historyError: String?
-    private(set) var allMeetingCount = 0
+    var allMeetingCount: Int { meetingsByRecency.count }
+    var hasMeetings: Bool { !meetingsByRecency.isEmpty }
     @Published private(set) var failedTranscriptionFolders: Set<URL> = []
     @Published var historyQuery = "" {
         didSet { searchHistory() }
     }
     @Published private(set) var searchingHistory = false
-    @Published private(set) var unfinishedRecordings: [MeetingHistoryItem] = [] {
-        didSet { updateRetryableMeeting() }
-    }
+    @Published private(set) var unfinishedRecordings: [MeetingHistoryItem] = []
     @Published private(set) var historyTotalBytes: Int64 = 0
     /// Marker counts from the last scan, by folder; see `MeetingArtifacts.attemptMarkerName`.
     @Published private(set) var attemptCounts: [URL: Int] = [:]
     var isTranscribingBatch: Bool { processing.batchTotal > 0 }
     var transcriptionBatchWaiting: Int { max(0, processing.batchTotal - processing.batchIndex) }
-    var isCapturing: Bool { state == .preparing || state == .recording || state == .stopping }
+    var isCapturing: Bool { state != .idle && state != .failed }
+    var isBusy: Bool { isCapturing || processing.isProcessing }
     @Published private(set) var modelReady = false
     @Published private(set) var modelSetupStatus = "Preparing speech model…"
     @Published private(set) var modelSetupFraction: Double?
     @Published private(set) var modelSetupError: String?
     @Published private(set) var storedModels: [StoredModelInfo] = []
-    @Published private(set) var modelDownload: (id: String, fraction: Double)?
+    @Published private(set) var modelDownload: (id: String, kind: StoredModelInfo.Kind, fraction: Double)?
     @Published private(set) var modelDownloadError: String?
-    private(set) var modelPreparationTask: Task<Void, Error>?
+    @Published private(set) var modelPreparationTask: Task<Void, Error>?
     private var modelPreparationToken = 0
     private(set) var modelDownloadTask: Task<Void, Never>?
     var modelTransferInProgress: Bool { modelPreparationTask != nil || modelDownloadTask != nil }
-    var modelWorkInProgress: Bool { processing.isProcessing || isCapturing || modelTransferInProgress }
-    private(set) var modelDownloadKind: StoredModelInfo.Kind?
+    var modelWorkInProgress: Bool { isBusy || modelTransferInProgress }
     @Published private(set) var displays: [(id: CGDirectDisplayID, name: String)] = []
     @Published private(set) var microphones: [(id: String, name: String)] = []
     private var inputWatches: [AnyCancellable] = []
@@ -101,10 +106,7 @@ final class AppModel: ObservableObject {
 
     @Published var completionMessage: String?
     lazy var calendar = CalendarIntegration(defaults: defaults)
-    lazy var updates = AppUpdater { [weak self] in
-        guard let self else { return true }
-        return isCapturing || processing.isProcessing
-    }
+    lazy var updates = AppUpdater { [weak self] in self?.isBusy ?? true }
     @Published var automaticUpdateChecks: Bool {
         didSet { defaults.set(automaticUpdateChecks, forKey: "checkUpdatesOnLaunch") }
     }
@@ -117,10 +119,7 @@ final class AppModel: ObservableObject {
             meetingDetector.setEnabled(detectsMeetings)
         }
     }
-    lazy var meetingDetector = MeetingDetector(isBusy: { [weak self] in
-        guard let self else { return true }
-        return (state != .idle && state != .failed) || processing.isProcessing
-    })
+    lazy var meetingDetector = MeetingDetector(isBusy: { [weak self] in self?.isBusy ?? true })
     @Published var betaUpdates: Bool {
         didSet {
             defaults.set(betaUpdates, forKey: "betaUpdates")
@@ -177,19 +176,22 @@ final class AppModel: ObservableObject {
     private(set) var historySearchTask: Task<Void, Never>?
     private(set) var historyRefreshTask: Task<Void, Never>?
     private var historyRefreshStart = ContinuousClock.now - .seconds(1)
-    private var completedMeetings: [MeetingHistoryItem] = [] {
-        didSet { updateRetryableMeeting() }
+    private var meetingsByRecency: [MeetingHistoryItem] = [] {
+        didSet {
+            updateRetryableMeeting()
+            let unfinished = meetingsByRecency.filter(\.needsTranscription)
+            if unfinished != unfinishedRecordings { unfinishedRecordings = unfinished }
+            let total = meetingsByRecency.reduce(0) { $0 + $1.totalBytes }
+            if total != historyTotalBytes { historyTotalBytes = total }
+        }
     }
-    private var meetingsByRecency: [MeetingHistoryItem] = []
-    private(set) var modelPreparationSettings: SpeechSettings?
+    private(set) var modelPreparationKind: StoredModelInfo.Kind?
 
     private(set) var retryableMeeting: MeetingHistoryItem?
 
     private func updateRetryableMeeting() {
         retryableMeeting = completedFolder.flatMap { folder in
-            unfinishedRecordings.first { $0.folderURL == folder }
-                ?? completedMeetings.first { $0.folderURL == folder }
-                ?? MeetingArtifacts.meeting(in: folder)
+            meetingsByRecency.first { $0.folderURL == folder } ?? MeetingArtifacts.meeting(in: folder, measuringSize: false)
         }
     }
 
@@ -225,7 +227,6 @@ final class AppModel: ObservableObject {
             speechSettings.engine = .whisper
         }
         if speechSettings != loadedSettings { defaults.set(try? JSONEncoder().encode(speechSettings), forKey: "speechSettings") }
-        storedModels = LocalTranscriber.storedModels(sizes: false)
         modelReady = Self.modelIsCached(speechSettings)
         grantedAccess = captureAccess()
         updates.allowsBetaUpdates = betaUpdates
@@ -273,38 +274,33 @@ final class AppModel: ObservableObject {
     }
 
     private func refreshDisplays() {
-        displays = NSScreen.screens.compactMap { screen in
-            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
-                return nil
-            }
-            return (number.uint32Value, screen.localizedName)
+        let found = NSScreen.screens.compactMap { screen in
+            (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
+                .map { (id: $0.uint32Value, name: screen.localizedName) }
         }
+        if !displays.elementsEqual(found, by: ==) { displays = found }
     }
 
     /// Off the main thread: discovery can take seconds while it looks for Continuity or virtual microphones.
     private func refreshMicrophones() {
         microphoneDiscovery?.cancel()
         microphoneDiscovery = Task {
+            guard !Task.isCancelled else { return }
             let found = await Task.detached(priority: .utility) {
                 AVCaptureDevice.DiscoverySession(
                     deviceTypes: [.microphone, .external], mediaType: .audio, position: .unspecified
                 ).devices.map { (id: $0.uniqueID, name: $0.localizedName) }
             }.value
-            guard !Task.isCancelled else { return }
-            microphones = found
+            if !Task.isCancelled, !microphones.elementsEqual(found, by: ==) { microphones = found }
         }
     }
 
     // Download-only; each engine loads on first transcription so picking one never compiles in the background.
     func prepareSpeechModel() {
         guard !modelReady, !processing.isProcessing, modelDownloadTask == nil, state == .idle || state == .recording else { return }
-        let settings = speechSettings
+        let kind = StoredModelInfo.Kind(speechSettings)
         prepareSpeechModel { [transcriber] progress in
-            let report: @Sendable (Double) -> Void = { progress(.downloadingModel($0)) }
-            switch settings.selectedEngine {
-            case .whisper: try await transcriber.download(model: settings.model, progress: report)
-            case .parakeet: try await transcriber.downloadParakeet(progress: report)
-            }
+            try await transcriber.download(kind) { progress(.downloadingModel($0)) }
         }
     }
 
@@ -314,7 +310,7 @@ final class AppModel: ObservableObject {
         modelPreparationTask?.cancel()
         modelPreparationToken += 1
         let token = modelPreparationToken
-        modelPreparationSettings = speechSettings
+        modelPreparationKind = StoredModelInfo.Kind(speechSettings)
         modelReady = false
         modelSetupError = nil
         modelSetupFraction = nil
@@ -323,12 +319,14 @@ final class AppModel: ObservableObject {
             defer {
                 if modelPreparationToken == token {
                     modelPreparationTask = nil
-                    modelPreparationSettings = nil
+                    modelPreparationKind = nil
                 }
             }
             do {
                 try await prepare { [weak self] progress in
-                    Task { @MainActor [weak self] in self?.updateModelSetupProgress(progress) }
+                    Task { @MainActor [weak self] in
+                        if self?.modelPreparationToken == token { self?.updateModelSetupProgress(progress) }
+                    }
                 }
                 guard modelPreparationToken == token else { return }
                 modelReady = true
@@ -372,14 +370,7 @@ final class AppModel: ObservableObject {
 
     func downloadStoredModel(_ item: StoredModelInfo) {
         downloadStoredModel(item) { [transcriber] report in
-            switch item.kind {
-            case .whisper(let model):
-                try await transcriber.download(model: model, progress: report)
-            case .parakeet:
-                try await transcriber.downloadParakeet(progress: report)
-            case .speakerLabels:
-                try await transcriber.downloadSpeakerModels()
-            }
+            try await transcriber.download(item.kind, progress: report)
         }
     }
 
@@ -388,24 +379,21 @@ final class AppModel: ObservableObject {
     ) {
         guard !modelWorkInProgress else { return }
         modelDownloadError = nil
-        modelDownload = (item.id, 0)
-        modelDownloadKind = item.kind
+        modelDownload = (item.id, item.kind, 0)
         modelDownloadTask = Task {
             defer {
                 modelDownload = nil
-                modelDownloadKind = nil
                 modelDownloadTask = nil
             }
             let report: @Sendable (Double) -> Void = { [weak self] fraction in
                 Task { @MainActor [weak self] in
                     guard let self, let shown = modelDownload, shown.id == item.id,
                           Self.shownPercent(fraction) != Self.shownPercent(shown.fraction) else { return }
-                    modelDownload = (item.id, fraction)
+                    modelDownload = (item.id, item.kind, fraction)
                 }
             }
             do {
                 try await download(report)
-                modelDownload = nil
                 modelReady = Self.modelIsCached(speechSettings)
                 await refreshStoredModels()
             } catch {
@@ -427,13 +415,15 @@ final class AppModel: ObservableObject {
     func updateFailedTranscriptionFolders(_ update: (inout Set<URL>) -> Void) {
         var folders = failedTranscriptionFolders
         update(&folders)
+        guard folders != failedTranscriptionFolders else { return }
         let normalized = Set(folders.map { $0.standardizedFileURL })
+        guard normalized != failedTranscriptionFolders else { return }
         failedTranscriptionFolders = normalized
         defaults.set(normalized.map(\.path), forKey: failedTranscriptionFoldersKey)
     }
 
     func retryTranscription(_ item: MeetingHistoryItem, languages: [String]? = nil, hints: String? = nil, settings: SpeechSettings? = nil) {
-        guard !processing.isProcessing, !isTranscribingBatch, state == .idle || state == .failed else { return }
+        guard !isBusy, !isTranscribingBatch else { return }
         if let backup = item.recoveryFolder {
             lastError = MeetingActionError.transcriptRecovery(backup)
             return
@@ -478,7 +468,7 @@ final class AppModel: ObservableObject {
     /// Times the app died while it transcribed this meeting. The marker of a job that runs now is not a death.
     /// A meeting with a saved transcript is never held: a failed re-transcription leaves that transcript intact.
     func appStops(_ item: MeetingHistoryItem) -> Int {
-        guard item.needsTranscription else { return 0 }
+        guard item.needsTranscription, !attemptCounts.isEmpty else { return 0 }
         let folder = item.folderURL.standardizedFileURL
         let running = processing.markedFolder == folder ? 1 : 0
         return max(0, (attemptCounts[folder] ?? 0) - running)
@@ -526,7 +516,6 @@ final class AppModel: ObservableObject {
         if state != .failed {
             completedFolder = nil
             lastError = nil
-            privacyPermission = nil
         }
         processing.show(item)
     }
@@ -545,7 +534,6 @@ final class AppModel: ObservableObject {
         guard state == .failed else { return }
         recording.state = .idle
         lastError = nil
-        privacyPermission = nil
         meetingTitle = ""
         refreshHistory()
     }
@@ -555,10 +543,8 @@ final class AppModel: ObservableObject {
         historyError = nil
         defaults.set(url, forKey: "outputFolder")
         updateFailedTranscriptionFolders { $0.removeAll() }
-        completedMeetings = []
-        unfinishedRecordings = []
         meetingsByRecency = []
-        allMeetingCount = 0
+        attemptCounts = [:]
         transcriptionHistory = []
         // Cancel now: a pending search over the old folder must not publish before the new scan.
         historySearchTask?.cancel()
@@ -581,7 +567,13 @@ final class AppModel: ObservableObject {
                 guard !Task.isCancelled else { return }
             }
             do {
-                let meetings = try scan(root)
+                var meetings = try scan(root)
+                guard !Task.isCancelled else { return }
+                // A finished meeting precedes a pending one with the same timestamp.
+                meetings.sort {
+                    if $0.recordedAt != $1.recordedAt { return $0.recordedAt > $1.recordedAt }
+                    return !$0.needsTranscription && $1.needsTranscription
+                }
                 await self?.showHistory(meetings, attempts: MeetingArtifacts.attemptCounts(of: meetings))
             } catch {
                 await self?.showHistoryError(error, root: root)
@@ -598,23 +590,12 @@ final class AppModel: ObservableObject {
         guard !Task.isCancelled else { return }
         if attempts != attemptCounts { attemptCounts = attempts }
         if historyError != nil { historyError = nil }
-        let completed = meetings.filter { !$0.needsTranscription }
-        let unfinished = meetings.filter(\.needsTranscription)
-        if completed != completedMeetings { completedMeetings = completed }
-        if unfinished != unfinishedRecordings { unfinishedRecordings = unfinished }
-        meetingsByRecency = (completed + unfinished).sorted { $0.recordedAt > $1.recordedAt }
-        let currentFolders = Set(meetings.map { $0.folderURL.standardizedFileURL })
-        let validFailedFolders = failedTranscriptionFolders.intersection(currentFolders)
-        if validFailedFolders != failedTranscriptionFolders {
-            updateFailedTranscriptionFolders { $0 = validFailedFolders }
+        if meetings != meetingsByRecency { meetingsByRecency = meetings }
+        if !failedTranscriptionFolders.isEmpty {
+            updateFailedTranscriptionFolders { $0.formIntersection(meetings.lazy.map { $0.folderURL.standardizedFileURL }) }
         }
-        allMeetingCount = meetings.count
-        let totalBytes = meetings.reduce(0) { $0 + $1.totalBytes }
-        if totalBytes != historyTotalBytes { historyTotalBytes = totalBytes }
         searchHistory()
     }
-
-    var hasMeetings: Bool { !completedMeetings.isEmpty || !unfinishedRecordings.isEmpty }
 
     private func searchHistory() {
         historySearchTask?.cancel()
@@ -627,7 +608,6 @@ final class AppModel: ObservableObject {
         let meetings = meetingsByRecency
         searchingHistory = true
         historySearchTask = Task.detached(priority: .userInitiated) { [weak self, library] in
-            try? await Task.sleep(for: .milliseconds(200))
             guard !Task.isCancelled else { return }
             let matches = library.search(meetings, query: query)
             await self?.showSearchResults(matches)
@@ -687,11 +667,10 @@ final class AppModel: ObservableObject {
     }
 
     func startRecording(calendarEvent: CalendarEvent? = nil, mode: CaptureMode = .screen) {
-        guard state == .idle || state == .failed else { return }
+        guard !isCapturing else { return }
         lastError = nil
         transcriptionError = nil
         completedFolder = nil
-        privacyPermission = nil
         recording.start(calendarEvent: calendarEvent, mode: mode)
     }
 
@@ -700,10 +679,7 @@ final class AppModel: ObservableObject {
     func processingDidFinish() {
         guard !isCapturing else { return }
         elapsed = 0
-        if state == .idle {
-            lastError = nil
-            privacyPermission = nil
-        }
+        if state == .idle { lastError = nil }
     }
 
     func showJobResult(in folder: URL) {
@@ -736,8 +712,7 @@ final class AppModel: ObservableObject {
     }
 
     func cancelModelUnload() {
-        modelUnloadTask?.cancel()
-        modelUnloadTask = nil
+        modelUnloadTask.take()?.cancel()
     }
 
     func scheduleModelUnload() {
@@ -747,7 +722,7 @@ final class AppModel: ObservableObject {
             while true {
                 try? await Task.sleep(for: self?.modelUnloadDelay ?? .seconds(300))
                 guard !Task.isCancelled, let self else { return }
-                if !processing.isProcessing, !isCapturing { break }
+                if !isBusy { break }
             }
             await self?.unloadSpeechModels()
         }
@@ -773,15 +748,6 @@ final class AppModel: ObservableObject {
         }
         refreshHistory()
         completeTermination(false)
-
-        switch error as? RecorderError {
-        case .screenPermissionDenied:
-            privacyPermission = .screenRecording
-        case .microphonePermissionDenied:
-            privacyPermission = .microphone
-        default:
-            privacyPermission = nil
-        }
     }
 }
 

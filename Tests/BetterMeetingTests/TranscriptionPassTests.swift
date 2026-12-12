@@ -26,6 +26,15 @@ final class TranscriptionPassTests: XCTestCase {
         XCTAssertEqual(TranscriptionPasses.merge([
             segment(0, 2, "uk", -0.2), segment(0, 2, "ru", -0.2)
         ]).first?.lang, "uk")
+        var switched = segment(0, 2, "ru", -0.4)
+        switched.lineScore = -0.05
+        XCTAssertEqual(TranscriptionPasses.merge([segments[0], switched]), [segments[0]], "Old passes require window scores")
+        var original = segments[0]
+        original.lineScore = -0.3
+        XCTAssertEqual(TranscriptionPasses.merge([original, switched]), [switched])
+        var silent = segment(0, 2, "ru", -1.5, silence: 0.9)
+        silent.lineScore = -0.01
+        XCTAssertTrue(TranscriptionPasses.merge([silent]).isEmpty)
     }
 
     func testMergeSkipsSentencesAnotherPassAlreadyCovered() {
@@ -37,6 +46,15 @@ final class TranscriptionPassTests: XCTestCase {
         XCTAssertEqual(TranscriptionPasses.merge([
             segment(0, 5, "en", -0.2), segment(4, 12, "uk", -0.3)
         ]).map(\.lang), ["en", "uk"])
+        // The first two lines overlap by a second. Their union covers exactly half of a 12 s line.
+        let boundary = 12.0
+        for end in [boundary.nextDown, boundary, boundary.nextUp] {
+            let choice = TranscriptionPasses.merge([
+                segment(0, 3, "en", -0.1), segment(2, 6, "en", -0.2),
+                segment(0, end, "uk", -0.3), segment(6, 14, "ru", -0.4)
+            ])
+            XCTAssertEqual(choice.dropFirst(2).first?.lang, end < boundary ? "ru" : "uk")
+        }
         // A copy that ends 0.5 s later reaches less than 1 s past the cursor, so the pause after it does not bring it back.
         XCTAssertEqual(TranscriptionPasses.merge([
             segment(3, 9.5, "en", -0.2), segment(3, 10, "uk", -0.25), segment(12, 16, "ru", -0.3)
@@ -87,8 +105,7 @@ final class TranscriptionPassTests: XCTestCase {
     }
 
     func testSinglePassDropsSilenceButKeepsEveryOtherLine() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let audio = root.appendingPathComponent("audio.m4a")
         try Data([1]).write(to: audio)
         let transcript = try await TranscriptionPasses.run(audioURL: audio, languages: ["en"], progressHandler: { _ in }) { _, _ in
@@ -130,8 +147,7 @@ final class TranscriptionPassTests: XCTestCase {
     }
 
     func testInterruptedPassesResumeAndChangedInputsInvalidateCache() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let audio = root.appendingPathComponent("audio.m4a")
         try Data([1, 2, 3]).write(to: audio)
         let languages = ["uk", "ru", "en"]
@@ -203,8 +219,7 @@ final class TranscriptionPassTests: XCTestCase {
     }
 
     func testOnlyDetectedCandidatesGetPasses() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let audio = root.appendingPathComponent("audio.m4a")
         try Data([1]).write(to: audio)
         let cases: [(windows: [[String: Float]], passes: [String], reports: [String])] = [
@@ -286,26 +301,28 @@ final class TranscriptionPassTests: XCTestCase {
         half[2] = -1
         let boxed = (0..<3).map { half[$0].doubleValue }
         let expected = Float(exp(boxed[1] - 7) / boxed.reduce(0) { $0 + exp($1 - 7) })
-        XCTAssertEqual(SpeechProbabilityDecoder.probability(of: 1, in: half), expected)
+        XCTAssertEqual(try SpeechProbabilityDecoder.probability(of: 1, in: half), expected)
+        XCTAssertThrowsError(try SpeechProbabilityDecoder.probability(of: half.count, in: half))
         // A model that emits single precision must not trap on the half-precision fast path.
         let single = try MLMultiArray(shape: [1, 1, 3], dataType: .float32)
         for index in 0..<3 { single[index] = half[index] }
-        XCTAssertEqual(SpeechProbabilityDecoder.probability(of: 1, in: single), expected)
+        XCTAssertEqual(try SpeechProbabilityDecoder.probability(of: 1, in: single), expected)
     }
 
     func testFailedWhisperChunkFailsThePass() async throws {
         // Without model files every 30 s chunk fails; WhisperKit only logs a failed chunk and returns the others.
         let whisper = try await MeetingWhisperKit(verbose: false, load: false, download: false)
         let samples = [Float](repeating: 0, count: WhisperKit.sampleRate * 70)
+        var chunks: [AudioChunk] = []
         do {
-            let results = try await whisper.transcribe(audioArray: samples, decodeOptions: SpeechSettings().decodingOptions(language: "en"))
+            let results = try await whisper.transcribePass(samples, options: SpeechSettings().decodingOptions(language: "en"), chunks: &chunks)
             XCTFail("A failed chunk must fail the pass, not save a transcript with a gap: \(results.count) results")
         } catch WhisperError.modelsUnavailable {}
+        XCTAssertGreaterThan(chunks.count, 1)
     }
 
     func testCancellationKeepsOnlyCompletedPasses() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let audio = root.appendingPathComponent("audio.m4a")
         try Data([1]).write(to: audio)
         let task = Task {
@@ -328,8 +345,7 @@ final class TranscriptionPassTests: XCTestCase {
 
     @MainActor
     func testLanguagePreferencePersists() throws {
-        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingLanguages")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, _) = try temporaryDefaults("BetterMeetingLanguages")
         XCTAssertEqual(makeModel(defaults).transcriptionLanguages, ["uk", "ru", "en"])
         let model = makeModel(defaults)
         model.transcriptionLanguages = ["ja", "en"]
@@ -354,8 +370,7 @@ final class TranscriptionPassTests: XCTestCase {
     }
 
     func testVocabularyChangesInvalidatePassCache() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let audio = root.appendingPathComponent("audio.m4a")
         try Data([1]).write(to: audio)
         for (hints, shouldRun) in [("", true), ("Anna, Approck", true), (" Anna, Approck ", false), ("", true)] {
