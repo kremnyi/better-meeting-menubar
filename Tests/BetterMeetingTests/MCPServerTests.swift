@@ -189,6 +189,10 @@ final class MCPServerTests: XCTestCase {
         XCTAssertTrue(first.contains("[00:00:10] word"), first)
         XCTAssertTrue(first.hasSuffix("Call get_transcript with from \"00:00:20\" to read more.]"), first)
         XCTAssertTrue(MeetingTools.markdown(pasted, from: 20, to: .infinity, limit: 100).hasSuffix("[00:00:20] After"))
+
+        let edited = "[00:00:10] A\n" + String(repeating: "note ", count: 40) + "\n[00:00:20] Next"
+        let page = MeetingTools.markdown(edited, from: 10, to: .infinity, limit: 80, turns: true)
+        XCTAssertTrue(page.hasSuffix("with from \"00:00:20\" to read more.]"), page)
     }
 
     /// One line per segment repeats the timecode and speaker every few words; turns must join only a speaker's own
@@ -209,7 +213,7 @@ final class MCPServerTests: XCTestCase {
             [00:01:41] Bob: Stay apart.
             [00:01:42] Bob: But Bob's lines join.
             """
-        XCTAssertEqual(MeetingTools.turns(markdown), """
+        XCTAssertEqual(MeetingTools.markdown(markdown, from: 0, to: .infinity, turns: true), """
             ## Transcript
             [00:00:10] [uk] Speaker 1: Hello. Shall we start?
             [00:00:14] Speaker 2: Yes.
@@ -220,6 +224,8 @@ final class MCPServerTests: XCTestCase {
             [00:01:40] Anna: Names typed in by hand.
             [00:01:41] Bob: Stay apart. But Bob's lines join.
             """)
+        let crlf = "[00:00:10] Hello.\r\n[00:00:12] Ready?\r\n"
+        XCTAssertEqual(MeetingTools.markdown(crlf, from: 0, to: .infinity, turns: true), "[00:00:10] Hello. Ready?\r\n")
     }
 
     /// A turn keeps only its first timecode, so a range that starts inside a turn must still get the turn's later lines.
@@ -398,6 +404,7 @@ final class MCPServerTests: XCTestCase {
     /// The prompt goes to an AI app that runs its commands in a shell, so a path with quotes, a backslash and
     /// spaces must reach the server command as one argument.
     /// Options → AI apps shows which app connected and which last read meetings. A request the switch refuses is not a read.
+    @MainActor
     func testConnectionAndReadsAreLoggedForTheAIAppsPage() async throws {
         let (log, suite, tempRoot) = try makeTempDefaults("MCPUseLog")
         defer { removeTempDefaults(log, suite: suite, root: tempRoot) }
