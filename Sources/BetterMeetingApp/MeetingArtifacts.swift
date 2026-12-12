@@ -177,17 +177,18 @@ enum MeetingArtifacts {
 
     private static func availableDirectory(in root: URL, named baseName: String, current: URL? = nil) -> URL {
         // Keep whole characters and leave room for a collision suffix within 255 UTF-8 bytes.
-        var bytes = 0
+        var remaining = 255 - 1 - String(Int.max).utf8.count
         let baseName = String(baseName.prefix {
-            bytes += $0.utf8.count
-            return bytes <= 255 - 1 - String(Int.max).utf8.count
+            remaining -= $0.utf8.count
+            return remaining >= 0
         })
         var candidate = root.appendingPathComponent(baseName, isDirectory: true)
         var suffix = 2
 
         // The default volume ignores case, so a case-only rename finds its own folder.
-        while candidate.standardizedFileURL.path.caseInsensitiveCompare(current?.standardizedFileURL.path ?? "") != .orderedSame
-                && FileManager.default.fileExists(atPath: candidate.path) {
+        let currentPath = current?.standardizedFileURL.path
+        while FileManager.default.fileExists(atPath: candidate.path),
+              currentPath?.caseInsensitiveCompare(candidate.standardizedFileURL.path) != .orderedSame {
             candidate = root.appendingPathComponent("\(baseName) \(suffix)", isDirectory: true)
             suffix += 1
         }
@@ -250,26 +251,24 @@ enum MeetingArtifacts {
         defer { transcriptLock.unlock() }
         try recoverTranscript(in: meeting.folderURL)
         let fm = FileManager.default
-        let originals = try transcriptFiles.map { try Data(contentsOf: meeting.folderURL.appendingPathComponent($0)) }
-        let staging = meeting.folderURL.appendingPathComponent(".transcript-\(UUID().uuidString)")
+        let folder = meeting.folderURL
+        let originals = try transcriptFiles.map { try Data(contentsOf: folder.appendingPathComponent($0)) }
+        let staging = folder.appendingPathComponent(".transcript-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: staging, withIntermediateDirectories: false)
-        do {
-            try write(title: meeting.title, recordedAt: meeting.recordedAt, duration: duration,
-                      segments: segments, titleWasProvided: meeting.titleWasProvided, speechSettings: speechSettings,
-                      recordingFilename: recordingURL(in: meeting.folderURL).lastPathComponent, to: staging)
-            // Keep durable backups until all replacements succeed, including across an interrupted write.
-            for (name, original) in zip(transcriptFiles, originals) {
-                try original.write(to: staging.appendingPathComponent("previous-" + name), options: .atomic)
-            }
-        } catch {
-            try? fm.removeItem(at: staging)
-            throw error
+        var keepBackup = false
+        defer { if !keepBackup { try? fm.removeItem(at: staging) } }
+        try write(title: meeting.title, recordedAt: meeting.recordedAt, duration: duration,
+                  segments: segments, titleWasProvided: meeting.titleWasProvided, speechSettings: speechSettings,
+                  recordingFilename: recordingURL(in: folder).lastPathComponent, to: staging)
+        // Keep durable backups until all replacements succeed, including across an interrupted write.
+        for (name, original) in zip(transcriptFiles, originals) {
+            try original.write(to: staging.appendingPathComponent("previous-" + name), options: .atomic)
         }
         var replaced = 0
         do {
             for name in transcriptFiles {
                 let data = try Data(contentsOf: staging.appendingPathComponent(name))
-                try data.write(to: meeting.folderURL.appendingPathComponent(name), options: .atomic)
+                try data.write(to: folder.appendingPathComponent(name), options: .atomic)
                 replaced += 1
             }
             // A crash after this marker must keep the new, complete set of files.
@@ -277,15 +276,14 @@ enum MeetingArtifacts {
         } catch {
             do {
                 for (name, original) in zip(transcriptFiles, originals).prefix(replaced) {
-                    try original.write(to: meeting.folderURL.appendingPathComponent(name), options: .atomic)
+                    try original.write(to: folder.appendingPathComponent(name), options: .atomic)
                 }
             } catch {
+                keepBackup = true
                 throw MeetingActionError.transcriptRecovery(staging)
             }
-            try? fm.removeItem(at: staging)
             throw error
         }
-        try? fm.removeItem(at: staging)
     }
 
     /// Serialize with live replacements so a history scan cannot undo one.
@@ -302,28 +300,25 @@ enum MeetingArtifacts {
         // Multiple abandoned attempts from older builds need manual recovery; retain every backup.
         guard pending.count <= 1 else { throw MeetingActionError.transcriptRecovery(pending[0]) }
         for staging in stages {
-            if staging == pending.first {
-                do {
+            do {
+                if staging == pending.first {
                     let originals = try transcriptFiles.map { try Data(contentsOf: staging.appendingPathComponent("previous-" + $0)) }
                     for (name, data) in zip(transcriptFiles, originals) {
                         try data.write(to: folder.appendingPathComponent(name), options: .atomic)
                     }
-                } catch {
-                    throw MeetingActionError.transcriptRecovery(staging)
                 }
+                // Treat cleanup failure as pending recovery, so a later edit cannot be rolled back.
+                try fm.removeItem(at: staging)
+            } catch {
+                throw MeetingActionError.transcriptRecovery(staging)
             }
-            // Treat cleanup failure as pending recovery, so a later edit cannot be rolled back.
-            do { try fm.removeItem(at: staging) }
-            catch { throw MeetingActionError.transcriptRecovery(staging) }
         }
     }
 
     private static func manifest(in folder: URL) -> MeetingManifest? {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return (try? Data(contentsOf: folder.appendingPathComponent("metadata.json"))).flatMap {
-            try? decoder.decode(MeetingManifest.self, from: $0)
-        }
+        return try? decoder.decode(MeetingManifest.self, from: Data(contentsOf: folder.appendingPathComponent("metadata.json")))
     }
 
     /// The speech settings saved with the meeting, for a new run of it.
@@ -373,6 +368,8 @@ enum MeetingArtifacts {
     /// Marker counts for a scan, by standardized folder; folders without a marker are left out.
     static func attemptCounts(of meetings: [MeetingHistoryItem]) -> [URL: Int] {
         meetings.reduce(into: [:]) { counts, meeting in
+            // Most meetings have no marker. Avoid constructing a file-read error for each of them.
+            guard FileManager.default.fileExists(atPath: meeting.folderURL.path + "/" + attemptMarkerName) else { return }
             let count = attempts(in: meeting.folderURL)
             if count > 0 { counts[meeting.folderURL.standardizedFileURL] = count }
         }
@@ -383,10 +380,8 @@ enum MeetingArtifacts {
     }
 
     static func recordingURL(in folder: URL) -> URL {
-        let filename = mediaFilenames.first {
-            FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path)
-        } ?? "recording.mp4"
-        return folder.appendingPathComponent(filename)
+        mediaFilenames.lazy.map(folder.appendingPathComponent)
+            .first { FileManager.default.fileExists(atPath: $0.path) } ?? folder.appendingPathComponent("recording.mp4")
     }
 
     static func removeFolderWithoutMedia(_ folder: URL) -> Bool {
@@ -412,16 +407,15 @@ enum MeetingArtifacts {
         guard values?.isDirectory == true else { return nil }
         let manifest = Self.manifest(in: folder)
         let hasMarkdown = FileManager.default.fileExists(atPath: folder.appendingPathComponent("transcript.md").path)
-        let hasTranscripts = hasMarkdown
+        let complete = recoveryFolder == nil && manifest != nil && manifest?.transcriptionComplete != false && hasMarkdown
             && FileManager.default.fileExists(atPath: folder.appendingPathComponent("transcript.json").path)
-        let complete = recoveryFolder == nil && manifest != nil && manifest?.transcriptionComplete != false && hasTranscripts
         guard complete || hasMedia(in: folder) || recoveryFolder != nil else { return nil }
 
-        let nameParts = folder.lastPathComponent.components(separatedBy: " — ")
+        let nameParts = manifest == nil ? folder.lastPathComponent.components(separatedBy: " — ") : []
 
         return MeetingHistoryItem(
             title: manifest?.title ?? (nameParts.count > 1 ? nameParts.dropFirst().joined(separator: " — ") : folder.lastPathComponent),
-            recordedAt: manifest?.recordedAt ?? folderDateFormatter.date(from: nameParts[0]) ?? values?.creationDate ?? .distantPast,
+            recordedAt: manifest?.recordedAt ?? nameParts.first.flatMap(folderDateFormatter.date(from:)) ?? values?.creationDate ?? .distantPast,
             duration: manifest?.duration ?? 0,
             folderURL: folder,
             needsTranscription: !complete,
@@ -440,29 +434,22 @@ enum MeetingArtifacts {
         recordingFilename: String = "recording.mp4"
     ) -> String {
         let date = DateFormatter.localizedString(from: recordedAt, dateStyle: .long, timeStyle: .short)
-        var lines = [
-            "# \(title)",
-            "",
-            "- Recorded: \(date)",
-            "- Duration: \(Timecode.string(duration))",
-            recordingLink(recordingFilename),
-            "",
-            "## Transcript",
-            "",
-        ]
+        var markdown = """
+        # \(title)
 
-        if segments.isEmpty {
-            lines.append("No speech was detected.")
-        } else {
-            lines.append(contentsOf: segments.map { segment in
-                let language = segment.language.map { " [\($0)]" } ?? ""
-                let speaker = segment.speakerLabel.map { " \($0):" } ?? ""
-                return "[\(Timecode.string(segment.start))]\(language)\(speaker) \(segment.text)"
-            })
+        - Recorded: \(date)
+        - Duration: \(Timecode.string(duration))
+        \(recordingLink(recordingFilename))
+
+        ## Transcript
+        """ + "\n\n"
+        if segments.isEmpty { return markdown + "No speech was detected.\n" }
+        for segment in segments {
+            let language = segment.language.map { " [\($0)]" } ?? ""
+            let speaker = segment.speakerLabel.map { " \($0):" } ?? ""
+            markdown += "[\(Timecode.string(segment.start))]\(language)\(speaker) \(segment.text)\n"
         }
-
-        lines.append("")
-        return lines.joined(separator: "\n")
+        return markdown
     }
 
     /// Only filesystem names are shortened; saved titles are not length-limited.
@@ -510,13 +497,19 @@ enum MeetingActionError: LocalizedError {
 }
 
 enum Timecode {
+    private static let digits = (0..<60).map { $0 < 10 ? "0\($0)" : String($0) }
+
+    private static func wholeSeconds(_ interval: TimeInterval) -> Int {
+        max(0, Int(exactly: interval.rounded(.down)) ?? 0)
+    }
+
     static func compact(_ interval: TimeInterval) -> String {
-        let seconds = max(0, Int(exactly: interval.rounded(.down)) ?? 0)
+        let seconds = wholeSeconds(interval)
         return Duration.seconds(seconds).formatted(.time(pattern: seconds < 3_600 ? .minuteSecond : .hourMinuteSecond))
     }
 
     static func readable(_ interval: TimeInterval, locale: Locale = .autoupdatingCurrent) -> String {
-        let seconds = max(0, Int(exactly: interval.rounded(.down)) ?? 0)
+        let seconds = wholeSeconds(interval)
         let duration = Duration.seconds(seconds)
         return seconds < 60
             ? duration.formatted(.units(allowed: [.seconds], width: .abbreviated).locale(locale))
@@ -525,9 +518,9 @@ enum Timecode {
 
     /// HH:MM:SS with ASCII digits; hours past 99 grow without grouping. Built by hand: Duration.formatted costs about 30 µs a call.
     static func string(_ interval: TimeInterval) -> String {
-        let seconds = max(0, Int(exactly: interval.rounded(.down)) ?? 0)
-        let hours = seconds / 3_600, minutes = seconds / 60 % 60, rest = seconds % 60
-        return (hours < 10 ? "0" : "") + String(hours) + (minutes < 10 ? ":0" : ":") + String(minutes)
-            + (rest < 10 ? ":0" : ":") + String(rest)
+        let seconds = wholeSeconds(interval)
+        let hours = seconds / 3_600
+        let prefix = hours < digits.count ? digits[hours] : String(hours)
+        return "\(prefix):\(digits[seconds / 60 % 60]):\(digits[seconds % 60])"
     }
 }
