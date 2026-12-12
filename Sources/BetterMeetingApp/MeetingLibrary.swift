@@ -78,8 +78,6 @@ final class MeetingLibrary: Sendable {
     /// Typing re-ranks the whole library on every keystroke; re-reading and re-tokenizing all transcripts each time is too slow.
     private let searchCache = OSAllocatedUnfairLock(initialState: SearchSnapshot())
 
-    var hasSearchIndex: Bool { searchCache.withLock { !$0.entries.isEmpty } }
-
     func search(_ meetings: [MeetingHistoryItem], query: String) -> [MeetingHistoryItem] {
         ranked(meetings, query: query).meetings
     }
@@ -97,16 +95,18 @@ final class MeetingLibrary: Sendable {
         let old = searchCache.withLock { $0 }
         // Check file stamps in parallel too. On a warm search they cost more than ranking.
         let changes = OSAllocatedUnfairLock(initialState: SearchSnapshot())
-        for start in stride(from: 0, to: meetings.count, by: 16) {
+        let batchSize = 32
+        for start in stride(from: 0, to: meetings.count, by: batchSize) {
             guard !Task.isCancelled else { return nil }
-            DispatchQueue.concurrentPerform(iterations: min(16, meetings.count - start)) { offset in
+            DispatchQueue.concurrentPerform(iterations: min(batchSize, meetings.count - start)) { offset in
                 let meeting = meetings[start + offset]
                 let folder = meeting.folderURL
                 let path = folder.path
                 let key = SearchKey(title: meeting.title, transcript: Stamp(path + "/transcript.md"), calendar: Stamp(path + "/calendar.json"))
                 guard old.entries[folder]?.key != key else { return }
                 let file = folder.appendingPathComponent("transcript.md")
-                let index = MeetingSearch.Index(title: meeting.title, calendar: MeetingCalendar.searchFields(in: folder),
+                let fields = key.calendar == nil ? [] : MeetingCalendar.searchFields(in: folder)
+                let index = MeetingSearch.Index(title: meeting.title, calendar: fields,
                                                 transcript: (try? Data(contentsOf: file)) ?? Data())
                 changes.withLock { $0.entries[folder] = (key, index) }
             }
@@ -167,28 +167,12 @@ enum MeetingSearch {
 
         init(title: String, calendar: [String], transcript: Data) {
             digest = MeetingSearch.digest(transcript)
-            var slots: [String: Int32] = [:]
-            // Keep the original line offsets, but tokenize each field only once.
-            // Split on the LF byte, including in CRLF files. Keep the BOM and empty lines in the byte offsets.
-            let text = String(validating: transcript, as: UTF8.self) ?? ""
-            let raw = text.utf8.split(separator: 10, omittingEmptySubsequences: false).map { String(decoding: $0, as: UTF8.self) }
-            let start = raw.firstIndex { $0.hasPrefix("## Transcript") }.map { $0 + 1 } ?? 0
-            let body = raw[start...]
-            var offset = raw[..<start].reduce(0) { $0 + $1.utf8.count + 1 }
-            var first = 0
-            var line = start
-            func endLine() {
-                let end = offset + raw[line].utf8.count
-                lines.append(Line(bytes: offset..<end, words: first..<sequence.count))
-                offset = end + 1
-                first = sequence.count
-                line += 1
-            }
+            var slots: [Data: Int32] = [:]
             func add(_ text: String, weight: Float, newline: () -> Void = {}) {
                 forEachToken(in: text) { word in
                     // All forms of a stem share an ID. Stem each spelling once.
                     let id = slots[word] ?? {
-                        let stem = MeetingSearch.stem(word)
+                        let stem = MeetingSearch.stem(String(decoding: word, as: UTF8.self))
                         let id = terms[stem] ?? Int32(counts.count)
                         if Int(id) == counts.count {
                             terms[stem] = id
@@ -206,9 +190,20 @@ enum MeetingSearch {
             sequence.append(-1)
             add(calendar.joined(separator: "\n"), weight: 3)
             sequence.append(-1)
-            first = sequence.count
-            if !body.isEmpty {
-                add(body.map(spokenPart).joined(separator: "\n"), weight: 1, newline: endLine)
+            // Split on LF bytes so the original ranges include any BOM and CRLF bytes.
+            guard var text = String(validating: transcript, as: UTF8.self) else { return }
+            text.withUTF8 { bytes in
+                let raw = bytes.split(separator: 10, omittingEmptySubsequences: false)
+                var line = raw.firstIndex { $0.starts(with: "## Transcript".utf8) }.map { $0 + 1 } ?? 0
+                guard line < raw.endIndex else { return }
+                var first = sequence.count
+                func endLine() {
+                    lines.append(Line(bytes: raw[line].indices, words: first..<sequence.count))
+                    first = sequence.count
+                    line += 1
+                }
+                let body = raw[line...].map { spokenPart(String(decoding: $0, as: UTF8.self)) }
+                add(body.joined(separator: "\n"), weight: 1, newline: endLine)
                 endLine()
             }
         }
@@ -297,7 +292,7 @@ enum MeetingSearch {
     static func rank(_ text: String, indexes: [Index], vocabulary: [String])
         -> (order: [Int], query: Query)? {
         var words: [String] = []
-        forEachToken(in: text) { words.append($0) }
+        forEachToken(in: text) { words.append(String(decoding: $0, as: UTF8.self)) }
         guard !words.isEmpty, !indexes.isEmpty else { return nil }
         let stemmed = words.map(stem)
         var variants = stemmed.map { [$0: Float(1)] }
@@ -350,7 +345,7 @@ enum MeetingSearch {
     /// Lowercase words without accents; letters and digits only. An apostrophe joins a word, as in "п'ять".
     /// Works on UTF-8 bytes, about six times faster than walking Unicode scalars over a whole transcript.
     /// Any non-ASCII letter counts as a word byte; only the Latin-1 and general punctuation blocks ("«", "—", "…") split.
-    private static func forEachToken(in text: String, _ emit: (String) -> Void, newline: () -> Void = {}) {
+    private static func forEachToken(in text: String, _ emit: (Data) -> Void, newline: () -> Void = {}) {
         // Foundation returns an NSString. Convert it in bulk instead of copying one Unicode scalar at a time.
         let folded = text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil) as NSString
         guard let data = folded.data(using: String.Encoding.utf8.rawValue) else { return }
@@ -360,8 +355,9 @@ enum MeetingSearch {
             var apostrophe = false
             func finish(at end: Int) {
                 guard start < end else { return }
-                let word = UnsafeBufferPointer(rebasing: bytes[start..<end])
-                emit(apostrophe ? String(decoding: word.filter { $0 != 0x27 }, as: UTF8.self) : String(decoding: word, as: UTF8.self))
+                // Hash the original bytes. Only distinct spellings need Swift strings and Unicode hashing.
+                let word = data[start..<end]
+                emit(apostrophe ? word.filter { $0 != 0x27 } : word)
                 apostrophe = false
             }
             for (i, byte) in bytes.enumerated() {

@@ -30,12 +30,13 @@ final class MeetingSearchTests: XCTestCase {
         let all = [try make("A", ["Наступної зустрічі обговоримо бюджет"], day: 1),
                    try make("B", ["Назначили встречи на пятницу"], day: 2),
                    try make("C", ["The call was scheduled for Monday"], day: 3),
-                   try make("D", ["Nothing relevant here at all"], day: 4)]
+                   try make("D", ["п'ять cafés"], day: 4)]
         XCTAssertEqual(titles("зустріч", in: all), ["A"])
         XCTAssertEqual(titles("ЗУСТРІЧАМИ", in: all), ["A"])
         XCTAssertEqual(titles("встреча", in: all), ["B"])
         XCTAssertEqual(titles("schedule", in: all), ["C"])
         XCTAssertEqual(titles("Scheduling", in: all), ["C"])
+        XCTAssertEqual(titles("пять cafe\u{301}s", in: all), ["D"])
         XCTAssertEqual(titles("погода", in: all), [], "A different word must not match")
         // Accents and case are ignored: "й" and "ї" fold to "и" and "і".
         XCTAssertEqual(titles("ВСТРЕЧИ", in: all), ["B"])
