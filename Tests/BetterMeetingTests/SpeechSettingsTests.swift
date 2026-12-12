@@ -3,8 +3,7 @@ import XCTest
 
 final class SpeechSettingsTests: XCTestCase {
     func testModelAndDecodingChangesInvalidatePasses() async throws {
-        let folder = makeTempRoot()
-        defer { removeTempRoot(folder) }
+        let folder = temporaryRoot()
         let audio = folder.appendingPathComponent("audio.m4a")
         try Data([1]).write(to: audio)
         var settings = SpeechSettings()
@@ -55,8 +54,7 @@ final class SpeechSettingsTests: XCTestCase {
         XCTAssertEqual(settings.selectedEngine, .parakeet)
         XCTAssertEqual(settings.model, .small)
         XCTAssertEqual(settings.withResolvedEngine.engine, .parakeet, "New meetings record the engine that ran")
-        let folder = makeTempRoot()
-        defer { removeTempRoot(folder) }
+        let folder = temporaryRoot()
         try MeetingArtifacts.writeMetadata(title: "Old", recordedAt: Date(), duration: 60, speechSettings: settings, to: folder)
         XCTAssertEqual(MeetingArtifacts.speechSettings(in: folder, preferences: SpeechSettings())?.engine, .whisper,
                        "Meetings saved without an engine were transcribed by Whisper")
@@ -74,8 +72,7 @@ final class SpeechSettingsTests: XCTestCase {
 
     @MainActor
     func testSavedLanguagesParakeetLacksKeepWhisper() throws {
-        let (defaults, suite, root) = try makeTempDefaults("SpeechSettingsLanguages")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, _) = try temporaryDefaults("SpeechSettingsLanguages")
         defaults.set(["ja", "en"], forKey: "transcriptionLanguages")
         XCTAssertEqual(makeModel(defaults).speechSettings.engine, .whisper)
         defaults.removeObject(forKey: "speechSettings")
@@ -94,8 +91,7 @@ final class SpeechSettingsTests: XCTestCase {
 
     @MainActor
     func testSettingsPersistWithDefaultsAndMeeting() throws {
-        let (defaults, suite, root) = try makeTempDefaults("SpeechSettings")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("SpeechSettings")
         let model = makeModel(defaults)
         XCTAssertEqual(model.speechSettings.model, .turbo)
         XCTAssertEqual(model.speechSettings.selectedEngine, .parakeet)

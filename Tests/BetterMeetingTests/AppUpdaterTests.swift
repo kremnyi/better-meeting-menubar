@@ -7,8 +7,7 @@ import XCTest
 final class AppUpdaterTests: XCTestCase {
     @MainActor
     func testPreservesUpdateOptIn() throws {
-        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingUpdates")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, _) = try temporaryDefaults("BetterMeetingUpdates")
         XCTAssertFalse(makeModel(defaults).automaticUpdateChecks)
         defaults.set(true, forKey: "checkUpdatesOnLaunch")
         let model = makeModel(defaults)
@@ -19,8 +18,7 @@ final class AppUpdaterTests: XCTestCase {
 
     @MainActor
     func testBetaChannelOptInDefaultsOffAndAppliesToUpdater() throws {
-        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingUpdates")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, _) = try temporaryDefaults("BetterMeetingUpdates")
         let model = makeModel(defaults)
         XCTAssertFalse(model.betaUpdates)
         let updater = SPUUpdater(hostBundle: .main, applicationBundle: .main, userDriver: model.updates, delegate: model.updates)

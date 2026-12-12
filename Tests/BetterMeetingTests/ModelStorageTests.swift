@@ -4,8 +4,7 @@ import CoreML
 
 final class ModelStorageTests: XCTestCase {
     func testStoredModelsReportInstallationAndSize() throws {
-        let base = makeTempRoot()
-        defer { removeTempRoot(base) }
+        let base = temporaryRoot()
         let whisper = base.appendingPathComponent("models/argmaxinc/whisperkit-coreml/openai_whisper-small")
         for name in ["MelSpectrogram", "AudioEncoder", "TextDecoder"] {
             try write(Data(repeating: 0, count: 1024), to: whisper.appendingPathComponent("\(name).mlmodelc/coremldata.bin"))
@@ -46,8 +45,7 @@ final class ModelStorageTests: XCTestCase {
     }
 
     func testDeleteStoredModelRemovesOnlyThatFolder() async throws {
-        let base = makeTempRoot()
-        defer { removeTempRoot(base) }
+        let base = temporaryRoot()
         let folder = base.appendingPathComponent("models/argmaxinc/whisperkit-coreml/openai_whisper-small")
         try write("model", to: folder.appendingPathComponent("model.bin"))
         let other = folder.deletingLastPathComponent().appendingPathComponent("openai_whisper-large-v3/model.bin")
@@ -72,8 +70,7 @@ final class ModelStorageTests: XCTestCase {
     }
 
     func testDamagedModelIsRemovedOnlyForCoreMLLoadFailure() async throws {
-        let base = makeTempRoot()
-        defer { removeTempRoot(base) }
+        let base = temporaryRoot()
         let folder = base.appendingPathComponent("model")
         try write("weights", to: folder.appendingPathComponent("weights.bin"))
 

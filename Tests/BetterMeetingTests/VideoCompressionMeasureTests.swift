@@ -44,8 +44,7 @@ final class VideoCompressionRealRecordingTests: XCTestCase {
         guard let path = ProcessInfo.processInfo.environment["BETTER_MEETING_VIDEO_E2E"] else {
             throw XCTSkip("Set BETTER_MEETING_VIDEO_E2E to a copy of a recording.mp4.")
         }
-        let (defaults, suite, root) = try makeTempDefaults("VideoEndToEnd")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("VideoEndToEnd")
         let date = Date(timeIntervalSince1970: 1_780_000_000)
         let settings = SpeechSettings(engine: .whisper, speakerLabels: false)
         let folder = try MeetingArtifacts.createDirectory(in: root, title: "Real recording", recordedAt: date)

@@ -6,8 +6,7 @@ import XCTest
 @MainActor
 final class TranscriptionQueueTests: XCTestCase {
     func testStopRecordingWaitsForCaptureBeforeProcessingOrRestart() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("CaptureStopQueue")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("CaptureStopQueue")
         let date = Date()
         let folder = try MeetingArtifacts.createDirectory(in: root, title: "Still saving", recordedAt: date)
         let recording = folder.appendingPathComponent("recording.mp4")
@@ -63,8 +62,7 @@ final class TranscriptionQueueTests: XCTestCase {
 
     func testRecordingFileThatNeverFinishesFailsOnlyThatMeeting() async throws {
         // A new recording may already run when the file wait fails, so the failure must not take the capture state.
-        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingFileTimeout")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("BetterMeetingFileTimeout")
         let folder = try MeetingArtifacts.createDirectory(in: root, title: "Never saved", recordedAt: Date())
         // The capture leaves its file in the folder; the history scan drops a failed folder that has no recording.
         try Data([1, 2, 3]).write(to: folder.appendingPathComponent("recording.mp4"))
@@ -170,9 +168,7 @@ final class TranscriptionQueueTests: XCTestCase {
     }
 
     func testBusyIdleTimerStillReleasesSpeechModelWhenCaptureEndsUnprocessed() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("ModelUnloadWhileBusy")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
-        let model = makeModel(defaults)
+        let model = try temporaryModel("ModelUnloadWhileBusy")
         var unloads = 0
         model.unloadSpeechModels = { unloads += 1 }
         model.modelUnloadDelay = .milliseconds(20)
@@ -268,8 +264,7 @@ final class TranscriptionQueueTests: XCTestCase {
     }
 
     func testRecordingQueueFailureKeepsRenamedRetryTarget() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("RecordingQueueFailure")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("RecordingQueueFailure")
         let date = Date()
         let settings = SpeechSettings(engine: .whisper, speakerLabels: false)
         let first = try MeetingArtifacts.createDirectory(in: root, title: "First meeting", recordedAt: date)
@@ -326,8 +321,7 @@ final class TranscriptionQueueTests: XCTestCase {
     }
 
     func testRecordingQueuedBehindAFailedJobStillRuns() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("QueueAfterFailure")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("QueueAfterFailure")
         let date = Date()
         let settings = SpeechSettings(engine: .whisper, speakerLabels: false)
         // Unreadable audio and no recording, so the first job fails for real.
@@ -447,8 +441,7 @@ final class TranscriptionQueueTests: XCTestCase {
     }
 
     func testTranscriptionDoesNotWaitForAnotherEnginesDownload() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("OtherEngineDownload")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("OtherEngineDownload")
         let date = Date()
         let whisper = SpeechSettings(engine: .whisper, speakerLabels: false)
         let folder = try MeetingArtifacts.createDirectory(in: root, title: "Whisper meeting", recordedAt: date)
@@ -476,8 +469,7 @@ final class TranscriptionQueueTests: XCTestCase {
     }
 
     func testTranscriptionWaitsForADownloadOfItsModel() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("SameModelDownload")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("SameModelDownload")
         let date = Date()
         let whisper = SpeechSettings(engine: .whisper, speakerLabels: false)
         let folder = try MeetingArtifacts.createDirectory(in: root, title: "Whisper meeting", recordedAt: date)
@@ -544,8 +536,7 @@ final class TranscriptionQueueTests: XCTestCase {
     }
 
     func testRetrySetupDoesNotStartASecondDownloadWhileOptionsDownloads() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("RetryDuringDownload")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("RetryDuringDownload")
         let model = makeModel(defaults)
         await model.historyRefreshTask?.value
         // A failed setup leaves the model unready, as on a Mac that has not downloaded it.
@@ -569,8 +560,7 @@ final class TranscriptionQueueTests: XCTestCase {
     }
 
     func testCancellingAnExportDoesNotCancelTheNextQueuedRecording() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("CancelExportQueue")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("CancelExportQueue")
         let date = Date()
         let settings = SpeechSettings(engine: .whisper, speakerLabels: false)
         var runs: [ProcessingRun] = []

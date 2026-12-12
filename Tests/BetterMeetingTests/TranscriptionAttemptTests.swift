@@ -52,8 +52,7 @@ final class TranscriptionAttemptTests: XCTestCase {
     }
 
     func testMarkerIsWrittenAtJobStartAndRemovedOnCancel() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("AttemptCancel")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("AttemptCancel")
         let folder = try recording(in: root, "Cancelled", unreadable: false)
         try await cacheEnglishTranscript(in: folder, settings: whisper, text: "Never saved.")
         let model = makeModel(defaults)
@@ -73,8 +72,7 @@ final class TranscriptionAttemptTests: XCTestCase {
     }
 
     func testMarkerIsRemovedWhenTheJobFails() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("AttemptFailure")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("AttemptFailure")
         let folder = try recording(in: root, "Failing")
         let model = makeModel(defaults)
         model.processing.enqueue(run(folder))
@@ -84,8 +82,7 @@ final class TranscriptionAttemptTests: XCTestCase {
     }
 
     func testMarkerIsRemovedAndDeathsClearedWhenTheTranscriptIsSaved() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("AttemptSuccess")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("AttemptSuccess")
         let folder = try recording(in: root, "Saved", unreadable: false)
         try await cacheEnglishTranscript(in: folder, settings: whisper, text: "It worked.")
         try setMarker(2, in: folder)
@@ -98,8 +95,7 @@ final class TranscriptionAttemptTests: XCTestCase {
     }
 
     func testNormalQuitDuringAJobIsNotACrash() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("AttemptQuit")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("AttemptQuit")
         let folder = try recording(in: root, "Quit anyway", unreadable: false)
         try await cacheEnglishTranscript(in: folder, settings: whisper, text: "Never saved.")
         let model = makeModel(defaults)
@@ -117,8 +113,7 @@ final class TranscriptionAttemptTests: XCTestCase {
     }
 
     func testLeftoverMarkerCountsDeathsAndTwoHoldTheMeetingOutOfBatches() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("AttemptDeaths")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("AttemptDeaths")
         let once = try recording(in: root, "Died once", index: 0)
         let twice = try recording(in: root, "Died twice", index: 1)
         let clean = try recording(in: root, "Clean", index: 2)
@@ -150,8 +145,7 @@ final class TranscriptionAttemptTests: XCTestCase {
     }
 
     func testManualRunOfAHeldMeetingIsAllowedAndOnlySuccessClearsIt() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("AttemptManual")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("AttemptManual")
         let folder = try recording(in: root, "Held")
         try setMarker(2, in: folder)
         let model = makeModel(defaults)
@@ -171,8 +165,7 @@ final class TranscriptionAttemptTests: XCTestCase {
     }
 
     func testMarkerFileRules() throws {
-        let root = makeTempRoot("AttemptFile")
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot("AttemptFile")
         XCTAssertEqual(MeetingArtifacts.attempts(in: root), 0)
         XCTAssertEqual(MeetingArtifacts.beginAttempt(in: root), 0)
         XCTAssertEqual(MeetingArtifacts.beginAttempt(in: root), 1, "A start that never ended counts as a death")

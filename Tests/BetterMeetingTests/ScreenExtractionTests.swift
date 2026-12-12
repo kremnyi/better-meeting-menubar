@@ -20,8 +20,7 @@ final class ScreenExtractionTests: XCTestCase {
     }
 
     func testAudioOutlastingVideoStillExtractsScreens() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let video = root.appendingPathComponent("recording.mp4")
         try await Self.makeVideo(at: video, audioSeconds: 9)
         let asset = AVURLAsset(url: video)

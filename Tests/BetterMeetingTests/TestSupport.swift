@@ -117,6 +117,25 @@ func removeTempDefaults(_ defaults: UserDefaults, suite: String, root: URL) {
     removeTempRoot(root)
 }
 
+extension XCTestCase {
+    func temporaryRoot(_ label: String = "BetterMeeting") -> URL {
+        let root = makeTempRoot(label)
+        addTeardownBlock { removeTempRoot(root) }
+        return root
+    }
+
+    func temporaryDefaults(_ label: String) throws -> (defaults: UserDefaults, root: URL) {
+        let (defaults, suite, root) = try makeTempDefaults(label)
+        addTeardownBlock { removeTempDefaults(defaults, suite: suite, root: root) }
+        return (defaults, root)
+    }
+
+    @MainActor
+    func temporaryModel(_ label: String) throws -> AppModel {
+        try makeModel(temporaryDefaults(label).defaults)
+    }
+}
+
 func silentBuffer(rate: Double, frames: AVAudioFrameCount) throws -> AVAudioPCMBuffer {
     let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1))
     let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames))

@@ -4,14 +4,14 @@ import Combine
 import CoreMedia
 import Foundation
 import ScreenCaptureKit
+import ServiceManagement
 import SwiftUI
 import XCTest
 @testable import BetterMeetingApp
 
 final class RecoveryTests: XCTestCase {
     func testUnfinishedAndLegacyRecordingsSurviveReload() throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let date = Date(timeIntervalSince1970: 1_788_530_400)
         let folder = try MeetingArtifacts.createDirectory(in: root, title: "Product / sync", recordedAt: date)
         XCTAssertTrue(try MeetingLibrary().meetings(in: root).isEmpty, "A failed start with no recording is not recoverable")
@@ -45,8 +45,7 @@ final class RecoveryTests: XCTestCase {
     }
 
     func testFailedExportKeepsExistingAudio() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let audioURL = root.appendingPathComponent("audio.m4a")
         let original = Data("saved meeting audio".utf8)
         try original.write(to: audioURL)
@@ -67,8 +66,7 @@ final class RecoveryTests: XCTestCase {
     }
 
     func testSuccessfulExportReplacesExistingAudio() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let sourceURL = root.appendingPathComponent("source.wav")
         let buffer = try silentBuffer(rate: 48_000, frames: 4_800)
         do {
@@ -93,8 +91,7 @@ final class RecoveryTests: XCTestCase {
     }
 
     func testWaitsForRecordingToFinishWriting() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let finishedURL = root.appendingPathComponent("finished.m4a")
         let buffer = try silentBuffer(rate: 48_000, frames: 4_800)
         do {
@@ -131,8 +128,7 @@ final class RecoveryTests: XCTestCase {
     }
 
     func testEmptyModelDirectoriesAreNotAReadyCache() throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         for name in ["MelSpectrogram", "AudioEncoder", "TextDecoder"] {
             try FileManager.default.createDirectory(at: root.appendingPathComponent("\(name).mlmodelc"), withIntermediateDirectories: true)
         }
@@ -141,8 +137,7 @@ final class RecoveryTests: XCTestCase {
 
     func testFailedCoreMLLoadClearsOnlyThatModelForRetry() async throws {
         let fm = FileManager.default
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let folder = root.appendingPathComponent("models/argmaxinc/whisperkit-coreml/\(SpeechModel.turbo.rawValue)")
         for name in ["MelSpectrogram", "AudioEncoder", "TextDecoder"] {
             let component = folder.appendingPathComponent("\(name).mlmodelc")
@@ -176,9 +171,7 @@ final class RecoveryTests: XCTestCase {
 
     @MainActor
     func testBackgroundModelSetupCanRetryWithoutTakingOverRecording() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingSetup")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
-        let model = makeModel(defaults)
+        let model = try temporaryModel("BetterMeetingSetup")
         model.meetingTitle = "Next meeting"
         model.prepareSpeechModel { _ in throw URLError(.notConnectedToInternet) }
         let first = try XCTUnwrap(model.modelPreparationTask)
@@ -209,9 +202,7 @@ final class RecoveryTests: XCTestCase {
 
     @MainActor
     func testChangingSetupReplacesRunningTask() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingSetupReplace")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
-        let model = makeModel(defaults)
+        let model = try temporaryModel("BetterMeetingSetupReplace")
         var replacedRan = false
         model.prepareSpeechModel { _ in
             try await Task.sleep(for: .seconds(30))
@@ -229,8 +220,7 @@ final class RecoveryTests: XCTestCase {
     @MainActor
     func testQuitAfterProcessingKeepsTheNormalEventLoop() async throws {
         _ = NSApplication.shared
-        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingQuit")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("BetterMeetingQuit")
         let folder = try MeetingArtifacts.createDirectory(in: root, title: "Quit check", recordedAt: Date())
         try Data([1]).write(to: folder.appendingPathComponent("audio.m4a"))
         let model = makeModel(defaults)
@@ -325,11 +315,9 @@ final class RecoveryTests: XCTestCase {
 
     @MainActor
     func testHistoryRemainsSearchableDuringProcessingAndCancellationShowsRecovery() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingProcessing")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("BetterMeetingProcessing")
         let date = Date(timeIntervalSince1970: 1_788_530_400)
-        let saved = try MeetingArtifacts.createDirectory(in: root, title: "Product sync", recordedAt: date)
-        try MeetingArtifacts.write(title: "Product sync", recordedAt: date, duration: 720, segments: [], to: saved)
+        try saveMeeting("Product sync", in: root, at: date, duration: 720)
         let pending = try MeetingArtifacts.createDirectory(in: root, title: "Release planning", recordedAt: date)
         try Data([1]).write(to: pending.appendingPathComponent("recording.mp4"))
         _ = NSApplication.shared
@@ -369,8 +357,7 @@ final class RecoveryTests: XCTestCase {
 
     @MainActor
     func testBackgroundFailurePersistsAndOffersRetry() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingBackgroundFailure")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("BetterMeetingBackgroundFailure")
         let folder = try MeetingArtifacts.createDirectory(in: root, title: "Background failure", recordedAt: Date())
         try Data([1]).write(to: folder.appendingPathComponent("audio.m4a"))
         let model = makeModel(defaults)
@@ -404,10 +391,8 @@ final class RecoveryTests: XCTestCase {
 
     @MainActor
     func testPermissionFailuresKeepRecoveryVisible() throws {
-        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingPermissions")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
         _ = NSApplication.shared
-        let model = makeModel(defaults)
+        let model = try temporaryModel("BetterMeetingPermissions")
         for (error, permission, title, details): (RecorderError, PrivacyPermission, String, String) in [
             (.screenPermissionDenied, .screenRecording, "Restart Better Meeting", "RecorderError.screenPermissionDenied"),
             (.microphonePermissionDenied, .microphone, "Try again", "RecorderError.microphonePermissionDenied")
@@ -437,10 +422,8 @@ final class RecoveryTests: XCTestCase {
 
     @MainActor
     func testPopoversDoNotResizeMenu() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingLayout")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
         _ = NSApplication.shared
-        let model = makeModel(defaults)
+        let model = try temporaryModel("BetterMeetingLayout")
         await model.historyRefreshTask?.value
         let closed = hostingView(MenuBarControlView(), model: model)
         let presented = hostingView(MenuBarControlView(captureOptionsPresented: true), model: model)
@@ -472,138 +455,128 @@ final class RecoveryTests: XCTestCase {
         }
         let model = makeModel(defaults)
         await model.refreshStoredModels()
-        let meeting = MeetingHistoryItem(
-            title: "Design review", recordedAt: Date(), duration: 60,
-            folderURL: root,
-            needsTranscription: false, titleWasProvided: true
-        )
-        var panels: [(String, AnyView, CGFloat, AppUpdater.Status)] = [
-            ("options", AnyView(CaptureOptionsView(version: "0.3.23")), 360, .unchecked),
-            ("options-current", AnyView(CaptureOptionsView(version: "0.3.23")), 360, .current),
-            ("options-checking", AnyView(CaptureOptionsView(version: "0.3.23")), 360, .checking),
-            ("options-ready", AnyView(CaptureOptionsView(version: "0.3.23")), 360, .ready("0.3.24")),
-            ("options-app", AnyView(CaptureOptionsView(page: .appSettings, version: "0.3.23")), 360, .unchecked),
-            ("options-about", AnyView(CaptureOptionsView(page: .about, version: "0.3.23")), 360, .unchecked),
-            ("options-about-dark", AnyView(CaptureOptionsView(page: .about, version: "0.3.23")), 360, .unchecked),
-            ("options-login-enabled", AnyView(CaptureOptionsView(page: .appSettings, launchAtLoginStatus: .enabled, version: "0.3.23")), 360, .unchecked),
-            ("options-login-approval", AnyView(CaptureOptionsView(page: .appSettings, launchAtLoginStatus: .requiresApproval, version: "0.3.23")), 360, .unchecked),
-            ("options-login-error", AnyView(CaptureOptionsView(page: .appSettings, launchAtLoginStatus: .notRegistered, launchAtLoginError: "The operation was denied.", version: "0.3.23")), 360, .unchecked),
-            ("options-login-missing", AnyView(CaptureOptionsView(page: .appSettings, launchAtLoginStatus: .notFound, launchAtLoginError: "Service not found.", version: "0.3.23")), 360, .unchecked),
-            ("options-enabled", AnyView(CaptureOptionsView(version: "0.3.23")), 360, .unchecked),
-            ("options-single-language", AnyView(CaptureOptionsView(page: .advanced, version: "0.3.23")), 360, .unchecked),
-            ("options-many-languages", AnyView(CaptureOptionsView(page: .advanced, version: "0.3.23")), 360, .unchecked),
-            ("language-picker", AnyView(TranscriptionLanguagePicker(languages: .constant(["uk", "ru", "en"]))), 300, .unchecked),
-            ("language-picker-dark", AnyView(TranscriptionLanguagePicker(languages: .constant(["uk", "ru", "en"]))), 300, .unchecked),
-            ("advanced", AnyView(CaptureOptionsView(page: .advanced, version: "0.3.23")), 360, .unchecked),
-            ("advanced-models", AnyView(AdvancedTranscriptionView(
-                settings: .constant(SpeechSettings()), languages: .constant(["uk", "ru", "en"]), hints: .constant("")
-            ).frame(width: 328)), 328, .unchecked),
-            ("advanced-models-dark", AnyView(AdvancedTranscriptionView(
-                settings: .constant(SpeechSettings()), languages: .constant(["uk", "ru", "en"]), hints: .constant("")
-            ).frame(width: 328)), 328, .unchecked),
-            ("advanced-decoding", AnyView(AdvancedTranscriptionView(
-                settings: .constant(SpeechSettings()), languages: .constant(["uk", "ru", "en"]), hints: .constant("Anna, Approck"), decodingExpanded: true
-            ).frame(width: 328)), 328, .unchecked),
-            ("retranscribe", AnyView(RetranscriptionView(
-                meeting: meeting, languages: ["uk", "ru", "en"],
-                hints: "", settings: SpeechSettings(), dismiss: {}, start: { _, _, _ in }
-            )), 360, .unchecked),
-            ("retranscribe-advanced", AnyView(RetranscriptionView(
-                meeting: meeting, languages: ["uk", "ru", "en"],
-                hints: "Anna, Approck", settings: SpeechSettings(), advancedPresented: true,
-                dismiss: {}, start: { _, _, _ in }
-            )), 360, .unchecked)
-        ]
-        for (name, status): (String, AppUpdater.Status) in [
-            ("unchecked", .unchecked), ("checking", .checking), ("current", .current),
-            ("available", .available("0.3.24")), ("downloaded", .downloaded("0.3.24")),
-            ("downloading", .downloading), ("preparing", .preparing),
-            ("ready", .ready("0.3.24")), ("installing", .installing), ("failed", .failed)
-        ] {
-            panels.append(("updates-\(name)", AnyView(UpdateOptionsView(updates: model.updates, version: "0.3.23").frame(width: 328)), 328, status))
-        }
-        panels.append(("updates-development", AnyView(UpdateOptionsView(
-            updates: model.updates, version: nil
-        ).frame(width: 328)), 328, .unchecked))
-        panels.append(("options-update-error", AnyView(CaptureOptionsView(page: .appSettings, version: "0.3.23")), 360, .failed))
-        var optionsHeight: CGFloat?
-        var appHeight: CGFloat?
-        var updatesHeight: CGFloat?
-        for (name, content, width, status) in panels {
-            model.updates.canCheckForUpdates = status != .checking
-            if case .ready = status { model.updates.showReady(toInstallAndRelaunch: { _ in }) }
-            else { model.updates.dismissUpdateInstallation() }
-            model.updates.status = status
-            if name == "options-update-error" {
-                model.updates.showUpdaterError(NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet,
-                    userInfo: [NSLocalizedDescriptionKey: "The update could not be downloaded because the internet connection was lost. Check your connection and try again. Your installed version is unchanged."])) {}
-            }
-            model.speechSettings.speakerLabels = name == "options-enabled"
-            model.exportAfterRecording = name == "options-enabled"
-            if name == "options-single-language" || name == "options-many-languages" {
-                model.speechSettings.engine = .whisper
-            } else {
-                model.speechSettings.engine = nil
-            }
-            model.transcriptionLanguages = name == "options-single-language" ? ["uk"]
+        let version = "0.3.23"
+        let languages = ["uk", "ru", "en"]
+        let updates = model.updates
+        model.speechSettings.speakerLabels = false
+        model.speechSettings.engine = nil
+        model.exportAfterRecording = false
+        model.transcriptionLanguages = languages
 
-                : name == "options-many-languages" ? ["uk", "ru", "en", "fr", "de", "es", "pt", "ja"]
-                : ["uk", "ru", "en"]
-            let view = hostingView(content, model: model, scheme: name.hasSuffix("-dark") ? .dark : .light)
-            XCTAssertEqual(view.fittingSize.width, width, "\(name) must keep its panel width")
-            XCTAssertGreaterThan(view.fittingSize.height, 0)
-            if ["options", "options-current", "options-checking", "options-ready"].contains(name) {
-                XCTAssertLessThanOrEqual(view.fittingSize.height, 401, "Options must stay compact")
-                if let optionsHeight { XCTAssertEqual(view.fittingSize.height, optionsHeight, "Update states must not resize Options") }
-                else { optionsHeight = view.fittingSize.height }
-            }
-            if name == "advanced" {
-                XCTAssertLessThanOrEqual(view.fittingSize.height, 600, "Models stays visible; Decoding must stay collapsed")
-            }
-            if name.hasPrefix("options-about") {
-                XCTAssertLessThanOrEqual(view.fittingSize.height, 420, "About must fit the menu without scrolling")
-            }
-            if name == "options-app" {
-                XCTAssertLessThanOrEqual(view.fittingSize.height, 300, "App settings must stay compact")
-                appHeight = view.fittingSize.height
-            }
-            if name == "options-update-error", let appHeight {
-                XCTAssertGreaterThan(view.fittingSize.height, appHeight, "Error details must remain visible inline")
-            }
-            if ["updates-unchecked", "updates-checking", "updates-current", "updates-failed"].contains(name) {
-                XCTAssertLessThanOrEqual(view.fittingSize.height, 60, "Update controls must stay compact")
-                if let updatesHeight { XCTAssertEqual(view.fittingSize.height, updatesHeight, "Checking must not resize update controls") }
-                else { updatesHeight = view.fittingSize.height }
-            }
+        @discardableResult
+        func panel(_ name: String, _ view: NSView, width: CGFloat = 360) throws -> CGFloat {
+            let size = view.fittingSize
+            XCTAssertEqual(size.width, width, "\(name) must keep its panel width")
+            XCTAssertGreaterThan(size.height, 0)
             try writePanelPreview(view, name: name)
+            return size.height
         }
+
+        // Keep both hosts alive through every updater transition, as in the open popover.
+        do {
+            let options = hostingView(CaptureOptionsView(version: version), model: model)
+            let controls = hostingView(UpdateOptionsView(updates: updates, version: version).frame(width: 328), model: model)
+            var optionsHeight: CGFloat?
+            var updatesHeight: CGFloat?
+            for (name, status): (String, AppUpdater.Status) in [
+                ("unchecked", .unchecked), ("checking", .checking), ("current", .current),
+                ("available", .available("0.3.24")), ("downloaded", .downloaded("0.3.24")),
+                ("downloading", .downloading), ("preparing", .preparing),
+                ("ready", .ready("0.3.24")), ("installing", .installing), ("failed", .failed)
+            ] {
+                updates.canCheckForUpdates = status != .checking
+                if case .ready = status { updates.showReady(toInstallAndRelaunch: { _ in }) }
+                else { updates.dismissUpdateInstallation() }
+                updates.status = status
+                await Task.yield()
+                let height = try panel("updates-" + name, controls, width: 328)
+                if [.unchecked, .checking, .current, .failed].contains(status) {
+                    XCTAssertLessThanOrEqual(height, 60, "Update controls must stay compact")
+                    if let updatesHeight { XCTAssertEqual(height, updatesHeight, "Checking must not resize update controls") }
+                    else { updatesHeight = height }
+                }
+                if [.unchecked, .checking, .current, .ready("0.3.24")].contains(status) {
+                    let height = try panel(status == .unchecked ? "options" : "options-" + name, options)
+                    XCTAssertLessThanOrEqual(height, 401, "Options must stay compact")
+                    if let optionsHeight { XCTAssertEqual(height, optionsHeight, "Update states must not resize Options") }
+                    else { optionsHeight = height }
+                }
+            }
+        }
+        updates.status = .unchecked
+        let development = UpdateOptionsView(updates: updates, version: nil).frame(width: 328)
+        try panel("updates-development", hostingView(development, model: model), width: 328)
+
+        @discardableResult
+        func options(_ name: String, _ page: CaptureOptionsView.Page, login: SMAppService.Status? = nil, error: String? = nil) throws -> CGFloat {
+            let view = CaptureOptionsView(page: page, launchAtLoginStatus: login, launchAtLoginError: error, version: version)
+            return try panel(name, hostingView(view, model: model, scheme: name.hasSuffix("-dark") ? .dark : .light))
+        }
+
+        let appHeight = try options("options-app", .appSettings)
+        XCTAssertLessThanOrEqual(appHeight, 300, "App settings must stay compact")
+        try options("options-login-enabled", .appSettings, login: .enabled)
+        try options("options-login-approval", .appSettings, login: .requiresApproval)
+        try options("options-login-error", .appSettings, login: .notRegistered, error: "The operation was denied.")
+        try options("options-login-missing", .appSettings, login: .notFound, error: "Service not found.")
+        model.speechSettings.speakerLabels = true
+        model.exportAfterRecording = true
+        try options("options-enabled", .options)
+        model.speechSettings.speakerLabels = false
+        model.exportAfterRecording = false
+        model.speechSettings.engine = .whisper
+        model.transcriptionLanguages = ["uk"]
+        try options("options-single-language", .advanced)
+        model.transcriptionLanguages = languages + ["fr", "de", "es", "pt", "ja"]
+        try options("options-many-languages", .advanced)
+        model.speechSettings.engine = nil
+        model.transcriptionLanguages = languages
+        let advancedHeight = try options("advanced", .advanced)
+        XCTAssertLessThanOrEqual(advancedHeight, 600, "Models stays visible; Decoding must stay collapsed")
+
+        for scheme in [ColorScheme.light, .dark] {
+            let suffix = scheme == .dark ? "-dark" : ""
+            let about = try options("options-about" + suffix, .about)
+            XCTAssertLessThanOrEqual(about, 420, "About must fit the menu without scrolling")
+            let picker = TranscriptionLanguagePicker(languages: .constant(languages))
+            try panel("language-picker" + suffix, hostingView(picker, model: model, scheme: scheme), width: 300)
+            let models = AdvancedTranscriptionView(settings: .constant(SpeechSettings()), languages: .constant(languages), hints: .constant(""))
+            try panel("advanced-models" + suffix, hostingView(models.frame(width: 328), model: model, scheme: scheme), width: 328)
+        }
+        let hints = "Anna, Approck"
+        let decoding = AdvancedTranscriptionView(settings: .constant(SpeechSettings()), languages: .constant(languages),
+                                                  hints: .constant(hints), decodingExpanded: true)
+        try panel("advanced-decoding", hostingView(decoding.frame(width: 328), model: model), width: 328)
+        let meeting = MeetingHistoryItem(title: "Design review", recordedAt: Date(), duration: 60, folderURL: root,
+                                         needsTranscription: false, titleWasProvided: true)
+        for advanced in [false, true] {
+            let content = RetranscriptionView(meeting: meeting, languages: languages, hints: advanced ? hints : "",
+                                              settings: SpeechSettings(), advancedPresented: advanced, dismiss: {}, start: { _, _, _ in })
+            try panel(advanced ? "retranscribe-advanced" : "retranscribe", hostingView(content, model: model))
+        }
+        updates.showUpdaterError(NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet,
+            userInfo: [NSLocalizedDescriptionKey: "The update could not be downloaded because the internet connection was lost. Check your connection and try again. Your installed version is unchanged."])) {}
+        let errorHeight = try options("options-update-error", .appSettings)
+        XCTAssertGreaterThan(errorHeight, appHeight, "Error details must remain visible inline")
     }
 
     @MainActor
     func testSearchDoesNotResizeMenu() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingSearchLayout")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("BetterMeetingSearchLayout")
         for index in 0..<7 {
             let date = Date(timeIntervalSince1970: Double(index * 60))
-            let folder = try MeetingArtifacts.createDirectory(in: root, title: "Meeting \(index)", recordedAt: date)
-            try MeetingArtifacts.write(title: "Meeting \(index)", recordedAt: date, duration: 60, segments: [], to: folder)
+            try saveMeeting("Meeting \(index)", in: root, at: date)
         }
         _ = NSApplication.shared
         let model = makeModel(defaults)
         await model.historyRefreshTask?.value
-        func size() -> NSSize {
-            NSHostingView(rootView: MenuBarControlView()
-                .environmentObject(model).environmentObject(model.updates)).fittingSize
-        }
-        // Each new menu view refreshes history on appear, and a refresh restarts a pending search.
+        // Opening the menu refreshes history and can restart a pending search.
         func searchFinished() async {
             await model.historyRefreshTask?.value
             await model.historySearchTask?.value
         }
-        let initial = size()
         let menu = hostingView(MenuBarControlView(), model: model)
-        menu.frame = NSRect(origin: .zero, size: initial)
-        menu.layoutSubtreeIfNeeded()
+        let initial = menu.fittingSize
         let field = try XCTUnwrap(searchField(in: menu))
         XCTAssertEqual(field.bounds.width, initial.width - 24, accuracy: 1, "Search must fill the padded content width")
         let window = NSWindow(contentRect: menu.frame, styleMask: .borderless, backing: .buffered, defer: false)
@@ -619,20 +592,20 @@ final class RecoveryTests: XCTestCase {
         let deadline = ContinuousClock.now + .seconds(10)
         while model.historyQuery != "Meeting 1", ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertEqual(model.historyQuery, "Meeting 1")
-        XCTAssertEqual(size(), initial)
+        XCTAssertEqual(menu.fittingSize, initial)
         await searchFinished()
         XCTAssertEqual(model.transcriptionHistory.count, 1)
-        XCTAssertEqual(size(), initial)
+        XCTAssertEqual(menu.fittingSize, initial)
         model.historyQuery = "no such meeting"
         await searchFinished()
         XCTAssertTrue(model.transcriptionHistory.isEmpty)
-        XCTAssertEqual(size(), initial)
+        XCTAssertEqual(menu.fittingSize, initial)
         let cell = try XCTUnwrap(field.cell as? NSSearchFieldCell)
         let clear = try XCTUnwrap(cell.cancelButtonCell)
         clear.performClick(field)
         XCTAssertEqual(model.historyQuery, "")
         XCTAssertEqual(model.transcriptionHistory.count, 7)
-        XCTAssertEqual(size(), initial)
+        XCTAssertEqual(menu.fittingSize, initial)
     }
 
     @MainActor
@@ -659,14 +632,10 @@ final class RecoveryTests: XCTestCase {
     func testHistoryViewportAdaptsToContent() async throws {
         func height(for count: Int) async throws -> CGFloat {
             let (defaults, suite, root) = try makeTempDefaults("BetterMeetingHistory\(count)")
-             defer { removeTempDefaults(defaults, suite: suite, root: root) }
-             for index in 0..<count {
-                 let recordedAt = Date(timeIntervalSince1970: 1_788_611_948 - Double(index))
-                 let folder = try MeetingArtifacts.createDirectory(
-                     in: root, title: "Meeting \(index)", recordedAt: recordedAt
-                 )
-                 try MeetingArtifacts.write(title: "Meeting \(index)", recordedAt: recordedAt, duration: 60, segments: [], to: folder)
-             }
+            defer { removeTempDefaults(defaults, suite: suite, root: root) }
+            for index in 0..<count {
+                try saveMeeting("Meeting \(index)", in: root, at: Date(timeIntervalSince1970: 1_788_611_948 - Double(index)))
+            }
 
             let model = makeModel(defaults)
             await model.historyRefreshTask?.value
@@ -684,15 +653,13 @@ final class RecoveryTests: XCTestCase {
         guard let path = ProcessInfo.processInfo.environment["BETTER_MEETING_PREVIEW_PATH"] else {
             throw XCTSkip("Set BETTER_MEETING_PREVIEW_PATH to render the menu with fictional meetings")
         }
-        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingPreview")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("BetterMeetingPreview")
         let output = root.appendingPathComponent("Better Meetings")
         defaults.set(output, forKey: "outputFolder")
         for (index, title) in ["Product sync", "Release planning", "Design review", "Customer interview"].enumerated() {
             // Three meetings on one day and one the day before, so the preview shows day headings.
             let date = Date(timeIntervalSince1970: 1_788_530_400 - Double(index < 3 ? index * 3_600 : 86_400))
-            let folder = try MeetingArtifacts.createDirectory(in: output, title: title, recordedAt: date)
-            try MeetingArtifacts.write(title: title, recordedAt: date, duration: Double(720 + index * 180), segments: [], to: folder)
+            try saveMeeting(title, in: output, at: date, duration: Double(720 + index * 180))
         }
         _ = NSApplication.shared
         let model = makeModel(defaults)
@@ -730,8 +697,9 @@ final class RecoveryTests: XCTestCase {
                     MenuBarControlView(), model: model, updates: updates,
                     scheme: name == "ready-dark" ? .dark : .light
                 )
-                XCTAssertEqual(updated.fittingSize.width, initialSize.width)
-                XCTAssertEqual(updated.fittingSize.height, initialSize.height, "Update feedback must not resize the menu")
+                let size = updated.fittingSize
+                XCTAssertEqual(size.width, initialSize.width)
+                XCTAssertEqual(size.height, initialSize.height, "Update feedback must not resize the menu")
                 try writePreview(updated, to: URL(fileURLWithPath: panels).appendingPathComponent("menu-update-\(name).png"))
             }
         }
@@ -782,8 +750,7 @@ final class RecoveryTests: XCTestCase {
 
     @MainActor
     func testScreenCaptureStopCallbacksFinishOnceAndAllowAnotherRecording() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let recorder = MeetingRecorder()
         recorder.startCapture = { _ in
             recorder.recordingOutputDidStartRecording(try XCTUnwrap(recorder.recordingOutput))
@@ -856,14 +823,10 @@ final class RecoveryTests: XCTestCase {
     @MainActor
     func testRecordingAudioWarningClearsWithoutResizingOrRepeating() throws {
         _ = NSApplication.shared
-        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingAudioWarning")
-        let model = makeModel(defaults)
+        let model = try temporaryModel("BetterMeetingAudioWarning")
+        defer { model.fail(AppError.missingRecording) }
         var announcements: [String] = []
         model.accessibilityAnnouncement = { announcements.append($0) }
-        defer {
-            model.fail(AppError.missingRecording)
-            removeTempDefaults(defaults, suite: suite, root: root)
-        }
         model.recording.didStart(at: Date())
         var warnings = 0, redraws = 0
         let observations = [model.recording.$audioWarning.sink { if $0 { warnings += 1 } }, model.objectWillChange.sink { redraws += 1 }]
@@ -881,9 +844,9 @@ final class RecoveryTests: XCTestCase {
         model.recording.checkAudio(elapsed: 120, audioDetected: false)
         XCTAssertEqual(warnings, 1)
         XCTAssertEqual(model.state, .recording, "A warning must not stop recording")
-        let warningView = hostingView(view.rootView, model: model)
-        XCTAssertEqual(warningView.fittingSize, initialSize, "The warning must not move the recording controls")
-        try writePanelPreview(warningView, name: "recording-audio-warning")
+        view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(view.fittingSize, initialSize, "The warning must not move the recording controls")
+        try writePanelPreview(view, name: "recording-audio-warning")
         let dark = hostingView(MenuBarControlView(), model: model, scheme: .dark)
         XCTAssertEqual(dark.fittingSize, initialSize)
         try writePanelPreview(dark, name: "recording-audio-warning-dark")
@@ -902,7 +865,7 @@ final class RecoveryTests: XCTestCase {
             XCTAssertFalse(model.recording.audioWarning)
         }
         XCTAssertEqual(warnings, 1)
-        XCTAssertEqual(hostingView(view.rootView, model: model).fittingSize, initialSize)
+        XCTAssertEqual(view.fittingSize, initialSize)
         model.recording.didStart(at: Date())
         model.recording.checkAudio(elapsed: 30, audioDetected: false)
         XCTAssertEqual(warnings, 2, "A new recording must get its own warning")
@@ -915,12 +878,8 @@ final class RecoveryTests: XCTestCase {
 
     @MainActor
     func testRecordingHealthDetectsLostSourcesAndRecoveryDuringSilence() throws {
-        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingSourceHealth")
-        let model = makeModel(defaults)
-        defer {
-            model.fail(AppError.missingRecording)
-            removeTempDefaults(defaults, suite: suite, root: root)
-        }
+        let model = try temporaryModel("BetterMeetingSourceHealth")
+        defer { model.fail(AppError.missingRecording) }
         let recorder = MeetingRecorder()
         let silence = try meterSample(0), tone = try meterSample(0.1)
         let date = Date()
@@ -929,13 +888,14 @@ final class RecoveryTests: XCTestCase {
             try recordLevel(of: tone, on: recorder, type: source, at: start)
         }
         model.recording.didStart(at: date)
-        let initialSize = hostingView(MenuBarControlView(), model: model).fittingSize
+        let view = hostingView(MenuBarControlView(), model: model)
+        let initialSize = view.fittingSize
         try recordLevel(of: silence, on: recorder, type: .audio, at: start.advanced(by: .seconds(30)))
         model.recording.checkAudio(elapsed: 30, audioDetected: recorder.hasDetectedAudio,
                                   health: recorder.audioHealth(at: start.advanced(by: .seconds(30))))
         XCTAssertTrue(model.recording.audioWarning, "Audio heard earlier must not hide a disconnected microphone")
         XCTAssertEqual(model.recording.audioWarningTitle, "Microphone stopped sending audio")
-        XCTAssertEqual(hostingView(MenuBarControlView(), model: model).fittingSize, initialSize)
+        XCTAssertEqual(view.fittingSize, initialSize)
         try recordLevel(of: silence, on: recorder, type: .microphone, at: start.advanced(by: .seconds(30)))
         model.recording.checkAudio(elapsed: 30, audioDetected: recorder.hasDetectedAudio,
                                   health: recorder.audioHealth(at: start.advanced(by: .seconds(30))))
@@ -947,7 +907,7 @@ final class RecoveryTests: XCTestCase {
         model.recording.checkAudio(elapsed: 60, audioDetected: recorder.hasDetectedAudio,
                                   health: recorder.audioHealth(at: start.advanced(by: .seconds(60))))
         XCTAssertEqual(model.recording.audioWarningTitle, "Audio sources stopped sending data")
-        XCTAssertEqual(hostingView(MenuBarControlView(), model: model).fittingSize, initialSize)
+        XCTAssertEqual(view.fittingSize, initialSize)
         XCTAssertEqual(model.state, .recording)
     }
 
@@ -955,12 +915,8 @@ final class RecoveryTests: XCTestCase {
     /// -79 dBFS). Buffers keep arriving, so only the level shows it; the warning must come after a short quiet and leave with speech.
     @MainActor
     func testQuietBuiltInMicrophoneWarnsUntilTheRecordingEnds() throws {
-        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingQuietMicrophone")
-        let model = makeModel(defaults)
-        defer {
-            model.fail(AppError.missingRecording)
-            removeTempDefaults(defaults, suite: suite, root: root)
-        }
+        let model = try temporaryModel("BetterMeetingQuietMicrophone")
+        defer { model.fail(AppError.missingRecording) }
         let recorder = MeetingRecorder()
         recorder.watchesQuietMicrophone = true
         let ducked = try meterSample(0.0001), tone = try meterSample(0.1)
@@ -992,15 +948,11 @@ final class RecoveryTests: XCTestCase {
 
     @MainActor
     func testRecordingDiskPreflightAndWarningRecovery() throws {
-        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingDiskSpace")
-        let model = makeModel(defaults)
-        defer {
-            model.fail(AppError.missingRecording)
-            removeTempDefaults(defaults, suite: suite, root: root)
-        }
+        let model = try temporaryModel("BetterMeetingDiskSpace")
+        defer { model.fail(AppError.missingRecording) }
         XCTAssertThrowsError(try RecordingDiskSpace(availableBytes: 249_999_999).preflight())
         XCTAssertNoThrow(try RecordingDiskSpace(availableBytes: 250_000_000).preflight())
-        XCTAssertNotNil(RecordingDiskSpace.read(at: root.appendingPathComponent("not-created/yet")))
+        XCTAssertNotNil(RecordingDiskSpace.read(at: model.outputRoot.appendingPathComponent("not-created/yet")))
         model.recording.didStart(at: Date())
         var announcements: [String] = []
         model.accessibilityAnnouncement = { announcements.append($0) }
@@ -1021,8 +973,7 @@ final class RecoveryTests: XCTestCase {
 
     @MainActor
     func testRecordingStopsBeforeTheDriveFills() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingDiskStop")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("BetterMeetingDiskStop")
         let date = Date().addingTimeInterval(-150 * 60)
         let settings = SpeechSettings(engine: .whisper, speakerLabels: false)
         let folder = try MeetingArtifacts.createDirectory(in: root, title: "Long meeting", recordedAt: date)
@@ -1050,6 +1001,13 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(stops, 1)
         XCTAssertEqual(model.state, .idle)
         XCTAssertEqual(MeetingArtifacts.meeting(in: folder)?.needsTranscription, false, "The stopped recording transcribes as usual")
+    }
+
+    @discardableResult
+    private func saveMeeting(_ title: String, in root: URL, at date: Date, duration: TimeInterval = 60) throws -> URL {
+        let folder = try MeetingArtifacts.createDirectory(in: root, title: title, recordedAt: date)
+        try MeetingArtifacts.write(title: title, recordedAt: date, duration: duration, segments: [], to: folder)
+        return folder
     }
 
     @MainActor
@@ -1103,14 +1061,12 @@ final class RecoveryTests: XCTestCase {
 
     @MainActor
     func testSearchFindsOlderTitlesAndEditedTranscripts() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingSearch")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("BetterMeetingSearch")
         var oldest: URL?
         for index in 0..<12 {
             let date = Date(timeIntervalSince1970: Double(index * 60))
             let title = index == 0 ? "Café planning" : "Meeting \(index)"
-            let folder = try MeetingArtifacts.createDirectory(in: root, title: title, recordedAt: date)
-            try MeetingArtifacts.write(title: title, recordedAt: date, duration: 0, segments: [], to: folder)
+            let folder = try saveMeeting(title, in: root, at: date, duration: 0)
             if index == 0 { oldest = folder }
         }
         let model = makeModel(defaults)
@@ -1132,13 +1088,11 @@ final class RecoveryTests: XCTestCase {
 
     @MainActor
     func testHistoryRefreshKeepsResultsAndIgnoresAnOldFolderScan() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingHistory")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, root) = try temporaryDefaults("BetterMeetingHistory")
         let oldRoot = root.appendingPathComponent("old")
         let newRoot = root.appendingPathComponent("new")
         for (destination, title) in [(oldRoot, "Old meeting"), (newRoot, "New meeting")] {
-            let folder = try MeetingArtifacts.createDirectory(in: destination, title: title, recordedAt: Date())
-            try MeetingArtifacts.write(title: title, recordedAt: Date(), duration: 60, segments: [], to: folder)
+            try saveMeeting(title, in: destination, at: Date())
         }
         defaults.set(oldRoot, forKey: "outputFolder")
         let model = makeModel(defaults)

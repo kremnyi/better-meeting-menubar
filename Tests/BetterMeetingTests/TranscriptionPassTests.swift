@@ -96,8 +96,7 @@ final class TranscriptionPassTests: XCTestCase {
     }
 
     func testSinglePassDropsSilenceButKeepsEveryOtherLine() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let audio = root.appendingPathComponent("audio.m4a")
         try Data([1]).write(to: audio)
         let transcript = try await TranscriptionPasses.run(audioURL: audio, languages: ["en"], progressHandler: { _ in }) { _, _ in
@@ -139,8 +138,7 @@ final class TranscriptionPassTests: XCTestCase {
     }
 
     func testInterruptedPassesResumeAndChangedInputsInvalidateCache() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let audio = root.appendingPathComponent("audio.m4a")
         try Data([1, 2, 3]).write(to: audio)
         let languages = ["uk", "ru", "en"]
@@ -212,8 +210,7 @@ final class TranscriptionPassTests: XCTestCase {
     }
 
     func testOnlyDetectedCandidatesGetPasses() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let audio = root.appendingPathComponent("audio.m4a")
         try Data([1]).write(to: audio)
         let cases: [(windows: [[String: Float]], passes: [String], reports: [String])] = [
@@ -314,8 +311,7 @@ final class TranscriptionPassTests: XCTestCase {
     }
 
     func testCancellationKeepsOnlyCompletedPasses() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let audio = root.appendingPathComponent("audio.m4a")
         try Data([1]).write(to: audio)
         let task = Task {
@@ -338,8 +334,7 @@ final class TranscriptionPassTests: XCTestCase {
 
     @MainActor
     func testLanguagePreferencePersists() throws {
-        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingLanguages")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, _) = try temporaryDefaults("BetterMeetingLanguages")
         XCTAssertEqual(makeModel(defaults).transcriptionLanguages, ["uk", "ru", "en"])
         let model = makeModel(defaults)
         model.transcriptionLanguages = ["ja", "en"]
@@ -364,8 +359,7 @@ final class TranscriptionPassTests: XCTestCase {
     }
 
     func testVocabularyChangesInvalidatePassCache() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let audio = root.appendingPathComponent("audio.m4a")
         try Data([1]).write(to: audio)
         for (hints, shouldRun) in [("", true), ("Anna, Approck", true), (" Anna, Approck ", false), ("", true)] {

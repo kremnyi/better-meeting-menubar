@@ -34,7 +34,7 @@ final class MeetingDetectorTests: XCTestCase {
     private final class NotificationFixture {
         var posted: [UNNotificationRequest] = []
         var removed: [String] = []
-        var onPost: (() -> Void)?
+        var nextPost: XCTestExpectation?
     }
 
     private func makeDetector(busy: @escaping () -> Bool = { false })
@@ -45,7 +45,7 @@ final class MeetingDetectorTests: XCTestCase {
             source: microphone, isBusy: busy,
             post: { request in
                 notifications.posted.append(request)
-                notifications.onPost?()
+                notifications.nextPost?.fulfill()
             },
             remove: { notifications.removed.append($0) }
         )
@@ -53,16 +53,23 @@ final class MeetingDetectorTests: XCTestCase {
         return (detector, microphone, notifications)
     }
 
+    private func checkSuggestion(_ notifications: NotificationFixture, expected: Bool = true, _ trigger: () -> Void) async {
+        let suggestion = expectation(description: expected ? "suggested" : "no suggestion")
+        suggestion.isInverted = !expected
+        notifications.nextPost = suggestion
+        trigger()
+        await fulfillment(of: [suggestion], timeout: expected ? 2 : 0.3)
+    }
+
     func testOneSuggestionPerCallOnTheMicrophone() async throws {
         let (detector, microphone, notifications) = makeDetector()
-        let suggested = expectation(description: "suggested")
-        notifications.onPost = { suggested.fulfill() }
         detector.setEnabled(true)
         XCTAssertEqual(microphone.started, 1)
 
-        microphone.send(true)
-        microphone.send(true) // A second report of the same call must not queue another suggestion.
-        await fulfillment(of: [suggested], timeout: 2)
+        await checkSuggestion(notifications) {
+            microphone.send(true)
+            microphone.send(true) // A second report of the same call must not queue another suggestion.
+        }
         XCTAssertEqual(notifications.posted.count, 1)
         let request = try XCTUnwrap(notifications.posted.first)
         XCTAssertEqual(request.identifier, MicrophoneMeeting.requestID)
@@ -78,77 +85,52 @@ final class MeetingDetectorTests: XCTestCase {
         let (detector, microphone, notifications) = makeDetector()
         detector.delay = 10
         detector.callAppDelay = 0.01
-        let quiet = expectation(description: "a voice note is not offered early")
-        quiet.isInverted = true
-        notifications.onPost = { quiet.fulfill() }
         detector.setEnabled(true)
         microphone.holders = ["ru.keepcoder.Telegram"]
-        microphone.send(true)
-        await fulfillment(of: [quiet], timeout: 0.3)
+        await checkSuggestion(notifications, expected: false) { microphone.send(true) }
         microphone.send(false)
 
-        let suggested = expectation(description: "suggested")
-        notifications.onPost = { suggested.fulfill() }
         microphone.holders = ["us.zoom.xos"]
-        microphone.send(true)
-        await fulfillment(of: [suggested], timeout: 2)
+        await checkSuggestion(notifications) { microphone.send(true) }
         XCTAssertEqual(notifications.posted.first?.content.body, "Zoom is using the microphone. Record the call?")
     }
 
     func testEndingTheCallWithdrawsTheSuggestionAndArmsTheNext() async throws {
         let (detector, microphone, notifications) = makeDetector()
-        var suggested = expectation(description: "first call")
-        notifications.onPost = { suggested.fulfill() }
         detector.setEnabled(true)
-        microphone.send(true)
-        await fulfillment(of: [suggested], timeout: 2)
+        await checkSuggestion(notifications) { microphone.send(true) }
 
         microphone.send(false)
         XCTAssertEqual(notifications.removed, [MicrophoneMeeting.requestID])
 
-        suggested = expectation(description: "second call")
-        microphone.send(true)
-        await fulfillment(of: [suggested], timeout: 2)
+        await checkSuggestion(notifications) { microphone.send(true) }
         XCTAssertEqual(notifications.posted.count, 2)
     }
 
     func testNothingIsSuggestedWhileTheAppItselfRecords() async throws {
         var recording = true
         let (detector, microphone, notifications) = makeDetector(busy: { recording })
-        let quiet = expectation(description: "no suggestion")
-        quiet.isInverted = true
-        notifications.onPost = { quiet.fulfill() }
         detector.setEnabled(true)
 
-        microphone.send(true)
-        await fulfillment(of: [quiet], timeout: 0.3)
+        await checkSuggestion(notifications, expected: false) { microphone.send(true) }
         XCTAssertTrue(notifications.posted.isEmpty)
 
         recording = false
-        let suggested = expectation(description: "suggested")
-        notifications.onPost = { suggested.fulfill() }
         microphone.send(false)
-        microphone.send(true)
-        await fulfillment(of: [suggested], timeout: 2)
+        await checkSuggestion(notifications) { microphone.send(true) }
     }
 
     func testCallStartedWhileBusyIsSuggestedOnceTheAppIsFree() async throws {
         var transcribing = true
         let (detector, microphone, notifications) = makeDetector(busy: { transcribing })
         detector.busyRecheckInterval = 0.01
-        let quiet = expectation(description: "no suggestion while busy")
-        quiet.isInverted = true
-        notifications.onPost = { quiet.fulfill() }
         detector.setEnabled(true)
 
-        microphone.send(true)
-        await fulfillment(of: [quiet], timeout: 0.3)
+        await checkSuggestion(notifications, expected: false) { microphone.send(true) }
         XCTAssertTrue(notifications.posted.isEmpty)
 
-        let suggested = expectation(description: "suggested after the transcription")
-        notifications.onPost = { suggested.fulfill() }
-        transcribing = false // Core Audio reports only changes, so no new microphone event follows.
-        await fulfillment(of: [suggested], timeout: 2)
+        // Core Audio reports only changes, so no new microphone event follows.
+        await checkSuggestion(notifications) { transcribing = false }
         XCTAssertEqual(notifications.posted.count, 1)
     }
 
@@ -157,32 +139,20 @@ final class MeetingDetectorTests: XCTestCase {
         let (detector, microphone, notifications) = makeDetector(busy: { busy })
         detector.busyRecheckInterval = 0.01
         detector.setEnabled(true)
-        let suggested = expectation(description: "suggested")
-        notifications.onPost = { suggested.fulfill() }
-        microphone.send(true)
-        await fulfillment(of: [suggested], timeout: 2)
+        await checkSuggestion(notifications) { microphone.send(true) }
 
         busy = true
         detector.ownRecordingStarted(onWatchedMicrophone: true)
         XCTAssertEqual(notifications.removed, [MicrophoneMeeting.requestID])
-        let quiet = expectation(description: "no second suggestion")
-        quiet.isInverted = true
-        notifications.onPost = { quiet.fulfill() }
-        busy = false
-        await fulfillment(of: [quiet], timeout: 0.3)
+        await checkSuggestion(notifications, expected: false) { busy = false }
         XCTAssertEqual(notifications.posted.count, 1)
 
         microphone.send(false)
-        microphone.send(true)
-        let next = expectation(description: "next call suggested")
-        notifications.onPost = { next.fulfill() }
-        await fulfillment(of: [next], timeout: 2)
+        await checkSuggestion(notifications) { microphone.send(true) }
     }
 
     func testRecordingOnAnotherMicrophoneLeavesTheNextCallArmed() async throws {
-        let (defaults, suite, root) = try makeTempDefaults("DetectorMicrophone")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
-        let model = makeModel(defaults)
+        let model = try temporaryModel("DetectorMicrophone")
         let (detector, microphone, notifications) = makeDetector(busy: { [unowned model] in model.isCapturing })
         model.meetingDetector = detector
         model.detectsMeetings = true
@@ -192,31 +162,21 @@ final class MeetingDetectorTests: XCTestCase {
         model.selectedMicrophoneID = ""
         model.recording.didStart(at: Date())
         model.fail(AppError.missingRecording) // Stop the synthetic recording timer; no capture was started.
-        let quiet = expectation(description: "the recorded call is not suggested")
-        quiet.isInverted = true
-        notifications.onPost = { quiet.fulfill() }
-        microphone.send(true)
-        await fulfillment(of: [quiet], timeout: 0.3)
+        await checkSuggestion(notifications, expected: false) { microphone.send(true) }
         microphone.send(false)
 
         // The default input never goes idle for a recording on another microphone, so the next call must still be offered.
         model.selectedMicrophoneID = "not-the-default-microphone"
         model.recording.didStart(at: Date())
         model.fail(AppError.missingRecording)
-        let suggested = expectation(description: "next call suggested")
-        notifications.onPost = { suggested.fulfill() }
-        microphone.send(true)
-        await fulfillment(of: [suggested], timeout: 2)
+        await checkSuggestion(notifications) { microphone.send(true) }
         XCTAssertEqual(notifications.posted.count, 1)
     }
 
     func testTurningDetectionOffStopsWatchingAndWithdraws() async throws {
         let (detector, microphone, notifications) = makeDetector()
-        let suggested = expectation(description: "suggested")
-        notifications.onPost = { suggested.fulfill() }
         detector.setEnabled(true)
-        microphone.send(true)
-        await fulfillment(of: [suggested], timeout: 2)
+        await checkSuggestion(notifications) { microphone.send(true) }
 
         detector.setEnabled(false)
         XCTAssertEqual(microphone.stopped, 1)
@@ -227,8 +187,7 @@ final class MeetingDetectorTests: XCTestCase {
 
     func testOnlyTheStartActionRecordsAndTheBannerNeedsTheSetting() async throws {
         _ = NSApplication.shared
-        let (defaults, suite, root) = try makeTempDefaults("MeetingDetection")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let (defaults, _) = try temporaryDefaults("MeetingDetection")
         let model = makeModel(defaults)
         let delegate = AppDelegate()
         delegate.model = model
@@ -337,37 +296,27 @@ final class MeetingDetectorTests: XCTestCase {
         XCTAssertNotNil(watch.observe([], at: at(310)))
     }
 
-    private func makeWatchingDetector() -> (MeetingDetector, MicrophoneFixture, NotificationFixture) {
+    private func offerToStop(_ recording: UUID) async -> (MeetingDetector, MicrophoneFixture, NotificationFixture) {
         let (detector, microphone, notifications) = makeDetector()
         detector.endPollInterval = 0.01
         detector.endGrace = 0.1
         detector.setEnabled(true)
-        return (detector, microphone, notifications)
-    }
-
-    /// Waits for samples, not wall time: a slow CI runner can take longer than the hold between two polls.
-    /// Polls are at least `endPollInterval` apart, so three samples of the call app outlast its 0.01 s hold.
-    private func waitUntilArmed(_ microphone: MicrophoneFixture) async throws {
-        let start = microphone.samples
-        var tries = 0
-        while microphone.samples < start + 3, tries < 1_000 {
-            tries += 1
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        XCTAssertGreaterThanOrEqual(microphone.samples, start + 3, "The end watch must sample the call app")
-    }
-
-    func testDetectorOffersToStopOnceWithTheRecordingID() async throws {
-        let (detector, microphone, notifications) = makeWatchingDetector()
-        let recording = UUID()
         let offered = expectation(description: "offered")
-        notifications.onPost = { offered.fulfill() }
+        notifications.nextPost = offered
         microphone.holders = ["us.zoom.xos"]
         detector.watchCallEnd(recordingID: recording)
-        try await waitUntilArmed(microphone)
+        // Three samples at least one poll interval apart outlast the hold even on a slow CI runner.
+        await waitUntil { microphone.samples >= 3 }
+        XCTAssertGreaterThanOrEqual(microphone.samples, 3, "The end watch must sample the call app")
         XCTAssertTrue(notifications.posted.isEmpty, "The call is still on")
         microphone.holders = []
         await fulfillment(of: [offered], timeout: 10)
+        return (detector, microphone, notifications)
+    }
+
+    func testDetectorOffersToStopOnceWithTheRecordingID() async throws {
+        let recording = UUID()
+        let (detector, _, notifications) = await offerToStop(recording)
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(notifications.posted.count, 1)
         let request = try XCTUnwrap(notifications.posted.first)
@@ -378,15 +327,8 @@ final class MeetingDetectorTests: XCTestCase {
     }
 
     func testStoppingTheRecordingWithdrawsTheOfferAndStopsWatching() async throws {
-        let (detector, microphone, notifications) = makeWatchingDetector()
         let recording = UUID()
-        let offered = expectation(description: "offered")
-        notifications.onPost = { offered.fulfill() }
-        microphone.holders = ["us.zoom.xos"]
-        detector.watchCallEnd(recordingID: recording)
-        try await waitUntilArmed(microphone)
-        microphone.holders = []
-        await fulfillment(of: [offered], timeout: 10)
+        let (detector, microphone, notifications) = await offerToStop(recording)
 
         detector.recordingEnded()
         XCTAssertEqual(notifications.removed, [CallEnded.requestID(recording)])
@@ -398,15 +340,8 @@ final class MeetingDetectorTests: XCTestCase {
     }
 
     func testReturningAppWithdrawsTheOfferInTheDetector() async throws {
-        let (detector, microphone, notifications) = makeWatchingDetector()
         let recording = UUID()
-        let offered = expectation(description: "offered")
-        notifications.onPost = { offered.fulfill() }
-        microphone.holders = ["us.zoom.xos"]
-        detector.watchCallEnd(recordingID: recording)
-        try await waitUntilArmed(microphone)
-        microphone.holders = []
-        await fulfillment(of: [offered], timeout: 10)
+        let (detector, microphone, notifications) = await offerToStop(recording)
         microphone.holders = ["us.zoom.xos"]
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(notifications.removed, [CallEnded.requestID(recording)])
@@ -428,9 +363,7 @@ final class MeetingDetectorTests: XCTestCase {
     /// The action stops the recording it was posted for; an older offer must not stop the next recording.
     func testStopActionStopsOnlyTheRecordingItWasPostedFor() async throws {
         _ = NSApplication.shared
-        let (defaults, suite, root) = try makeTempDefaults("CallEnded")
-        defer { removeTempDefaults(defaults, suite: suite, root: root) }
-        let model = makeModel(defaults)
+        let model = try temporaryModel("CallEnded")
         let delegate = AppDelegate()
         delegate.model = model
         model.recording.requestCapturePermissions = {}
