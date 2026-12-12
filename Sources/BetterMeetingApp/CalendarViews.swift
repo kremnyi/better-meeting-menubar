@@ -235,15 +235,14 @@ struct UpcomingMeetingView: View {
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text("Later today")
                                             .font(.caption).foregroundStyle(.secondary)
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            ForEach(layout.compact) { meeting in
-                                                openButton(meeting, accessibilityLabel: "\(meeting.title), \(meeting.timeRange)") {
-                                                    HStack(spacing: 8) {
-                                                        Text(meeting.timeRange)
-                                                            .font(.caption).monospacedDigit().foregroundStyle(.secondary)
-                                                        Text(meeting.title).font(.caption).lineLimit(1)
-                                                        Spacer(minLength: 0)
-                                                    }
+                                        ForEach(layout.compact) { meeting in
+                                            let range = meeting.timeRange
+                                            openButton(meeting, accessibilityLabel: "\(meeting.title), \(range)") {
+                                                HStack(spacing: 8) {
+                                                    Text(range)
+                                                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                                                    Text(meeting.title).font(.caption).lineLimit(1)
+                                                    Spacer(minLength: 0)
                                                 }
                                             }
                                         }
@@ -276,10 +275,10 @@ struct UpcomingMeetingView: View {
                         }
                     }
                 }
+                .task { await calendar.refresh() }
                 Divider()
             }
         }
-        .task { await calendar.refresh() }
     }
 
     private func openButton<Label: View>(_ event: CalendarEvent, accessibilityLabel: LocalizedStringKey,
@@ -326,30 +325,32 @@ struct UpcomingMeetingLayout {
     static func make(events: [CalendarEvent], now: Date) -> UpcomingMeetingLayout {
         let calendar = Calendar.current
         let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now)) ?? now
-        let today = CalendarEvent.withoutDuplicates(events).filter { $0.scheduledStart < tomorrowStart }
+        var today = CalendarEvent.withoutDuplicates(events.lazy.filter { $0.scheduledStart < tomorrowStart })
+        let tomorrowFirst = today.isEmpty ? events.first : nil
         // The full row shows the meeting the record button names, so the two never disagree.
         let primary = CalendarEvent.imminent(in: events, at: now) ?? today.first
-        let rest = today.filter { $0 != primary }
-        let compact = Array(rest.prefix(compactLimit))
+        today.removeAll { $0 === primary }
+        let compact = Array(today.prefix(compactLimit))
         return UpcomingMeetingLayout(
             primary: primary,
             compact: compact,
-            extraTodayCount: rest.count - compact.count,
-            tomorrowFirst: today.isEmpty ? events.first(where: { $0.scheduledStart >= tomorrowStart }) : nil
+            extraTodayCount: today.count - compact.count,
+            tomorrowFirst: tomorrowFirst
         )
     }
 }
 
 extension CalendarEvent {
+    private struct Invite: Hashable {
+        let title: String
+        let start, end: Date
+    }
+
     /// One meeting invited to two selected calendars arrives twice; the menu lists it once.
-    static func withoutDuplicates(_ events: [CalendarEvent]) -> [CalendarEvent] {
-        struct Key: Hashable {
-            let title: String
-            let start, end: Date
-        }
-        var seen = Set<Key>()
+    static func withoutDuplicates(_ events: some Sequence<CalendarEvent>) -> [CalendarEvent] {
+        var seen = Set<Invite>()
         return events.filter {
-            seen.insert(Key(title: $0.title, start: $0.scheduledStart, end: $0.scheduledEnd)).inserted
+            seen.insert(Invite(title: $0.title, start: $0.scheduledStart, end: $0.scheduledEnd)).inserted
         }
     }
 

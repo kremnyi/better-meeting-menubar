@@ -95,7 +95,8 @@ struct MeetingHistorySection: View {
                          ? "Finished meetings will appear here. Click one to open its transcript."
                          : "No matching meetings.")
                 } else {
-                    let queued = Set(model.processing.queuedFolders.map { $0.standardizedFileURL.path })
+                    let active = model.processing.isProcessing ? model.processing.folder?.standardizedFileURL.path : nil
+                    let queued = Set(model.processing.queuedFolders.lazy.map { $0.standardizedFileURL.path })
                     let canEdit = idle && model.historyError == nil
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
@@ -104,7 +105,7 @@ struct MeetingHistorySection: View {
                                     item,
                                     isNew: item.folderURL == model.completedFolder
                                         && !model.failedTranscriptionFolders.contains(item.folderURL.standardizedFileURL),
-                                    canEdit: canEdit, status: rowStatus(item, queued: queued), stops: model.appStops(item)
+                                    canEdit: canEdit, status: rowStatus(item, active: active, queued: queued), stops: model.appStops(item)
                                 )
                                 .frame(height: Self.rowHeight)
                                 .overlay(alignment: .top) {
@@ -151,10 +152,10 @@ struct MeetingHistorySection: View {
             : day.formatted(.dateTime.month(.abbreviated).day().year())
     }
 
-    private func rowStatus(_ item: MeetingHistoryItem, queued: Set<String>) -> MeetingRowStatus? {
-        guard model.processing.isProcessing || !queued.isEmpty || !model.failedTranscriptionFolders.isEmpty else { return nil }
+    private func rowStatus(_ item: MeetingHistoryItem, active: String?, queued: Set<String>) -> MeetingRowStatus? {
+        guard active != nil || !queued.isEmpty || !model.failedTranscriptionFolders.isEmpty else { return nil }
         let folder = item.folderURL.standardizedFileURL
-        if model.processing.isProcessing, model.processing.folder?.standardizedFileURL.path == folder.path {
+        if let active, active == folder.path {
             let verb = model.processing.phase == .finalizingRecording ? "Saving"
                 : model.processing.isExportingBundle ? "Exporting" : "Transcribing"
             guard let fraction = model.processing.fraction else { return .working(verb) }
