@@ -102,10 +102,6 @@ protocol MicrophoneUse: AnyObject {
     func apps() -> [String]
 }
 
-extension MicrophoneUse {
-    func apps() -> [String] { [] }
-}
-
 /// Apps that hold the microphone, by the bundle ID of the process that holds it.
 enum CallApps {
     /// These hold the microphone only for calls, so they are offered sooner. Messengers (Telegram, WhatsApp, Slack) also
@@ -135,7 +131,7 @@ enum CallApps {
     static func name(of app: String) -> String {
         if let match = names.first(where: { app.hasPrefix($0.prefix) }) { return match.name }
         // A helper such as `com.example.App.helper` belongs to the app its ID starts with.
-        var parts = app.split(separator: ".").map(String.init)
+        var parts = app.split(separator: ".")
         while parts.count >= 2 {
             if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: parts.joined(separator: ".")) {
                 return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
@@ -148,66 +144,57 @@ enum CallApps {
     /// The app to name in an offer: a call app first, else the only other app on the microphone.
     static func offered(_ apps: [String]) -> String? {
         if let call = apps.first(where: isCall) { return name(of: call) }
-        let names = Set(apps.map(name(of:)))
-        return names.count == 1 ? names.first : nil
+        guard let first = apps.first else { return nil }
+        let firstName = name(of: first)
+        return apps.dropFirst().allSatisfy { $0 == first || name(of: $0) == firstName } ? firstName : nil
     }
 }
 
 /// Core Audio says only whether a device is recording somewhere, so this needs no microphone access.
 @MainActor
 final class SystemMicrophoneUse: MicrophoneUse {
-    private var device = AudioObjectID(kAudioObjectUnknown)
-    private var deviceListener: AudioObjectPropertyListenerBlock?
-    private var defaultDeviceListener: AudioObjectPropertyListenerBlock?
+    private var watched: (device: AudioObjectID, cancel: () -> Void)?
+    private var stopFollowing: (() -> Void)?
     private var report: ((Bool) -> Void)?
 
     func start(_ onChange: @escaping (Bool) -> Void) {
         guard report == nil else { return }
         report = onChange
-        // Registered on the main queue, so the block already runs on the main actor.
-        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            MainActor.assumeIsolated { self?.followDefaultDevice() }
+        stopFollowing = listen(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice) { [weak self] in
+            self?.followDefaultDevice()
         }
-        defaultDeviceListener = listener
-        var address = Self.address(kAudioHardwarePropertyDefaultInputDevice)
-        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, listener)
         followDefaultDevice()
     }
 
     func stop() {
-        leaveDevice()
-        if let listener = defaultDeviceListener.take() {
-            var address = Self.address(kAudioHardwarePropertyDefaultInputDevice)
-            AudioObjectRemovePropertyListenerBlock(
-                AudioObjectID(kAudioObjectSystemObject), &address, .main, listener
-            )
-        }
+        watched.take()?.cancel()
+        stopFollowing.take()?()
         report = nil
     }
 
     private func followDefaultDevice() {
-        guard report != nil else { return }
-        leaveDevice()
-        device = Self.defaultInputDevice()
-        guard device != AudioObjectID(kAudioObjectUnknown) else { return report?(false) ?? () }
-        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            MainActor.assumeIsolated { self?.publish() }
+        guard let report else { return }
+        let device = Self.defaultInputDevice()
+        if watched?.device != device {
+            watched.take()?.cancel()
+            guard device != AudioObjectID(kAudioObjectUnknown) else { return report(false) }
+            let cancel = listen(device, kAudioDevicePropertyDeviceIsRunningSomewhere) { [weak self] in
+                guard self?.watched?.device == device else { return }
+                self?.report?(Self.isRecording(device))
+            }
+            if let cancel { watched = (device, cancel) }
         }
-        deviceListener = listener
-        var address = Self.address(kAudioDevicePropertyDeviceIsRunningSomewhere)
-        AudioObjectAddPropertyListenerBlock(device, &address, .main, listener)
-        publish()
+        report(Self.isRecording(device))
     }
 
-    private func leaveDevice() {
-        guard device != AudioObjectID(kAudioObjectUnknown), let listener = deviceListener.take() else { return }
-        var address = Self.address(kAudioDevicePropertyDeviceIsRunningSomewhere)
-        AudioObjectRemovePropertyListenerBlock(device, &address, .main, listener)
-        device = AudioObjectID(kAudioObjectUnknown)
-    }
-
-    private func publish() {
-        report?(Self.isRecording(device))
+    private func listen(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
+                        onChange: @escaping @MainActor () -> Void) -> (() -> Void)? {
+        var address = Self.address(selector)
+        let listener: AudioObjectPropertyListenerBlock = { _, _ in
+            MainActor.assumeIsolated { onChange() }
+        }
+        guard AudioObjectAddPropertyListenerBlock(object, &address, .main, listener) == noErr else { return nil }
+        return { AudioObjectRemovePropertyListenerBlock(object, &address, .main, listener) }
     }
 
     func apps() -> [String] {
