@@ -28,11 +28,16 @@ final class MeetingLibrary: Sendable {
     }
 
     private let cache = OSAllocatedUnfairLock<[URL: Folder]>(initialState: [:])
+    private let read: @Sendable (URL) -> MeetingHistoryItem?
+
+    init(read: @escaping @Sendable (URL) -> MeetingHistoryItem? = { MeetingArtifacts.meeting(in: $0) }) {
+        self.read = read
+    }
 
     func meetings(in root: URL) throws -> [MeetingHistoryItem] {
         let folders = try FileManager.default.contentsOfDirectory(
             at: root,
-            includingPropertiesForKeys: [.isDirectoryKey, .creationDateKey, .contentModificationDateKey],
+            includingPropertiesForKeys: [.isDirectoryKey, .creationDateKey],
             options: [.skipsHiddenFiles]
         )
         let settled = time(nil) - 2
@@ -43,14 +48,12 @@ final class MeetingLibrary: Sendable {
             // The folder's date changes when files are added, removed, or replaced atomically.
             let path = folder.path
             let stamps = [Stamp(path), Stamp(path + "/metadata.json")]
-            let meeting: MeetingHistoryItem?
-            if let cached = previous[folder], cached.stamps == stamps,
-               cached.meeting?.recoveryFolder == nil {
-                meeting = cached.meeting
-            } else {
-                meeting = MeetingArtifacts.meeting(in: folder)
+            if let cached = previous[folder], cached.stamps == stamps {
+                scanned[folder] = cached
+                return cached.meeting
             }
-            if stamps[0] != nil, stamps.allSatisfy({ ($0?.modified ?? 0) < settled }) {
+            let meeting = read(folder)
+            if meeting?.recoveryFolder == nil, stamps[0] != nil, stamps.allSatisfy({ ($0?.modified ?? 0) < settled }) {
                 scanned[folder] = Folder(stamps: stamps, meeting: meeting)
             }
             return meeting
@@ -92,33 +95,27 @@ final class MeetingLibrary: Sendable {
     /// nil when the task was cancelled part-way, so a half-built index is never kept.
     private func searchSnapshot(for meetings: [MeetingHistoryItem]) -> SearchSnapshot? {
         let old = searchCache.withLock { $0 }
-        var next = SearchSnapshot()
-        var stale: [(meeting: MeetingHistoryItem, key: SearchKey)] = []
-        for meeting in meetings {
+        // Check file stamps in parallel too. On a warm search they cost more than ranking.
+        let changes = OSAllocatedUnfairLock(initialState: SearchSnapshot())
+        for start in stride(from: 0, to: meetings.count, by: 16) {
             guard !Task.isCancelled else { return nil }
-            let path = meeting.folderURL.path
-            let key = SearchKey(title: meeting.title, transcript: Stamp(path + "/transcript.md"), calendar: Stamp(path + "/calendar.json"))
-            if let entry = old.entries[meeting.folderURL], entry.key == key {
-                next.entries[meeting.folderURL] = entry
-            } else {
-                stale.append((meeting, key))
-            }
-        }
-        if stale.isEmpty && old.entries.count == next.entries.count { return old }
-        // Limit outstanding work when a keystroke cancels a cold search.
-        let built = OSAllocatedUnfairLock(initialState: next.entries)
-        for start in stride(from: 0, to: stale.count, by: 16) {
-            guard !Task.isCancelled else { return nil }
-            let batch = stale[start..<min(start + 16, stale.count)]
-            DispatchQueue.concurrentPerform(iterations: batch.count) { offset in
-                let (meeting, key) = batch[start + offset]
-                let file = meeting.folderURL.appendingPathComponent("transcript.md")
-                let index = MeetingSearch.Index(title: meeting.title, calendar: MeetingCalendar.searchFields(in: meeting.folderURL),
+            DispatchQueue.concurrentPerform(iterations: min(16, meetings.count - start)) { offset in
+                let meeting = meetings[start + offset]
+                let folder = meeting.folderURL
+                let path = folder.path
+                let key = SearchKey(title: meeting.title, transcript: Stamp(path + "/transcript.md"), calendar: Stamp(path + "/calendar.json"))
+                guard old.entries[folder]?.key != key else { return }
+                let file = folder.appendingPathComponent("transcript.md")
+                let index = MeetingSearch.Index(title: meeting.title, calendar: MeetingCalendar.searchFields(in: folder),
                                                 transcript: (try? Data(contentsOf: file)) ?? Data())
-                built.withLock { $0[meeting.folderURL] = (key, index) }
+                changes.withLock { $0.entries[folder] = (key, index) }
             }
         }
-        next.entries = built.withLock { $0 }
+        var next = changes.withLock { $0 }
+        if next.entries.isEmpty, old.entries.count == meetings.count { return old }
+        for meeting in meetings where next.entries[meeting.folderURL] == nil {
+            next.entries[meeting.folderURL] = old.entries[meeting.folderURL]
+        }
         var vocabulary = Set<String>()
         for entry in next.entries.values {
             guard !Task.isCancelled else { return nil }
@@ -226,12 +223,18 @@ enum MeetingSearch {
         // Check the remaining words only where the first one occurs.
         private func contains(_ phrase: [Int32], in range: Range<Int>) -> Bool {
             guard let first = phrase.first, range.count >= phrase.count else { return false }
-            var i = range.lowerBound
-            while i <= range.upperBound - phrase.count {
-                if sequence[i] == first && sequence[i...].starts(with: phrase) { return true }
-                i += 1
+            return sequence.withUnsafeBufferPointer { buffer in
+                guard let base = buffer.baseAddress else { return false }
+                var position = range.lowerBound
+                let stop = range.upperBound - phrase.count + 1
+                // Darwin's wchar_t is Int32, the same as a term ID.
+                while position < stop, let hit = wmemchr(base + position, first, stop - position) {
+                    let i = UnsafePointer(hit) - base
+                    if buffer[i...].starts(with: phrase) { return true }
+                    position = i + 1
+                }
+                return false
             }
-            return false
         }
 
         /// Score by exact stem IDs. Decode only the winning lines and their nearest preceding timecodes.
