@@ -590,6 +590,9 @@ enum RecorderError: String, LocalizedError {
     case noMicrophone = "The selected microphone is unavailable. Choose a connected microphone in Options."
     case startTimedOut = "The recording did not start. Try again."
     case stopTimedOut = "The recording did not finish saving in time. Check the meeting folder for the file."
+    case audioStalled = "The audio encoder could not keep up with the recording. Close other busy apps or check the recording drive, then retry. Any saved audio remains in the meeting folder."
+    case noAudio = "No audio was captured before the recording stopped."
+    case audioWrite = "Audio could not be saved. Check the recording drive and retry. Any saved audio remains in the meeting folder."
 
     var errorDescription: String? { rawValue }
 }
