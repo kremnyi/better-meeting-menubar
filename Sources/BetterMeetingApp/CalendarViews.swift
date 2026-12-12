@@ -117,23 +117,20 @@ private struct CalendarReminderOptionsView: View {
     @ObservedObject var calendar: CalendarIntegration
     @ObservedObject var reminders: CalendarReminders
 
-    private var unavailableReason: String? {
-        if !calendar.enabled { return "Turn on Use calendar first." }
-        if calendar.authorization != .fullAccess { return "Allow calendar access first." }
-        return nil
-    }
-
     var body: some View {
+        let reason: LocalizedStringKey? = !calendar.enabled ? "Turn on Use calendar first."
+            : calendar.authorization != .fullAccess ? "Allow calendar access first." : nil
+        let showSchedule = calendar.notifyAtStart && reason == nil
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Toggle("When a calendar meeting starts", isOn: Binding(
                     get: { calendar.notifyAtStart },
                     set: { value in Task { await calendar.setNotifyAtStart(value) } }
                 ))
-                .disabled(reminders.requestingAccess || unavailableReason != nil)
+                .disabled(reminders.requestingAccess || reason != nil)
                 .setting(help: "Sends a notification with Start recording when a meeting from your selected calendars begins.",
-                         caption: unavailableReason.map { LocalizedStringKey($0) })
-                if calendar.notifyAtStart, unavailableReason == nil {
+                         caption: reason)
+                if showSchedule {
                     TimelineView(.periodic(from: .now, by: 60)) { context in
                         let scheduled = reminders.scheduledEvents.filter { $0.scheduledStart > context.date }
                         if let next = scheduled.first {
@@ -151,7 +148,7 @@ private struct CalendarReminderOptionsView: View {
                     }
                 }
             }
-            if calendar.notifyAtStart, unavailableReason == nil, let message = reminders.message {
+            if showSchedule, let message = reminders.message {
                 Text(message)
                     .font(.caption).fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, 18)
@@ -212,11 +209,13 @@ struct UpcomingMeetingView: View {
                         if let event = layout.primary {
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack(alignment: .top, spacing: 8) {
-                                    openButton(event, accessibilityLabel: "\(event.title), \(event.relativeStart(at: Date())), \(event.timeRange)") {
+                                    let range = event.timeRange
+                                    openButton(event, accessibilityLabel: "\(event.title), \(event.relativeStart(at: Date())), \(range)") { service in
+                                        let details = " · " + range + (service.map { " · " + $0 } ?? "")
                                         VStack(alignment: .leading, spacing: 3) {
                                             Text(event.title).lineLimit(2)
                                             TimelineView(.periodic(from: .now, by: 60)) { context in
-                                                Text(Self.caption(for: event, at: context.date)).wrappingCaption()
+                                                Text(event.relativeStart(at: context.date) + details).wrappingCaption()
                                             }
                                         }
                                     }
@@ -237,7 +236,7 @@ struct UpcomingMeetingView: View {
                                             .font(.caption).foregroundStyle(.secondary)
                                         ForEach(layout.compact) { meeting in
                                             let range = meeting.timeRange
-                                            openButton(meeting, accessibilityLabel: "\(meeting.title), \(range)") {
+                                            openButton(meeting, accessibilityLabel: "\(meeting.title), \(range)") { _ in
                                                 HStack(spacing: 8) {
                                                     Text(range)
                                                         .font(.caption).monospacedDigit().foregroundStyle(.secondary)
@@ -265,7 +264,7 @@ struct UpcomingMeetingView: View {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("No more meetings today.")
                                 if let tomorrow = layout.tomorrowFirst {
-                                    openButton(tomorrow, accessibilityLabel: "\(tomorrow.title), tomorrow \(tomorrow.timeRange)") {
+                                    openButton(tomorrow, accessibilityLabel: "\(tomorrow.title), tomorrow \(tomorrow.timeRange)") { _ in
                                         Text("Tomorrow " + tomorrow.scheduledStart.formatted(date: .omitted, time: .shortened) + " · " + tomorrow.title)
                                             .lineLimit(1)
                                     }
@@ -282,16 +281,13 @@ struct UpcomingMeetingView: View {
     }
 
     private func openButton<Label: View>(_ event: CalendarEvent, accessibilityLabel: LocalizedStringKey,
-                                         @ViewBuilder label: () -> Label) -> some View {
-        Button(action: { NSWorkspace.shared.open(event.joinURL ?? Self.calendarURL) }, label: label)
+                                         @ViewBuilder label: (String?) -> Label) -> some View {
+        let service = event.joinService
+        return Button(action: { NSWorkspace.shared.open(event.joinURL ?? Self.calendarURL) }) { label(service) }
             .buttonStyle(MeetingRowButtonStyle())
-            .help((event.joinService.map { "Join on " + $0 } ?? "Open Calendar") + " · " + event.title)
+            .help((service.map { "Join on " + $0 } ?? "Open Calendar") + " · " + event.title)
             .accessibilityLabel(accessibilityLabel)
-            .accessibilityHint(event.joinService.map { "Joins the \($0) call in your browser" } ?? "Opens Calendar")
-    }
-
-    private static func caption(for event: CalendarEvent, at now: Date) -> String {
-        ([event.relativeStart(at: now), event.timeRange] + [event.joinService].compactMap { $0 }).joined(separator: " · ")
+            .accessibilityHint(service.map { "Joins the \($0) call in your browser" } ?? "Opens Calendar")
     }
 
     private static func moreToday(_ count: Int, spoken: Bool = false) -> String {

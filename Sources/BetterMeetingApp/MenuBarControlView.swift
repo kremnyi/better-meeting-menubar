@@ -195,16 +195,20 @@ struct MenuBarControlView: View {
                         .foregroundStyle(.secondary)
                 }
                 if let folder = model.completedFolder {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 12) { completionActions(folder) }
-                        VStack(alignment: .leading, spacing: 4) { completionActions(folder) }
-                    }
-                    .buttonStyle(.link)
-                    .controlSize(.small)
+                    actionLayout(completionActions(folder), horizontal: 12, vertical: 4)
+                        .buttonStyle(.link)
+                        .controlSize(.small)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+        }
+    }
+
+    private func actionLayout(_ actions: some View, horizontal: CGFloat, vertical: CGFloat) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: horizontal) { actions }
+            VStack(alignment: .leading, spacing: vertical) { actions }
         }
     }
 
@@ -421,11 +425,8 @@ struct MenuBarControlView: View {
                 primaryActionButton
             }
 
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { failureSecondaryActions }
-                VStack(alignment: .leading, spacing: 8) { failureSecondaryActions }
-            }
-            .buttonStyle(.bordered)
+            actionLayout(failureSecondaryActions, horizontal: 8, vertical: 8)
+                .buttonStyle(.bordered)
         }
     }
 

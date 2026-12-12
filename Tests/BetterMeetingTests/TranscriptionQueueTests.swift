@@ -440,26 +440,32 @@ final class TranscriptionQueueTests: XCTestCase {
         }
     }
 
-    func testTranscriptionDoesNotWaitForAnotherEnginesDownload() async throws {
-        let (defaults, root) = try temporaryDefaults("OtherEngineDownload")
+    private func whisperJob(_ label: String) async throws -> (AppModel, ProcessingRun) {
+        let (defaults, root) = try temporaryDefaults(label)
         let date = Date()
         let whisper = SpeechSettings(engine: .whisper, speakerLabels: false)
         let folder = try MeetingArtifacts.createDirectory(in: root, title: "Whisper meeting", recordedAt: date)
         try await cacheEnglishTranscript(in: folder, settings: whisper, text: "Whisper finished.")
         let model = makeModel(defaults)
         await model.historyRefreshTask?.value
+        let run = ProcessingRun(folder: folder, recordedAt: date, title: "Whisper meeting", titleWasProvided: true,
+                                replacing: nil, languages: ["en"], hints: "", settings: whisper)
+        return (model, run)
+    }
+
+    func testTranscriptionDoesNotWaitForAnotherEnginesDownload() async throws {
+        let (model, run) = try await whisperJob("OtherEngineDownload")
         model.speechSettings = SpeechSettings(engine: .parakeet, speakerLabels: false)
         var finishDownload: CheckedContinuation<Void, Never>?
         model.prepareSpeechModel { _ in await withCheckedContinuation { finishDownload = $0 } }
         let preparation = try XCTUnwrap(model.modelPreparationTask)
 
-        model.processing.enqueue(ProcessingRun(folder: folder, recordedAt: date, title: "Whisper meeting", titleWasProvided: true,
-                                    replacing: nil, languages: ["en"], hints: "", settings: whisper))
+        model.processing.enqueue(run)
         let queue = try XCTUnwrap(model.processing.task)
         let finished = expectation(description: "Whisper transcription finished")
         Task { await queue.value; finished.fulfill() }
         await fulfillment(of: [finished], timeout: 10)
-        let saved = MeetingArtifacts.meeting(in: folder)
+        let saved = MeetingArtifacts.meeting(in: run.folder)
         XCTAssertNotNil(model.modelPreparationTask, "The Parakeet download keeps going")
         for _ in 0..<100 where finishDownload == nil { await Task.yield() }
         finishDownload?.resume()
@@ -469,15 +475,9 @@ final class TranscriptionQueueTests: XCTestCase {
     }
 
     func testTranscriptionWaitsForADownloadOfItsModel() async throws {
-        let (defaults, root) = try temporaryDefaults("SameModelDownload")
-        let date = Date()
-        let whisper = SpeechSettings(engine: .whisper, speakerLabels: false)
-        let folder = try MeetingArtifacts.createDirectory(in: root, title: "Whisper meeting", recordedAt: date)
-        try await cacheEnglishTranscript(in: folder, settings: whisper, text: "Whisper finished.")
-        let model = makeModel(defaults)
-        await model.historyRefreshTask?.value
+        let (model, run) = try await whisperJob("SameModelDownload")
         var finishDownload: CheckedContinuation<Void, Never>?
-        let item = StoredModelInfo(title: "Whisper", kind: .whisper(whisper.model), url: root,
+        let item = StoredModelInfo(title: "Whisper", kind: .whisper(run.settings.model), url: model.outputRoot,
                                    installed: false, sizeBytes: 0, downloadBytes: 0)
         model.downloadStoredModel(item) { _ in
             await withCheckedContinuation { finishDownload = $0 }
@@ -489,12 +489,10 @@ final class TranscriptionQueueTests: XCTestCase {
         let observation = model.processing.$phase.sink { if $0 == .downloadingModel { waiting.fulfill() } }
         defer { observation.cancel() }
 
-        let run = ProcessingRun(folder: folder, recordedAt: date, title: "Whisper meeting", titleWasProvided: true,
-                                replacing: nil, languages: ["en"], hints: "", settings: whisper)
         model.processing.enqueue(run)
         let waitingJob = try XCTUnwrap(model.processing.task)
         await fulfillment(of: [waiting], timeout: 10)
-        XCTAssertEqual(MeetingArtifacts.meeting(in: folder)?.needsTranscription, true, "The transcript must wait for the download")
+        XCTAssertEqual(MeetingArtifacts.meeting(in: run.folder)?.needsTranscription, true, "The transcript must wait for the download")
 
         let cancelled = expectation(description: "the cancelled job ends before the download")
         Task { await waitingJob.value; cancelled.fulfill() }
@@ -509,10 +507,10 @@ final class TranscriptionQueueTests: XCTestCase {
         await download.value
         await queue.value
         XCTAssertNil(model.modelDownloadError, "Cancelling the transcription must not cancel the download")
-        XCTAssertEqual(MeetingArtifacts.meeting(in: folder)?.needsTranscription, false)
+        XCTAssertEqual(MeetingArtifacts.meeting(in: run.folder)?.needsTranscription, false)
 
         // The menu's model setup is shared the same way: cancel ends only this job's wait for it.
-        model.speechSettings = whisper
+        model.speechSettings = run.settings
         var finishSetup: CheckedContinuation<Void, Never>?
         model.prepareSpeechModel { _ in
             await withCheckedContinuation { finishSetup = $0 }

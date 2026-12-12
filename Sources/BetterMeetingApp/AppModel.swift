@@ -274,25 +274,24 @@ final class AppModel: ObservableObject {
     }
 
     private func refreshDisplays() {
-        displays = NSScreen.screens.compactMap { screen in
-            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
-                return nil
-            }
-            return (number.uint32Value, screen.localizedName)
+        let found = NSScreen.screens.compactMap { screen in
+            (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
+                .map { (id: $0.uint32Value, name: screen.localizedName) }
         }
+        if !displays.elementsEqual(found, by: ==) { displays = found }
     }
 
     /// Off the main thread: discovery can take seconds while it looks for Continuity or virtual microphones.
     private func refreshMicrophones() {
         microphoneDiscovery?.cancel()
         microphoneDiscovery = Task {
+            guard !Task.isCancelled else { return }
             let found = await Task.detached(priority: .utility) {
                 AVCaptureDevice.DiscoverySession(
                     deviceTypes: [.microphone, .external], mediaType: .audio, position: .unspecified
                 ).devices.map { (id: $0.uniqueID, name: $0.localizedName) }
             }.value
-            guard !Task.isCancelled else { return }
-            microphones = found
+            if !Task.isCancelled, !microphones.elementsEqual(found, by: ==) { microphones = found }
         }
     }
 
@@ -416,6 +415,7 @@ final class AppModel: ObservableObject {
     func updateFailedTranscriptionFolders(_ update: (inout Set<URL>) -> Void) {
         var folders = failedTranscriptionFolders
         update(&folders)
+        guard folders != failedTranscriptionFolders else { return }
         let normalized = Set(folders.map { $0.standardizedFileURL })
         guard normalized != failedTranscriptionFolders else { return }
         failedTranscriptionFolders = normalized
