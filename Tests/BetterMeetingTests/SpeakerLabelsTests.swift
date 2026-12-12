@@ -125,8 +125,7 @@ final class SpeakerLabelsTests: XCTestCase {
     }
 
     func testCacheReuseInvalidationAndFailedDetection() async throws {
-        let folder = makeTempRoot()
-        defer { removeTempRoot(folder) }
+        let folder = temporaryRoot()
         let audio = folder.appendingPathComponent("audio.m4a")
         let cache = folder.appendingPathComponent("speaker_turns.json")
         try Data([1]).write(to: audio)

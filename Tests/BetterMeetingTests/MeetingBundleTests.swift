@@ -29,8 +29,7 @@ final class MeetingBundleTests: XCTestCase {
     }
 
     func testPortableBundleReplacementAndFailurePreserveMeeting() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let date = Date()
         let folder = try MeetingArtifacts.createDirectory(in: root, title: "Product review", recordedAt: date)
         let video = folder.appendingPathComponent("recording.mp4")
@@ -47,8 +46,7 @@ final class MeetingBundleTests: XCTestCase {
         let leftover = folder.appendingPathComponent(".artifacts-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: leftover.appendingPathComponent("screens"), withIntermediateDirectories: true)
         try Data([1]).write(to: leftover.appendingPathComponent("screens/001.jpg"))
-        let outside = makeTempRoot("BundleLinkTarget")
-        defer { removeTempRoot(outside) }
+        let outside = temporaryRoot("BundleLinkTarget")
         try Data([1]).write(to: outside.appendingPathComponent("keep"))
         let link = folder.appendingPathComponent(".artifacts-link")
         try fm.createSymbolicLink(at: link, withDestinationURL: outside)

@@ -8,8 +8,7 @@ import XCTest
 
 final class AudioOnlyRecordingTests: XCTestCase {
     func testBothSourcesRemainAudibleAndAudioOnlyMeetingExports() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let date = Date()
         let folder = try MeetingArtifacts.createDirectory(in: root, title: "Audio meeting", recordedAt: date)
         let recording = folder.appendingPathComponent("recording.mov")
@@ -91,8 +90,7 @@ final class AudioOnlyRecordingTests: XCTestCase {
     }
 
     func testProlongedEncoderStallStopsExplicitlyAndKeepsWrittenAudio() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let url = root.appendingPathComponent("stalled.mov")
         let blocked = OSAllocatedUnfairLock(initialState: false)
         let capture = DispatchQueue(label: "capture")
@@ -125,8 +123,7 @@ final class AudioOnlyRecordingTests: XCTestCase {
     @MainActor
     func testFailedStopKeepsTheAudioOnlyRecording() async throws {
         struct StopFailure: Error {}
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let recorder = MeetingRecorder()
         recorder.startCapture = { _ in }
         recorder.stopCapture = { _ in throw StopFailure() }
@@ -175,8 +172,7 @@ final class AudioOnlyRecordingTests: XCTestCase {
 
     @MainActor
     func testScreenStartWithoutOutputCallbackFailsAndReleasesCapture() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         // The output never reports in, whether startCapture returns or never does.
         let starts: [(SCStream) async throws -> Void] = [{ _ in }, { _ in try await Task.sleep(for: .seconds(3600)) }]
         for startCapture in starts {
@@ -199,8 +195,7 @@ final class AudioOnlyRecordingTests: XCTestCase {
 
     @MainActor
     func testLateResultOfATimedOutStartDoesNotSettleTheNextStart() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let recorder = MeetingRecorder()
         recorder.callbackTimeout = .milliseconds(300)
         let calls = OSAllocatedUnfairLock(initialState: 0)
@@ -225,8 +220,7 @@ final class AudioOnlyRecordingTests: XCTestCase {
 
     @MainActor
     func testAudioOnlyStopThatNeverFinishesFailsAndKeepsTheFile() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let url = root.appendingPathComponent("recording.mov")
         let recorder = MeetingRecorder()
         recorder.callbackTimeout = .milliseconds(200)
@@ -254,8 +248,7 @@ final class AudioOnlyRecordingTests: XCTestCase {
 
     @MainActor
     func testScreenStopWithoutFinishCallbackFailsAndIgnoresALateCallback() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let recorder = MeetingRecorder()
         recorder.callbackTimeout = .milliseconds(200)
         recorder.startCapture = { _ in
@@ -283,8 +276,7 @@ final class AudioOnlyRecordingTests: XCTestCase {
     func testScreenStopFreesTheRecorderWhileALongerRecordingFinishesItsFile() async throws {
         // ScreenCaptureKit finished a 23-minute MP4 82 seconds after capture stopped: past the fixed one-minute wait, and
         // the next meeting could not start until then.
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let recorder = MeetingRecorder()
         recorder.callbackTimeout = .milliseconds(100)
         recorder.startCapture = { _ in
@@ -313,8 +305,7 @@ final class AudioOnlyRecordingTests: XCTestCase {
     /// alone beside it. Only microphone buffers may reach that file, and it must be complete after the stop.
     @MainActor
     func testScreenRecordingKeepsTheMicrophoneAloneBesideTheMP4() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let recorder = MeetingRecorder()
         recorder.startCapture = { _ in
             recorder.recordingOutputDidStartRecording(try XCTUnwrap(recorder.recordingOutput))
@@ -358,8 +349,7 @@ final class AudioOnlyRecordingTests: XCTestCase {
 
     @MainActor
     func testRecordingKeepsTheMacAwakeUntilItStops() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let url = root.appendingPathComponent("recording.mov")
         let recorder = MeetingRecorder()
         recorder.startCapture = { _ in }
@@ -377,8 +367,7 @@ final class AudioOnlyRecordingTests: XCTestCase {
     }
 
     func testEitherSourceCanRecordWhenTheOtherSendsNoBuffers() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let capture = DispatchQueue(label: "capture")
         for source: SCStreamOutputType in [.microphone, .audio] {
             let url = root.appendingPathComponent("\(source.rawValue).mov")
@@ -397,8 +386,7 @@ final class AudioOnlyRecordingTests: XCTestCase {
     }
 
     func testStoppingBeforeAnyAudioDoesNotBlameTheDrive() async throws {
-        let root = makeTempRoot()
-        defer { removeTempRoot(root) }
+        let root = temporaryRoot()
         let writer = try AudioOnlyRecording(to: root.appendingPathComponent("empty.mov"), queue: DispatchQueue(label: "capture")) { _ in }
         do {
             try await writer.finish()

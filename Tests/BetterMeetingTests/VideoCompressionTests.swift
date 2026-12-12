@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreMedia
+import os
 import VideoToolbox
 import XCTest
 @testable import BetterMeetingApp
@@ -20,9 +21,10 @@ func requireHardwareHEVCEncoder() throws {
 enum SyntheticRecording {
     /// Noise frames by default, so the source is far above any bitrate cap and a re-encode has something to remove.
     static func make(
-        at url: URL, seconds: Double = 4, frameRate: Int32 = 10, size: (Int, Int) = (320, 192),
+        at url: URL, seconds: Int = 4, frameRate: Int32 = 10, size: (Int, Int) = (320, 192),
         videoBitRate: Int = 3_000_000, audioTracks: Int = 1, comment: String? = nil, noise: Bool = true
     ) async throws {
+        precondition(seconds > 0 && frameRate > 0)
         try? FileManager.default.removeItem(at: url)
         // ffmpeg writes its comment as an iTunes atom, which only a QuickTime container can hold here.
         let writer = try AVAssetWriter(outputURL: url, fileType: comment == nil ? .mp4 : .mov)
@@ -42,88 +44,67 @@ enum SyntheticRecording {
             kCVPixelBufferWidthKey as String: size.0, kCVPixelBufferHeightKey as String: size.1,
         ])
         writer.add(video)
-        var audioInputs: [AVAssetWriterInput] = []
         for _ in 0..<audioTracks {
-            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+            writer.add(AVAssetWriterInput(mediaType: .audio, outputSettings: [
                 AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48_000, AVNumberOfChannelsKey: 2,
                 AVEncoderBitRateKey: 246_000,
-            ])
-            writer.add(input)
-            audioInputs.append(input)
+            ]))
         }
-        XCTAssertTrue(writer.startWriting())
+        let started = writer.startWriting()
+        XCTAssertTrue(started)
+        guard started else { throw writer.error ?? AVError(.unknown) }
+        defer { if writer.status == .writing { writer.cancelWriting() } }
         writer.startSession(atSourceTime: .zero)
+        let pool = try XCTUnwrap(adaptor.pixelBufferPool)
+        let tone = try toneBlock()
+        let data = try XCTUnwrap(tone.dataBuffer)
+        let format = try XCTUnwrap(tone.formatDescription)
 
-        // A tone through a PCM reader gives sample buffers the AAC inputs can take.
-        let tone = url.deletingLastPathComponent().appendingPathComponent("tone-\(UUID().uuidString).caf")
-        defer { try? FileManager.default.removeItem(at: tone) }
-        try writeTone(to: tone, seconds: seconds)
-        let toneAsset = AVURLAsset(url: tone)
-        let reader = try AVAssetReader(asset: toneAsset)
-        let output = AVAssetReaderTrackOutput(track: try await toneAsset.loadTracks(withMediaType: .audio)[0], outputSettings: [
-            AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false,
-            AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false,
-        ])
-        reader.add(output)
-        XCTAssertTrue(reader.startReading())
-        var tones: [CMSampleBuffer] = []
-        while let sample = output.copyNextSampleBuffer() { tones.append(sample) }
-
-        // The writer interleaves its inputs, so each one is fed from its own queue as it asks for more.
-        let total = Int(seconds * Double(frameRate))
-        let queue = DispatchQueue(label: "SyntheticRecording")
-        final class Counter: @unchecked Sendable { var value = 0 }
-        let frames = Counter()
-        let videoDone = AsyncStream<Void>.makeStream()
-        nonisolated(unsafe) let pool = adaptor
-        video.requestMediaDataWhenReady(on: queue) {
-            while video.isReadyForMoreMediaData {
-                guard frames.value < total else {
-                    video.markAsFinished()
-                    videoDone.continuation.finish()
-                    return
-                }
-                var buffer: CVPixelBuffer?
-                CVPixelBufferPoolCreatePixelBuffer(nil, pool.pixelBufferPool!, &buffer)
-                let pixels = buffer!
-                CVPixelBufferLockBaseAddress(pixels, [])
-                if let base = CVPixelBufferGetBaseAddress(pixels) {
-                    let size = CVPixelBufferGetDataSize(pixels)
-                    if noise { arc4random_buf(base, size) } else { memset(base, 0x80, size) }
-                }
-                CVPixelBufferUnlockBaseAddress(pixels, [])
-                pool.append(pixels, withPresentationTime: CMTime(value: CMTimeValue(frames.value), timescale: frameRate))
-                frames.value += 1
-            }
-        }
-        var audioDone: [AsyncStream<Void>] = []
-        for input in audioInputs {
-            let done = AsyncStream<Void>.makeStream()
-            audioDone.append(done.stream)
-            let next = Counter()
-            nonisolated(unsafe) let samples = tones
-            input.requestMediaDataWhenReady(on: queue) {
-                while input.isReadyForMoreMediaData {
-                    guard next.value < samples.count else {
-                        input.markAsFinished()
-                        done.continuation.finish()
-                        return
+        // The writer can block one track until another advances. Feed each ready input in turn.
+        var tracks = writer.inputs.map { (input: $0, next: 0, rate: $0 === video ? frameRate : 10) }
+        while !tracks.isEmpty {
+            try Task.checkCancellation()
+            guard writer.status == .writing else { throw writer.error ?? AVError(.unknown) }
+            var advanced = false
+            for i in tracks.indices.reversed() where tracks[i].input.isReadyForMoreMediaData {
+                let (input, index, rate) = tracks[i]
+                let time = CMTime(value: CMTimeValue(index), timescale: rate)
+                let appended: Bool
+                if input === video {
+                    var buffer: CVPixelBuffer?
+                    CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)
+                    let pixels = try XCTUnwrap(buffer)
+                    CVPixelBufferLockBaseAddress(pixels, [])
+                    if let base = CVPixelBufferGetBaseAddress(pixels) {
+                        let size = CVPixelBufferGetDataSize(pixels)
+                        if noise { arc4random_buf(base, size) } else { memset(base, 0x80, size) }
                     }
-                    input.append(samples[next.value])
-                    next.value += 1
+                    CVPixelBufferUnlockBaseAddress(pixels, [])
+                    appended = adaptor.append(pixels, withPresentationTime: time)
+                } else {
+                    let sample = try CMSampleBuffer(dataBuffer: data, formatDescription: format,
+                        numSamples: tone.numSamples, presentationTimeStamp: time, packetDescriptions: [])
+                    if index == 0 { XCTAssertTrue(CMSampleBufferDataIsReady(sample)) }
+                    appended = input.append(sample)
+                }
+                guard appended else { throw writer.error ?? AVError(.unknown) }
+                advanced = true
+                tracks[i].next += 1
+                if tracks[i].next == seconds * Int(rate) {
+                    input.markAsFinished()
+                    tracks.remove(at: i)
                 }
             }
+            if !advanced { try await Task.sleep(for: .milliseconds(1)) }
         }
-        for await _ in videoDone.stream {}
-        for stream in audioDone { for await _ in stream {} }
         await writer.finishWriting()
         XCTAssertEqual(writer.status, .completed, "\(String(describing: writer.error))")
     }
 
-    private static func writeTone(to url: URL, seconds: Double) throws {
+    // 100 ms holds 44 complete cycles, so every block can share the same PCM data.
+    private static func toneBlock() throws -> CMSampleBuffer {
         let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000, channels: 2, interleaved: true))
-        let file = try AVAudioFile(forWriting: url, settings: format.settings, commonFormat: .pcmFormatInt16, interleaved: true)
-        let frames = AVAudioFrameCount(seconds * 48_000)
+        let frames: AVAudioFrameCount = 4_800
         let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames))
         buffer.frameLength = frames
         let samples = try XCTUnwrap(buffer.int16ChannelData)[0]
@@ -132,7 +113,7 @@ enum SyntheticRecording {
             samples[frame * 2] = value
             samples[frame * 2 + 1] = value
         }
-        try file.write(from: buffer)
+        return try audioSampleBuffer(buffer)
     }
 }
 
@@ -148,13 +129,9 @@ final class VideoCompressionTests: XCTestCase {
         try? FileManager.default.removeItem(at: folder)
     }
 
-    private func recording(
-        named name: String = "recording.mp4", seconds: Double = 4, videoBitRate: Int = 3_000_000,
-        audioTracks: Int = 1, comment: String? = nil
-    ) async throws -> URL {
+    private func recording(named name: String = "recording.mp4", audioTracks: Int = 1, comment: String? = nil) async throws -> URL {
         let url = folder.appendingPathComponent(name)
-        try await SyntheticRecording.make(
-            at: url, seconds: seconds, videoBitRate: videoBitRate, audioTracks: audioTracks, comment: comment)
+        try await SyntheticRecording.make(at: url, audioTracks: audioTracks, comment: comment)
         return url
     }
 
@@ -164,14 +141,6 @@ final class VideoCompressionTests: XCTestCase {
 
     private func leftovers() -> [String] {
         ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter(VideoCompressor.isTemporary)
-    }
-
-    /// An encoder that lets the test write whatever it wants to the temporary file.
-    private func encoder(_ write: @escaping @Sendable (URL, URL) async throws -> Void) -> VideoCompressor.Encoder {
-        { source, destination, _ in
-            try await write(source, destination)
-            return try await VideoCompressor.frameCount(of: destination)
-        }
     }
 
     func testReplacesTheRecordingWithASmallerVerifiedCopy() async throws {
@@ -254,8 +223,9 @@ final class VideoCompressionTests: XCTestCase {
         let url = try await recording()
         let bytes = try Data(contentsOf: url)
         let outcome = try await VideoCompressor.compress(
-            url, settings: cap, encoder: encoder { source, destination in
+            url, settings: cap, encoder: { source, destination, _ in
                 try FileManager.default.copyItem(at: source, to: destination)
+                return try await VideoCompressor.frameCount(of: destination)
             })
         guard case .skipped(.notSmaller(let before, let after)) = outcome else { return XCTFail("\(outcome)") }
         XCTAssertEqual(before, after)
@@ -263,58 +233,39 @@ final class VideoCompressionTests: XCTestCase {
         XCTAssertEqual(leftovers(), [])
     }
 
-    func testKeepsTheOriginalWhenTheCopyIsTooShort() async throws {
-        let url = try await recording()
+    private func expectVerificationFailure(
+        _ expected: String, message: String, sourceTracks: Int = 1, copySeconds: Int = 4, reportedFrames: Int? = nil
+    ) async throws {
+        let url = try await recording(audioTracks: sourceTracks)
         let bytes = try Data(contentsOf: url)
-        let short = folder.appendingPathComponent("short.mp4")
-        try await SyntheticRecording.make(at: short, seconds: 1, videoBitRate: 100_000)
         do {
-            _ = try await VideoCompressor.compress(url, settings: cap, encoder: encoder { _, destination in
-                try FileManager.default.copyItem(at: short, to: destination)
+            _ = try await VideoCompressor.compress(url, settings: cap, encoder: { _, destination, _ in
+                try await SyntheticRecording.make(at: destination, seconds: copySeconds, videoBitRate: 100_000)
+                if let reportedFrames { return reportedFrames }
+                return try await VideoCompressor.frameCount(of: destination)
             })
-            XCTFail("A one second copy of a four second recording must fail.")
+            XCTFail(message)
         } catch let error as VideoCompressor.Failure {
             guard case .verification(let reason) = error else { return XCTFail("\(error)") }
-            XCTAssertTrue(reason.contains("length"), reason)
+            XCTAssertTrue(reason.contains(expected), reason)
         }
         XCTAssertEqual(try Data(contentsOf: url), bytes)
         XCTAssertEqual(leftovers(), [])
+    }
+
+    func testKeepsTheOriginalWhenTheCopyIsTooShort() async throws {
+        try await expectVerificationFailure(
+            "length", message: "A one second copy of a four second recording must fail.", copySeconds: 1)
     }
 
     func testKeepsTheOriginalWhenTheCopyLostAnAudioTrack() async throws {
-        let url = try await recording(audioTracks: 2)
-        let bytes = try Data(contentsOf: url)
-        let fewer = folder.appendingPathComponent("fewer.mp4")
-        try await SyntheticRecording.make(at: fewer, seconds: 4, videoBitRate: 100_000, audioTracks: 1)
-        do {
-            _ = try await VideoCompressor.compress(url, settings: cap, encoder: encoder { _, destination in
-                try FileManager.default.copyItem(at: fewer, to: destination)
-            })
-            XCTFail("A copy with one audio track instead of two must fail.")
-        } catch let error as VideoCompressor.Failure {
-            guard case .verification(let reason) = error else { return XCTFail("\(error)") }
-            XCTAssertTrue(reason.contains("audio tracks"), reason)
-        }
-        XCTAssertEqual(try Data(contentsOf: url), bytes)
-        XCTAssertEqual(leftovers(), [])
+        try await expectVerificationFailure(
+            "audio tracks", message: "A copy with one audio track instead of two must fail.", sourceTracks: 2)
     }
 
     func testKeepsTheOriginalWhenTheFrameCountDiffers() async throws {
-        let url = try await recording()
-        let bytes = try Data(contentsOf: url)
-        let small = folder.appendingPathComponent("small.mp4")
-        try await SyntheticRecording.make(at: small, videoBitRate: 100_000)
-        do {
-            _ = try await VideoCompressor.compress(url, settings: cap, encoder: { _, destination, _ in
-                try FileManager.default.copyItem(at: small, to: destination)
-                return 41
-            })
-            XCTFail("An encoder that miscounts frames must fail.")
-        } catch let error as VideoCompressor.Failure {
-            guard case .verification(let reason) = error else { return XCTFail("\(error)") }
-            XCTAssertTrue(reason.contains("frames"), reason)
-        }
-        XCTAssertEqual(try Data(contentsOf: url), bytes)
+        try await expectVerificationFailure(
+            "frames", message: "An encoder that miscounts frames must fail.", reportedFrames: 41)
     }
 
     func testKeepsTheOriginalWhenTheCopyIsTruncated() async throws {
@@ -322,7 +273,7 @@ final class VideoCompressionTests: XCTestCase {
         let bytes = try Data(contentsOf: url)
         let small = folder.appendingPathComponent("small.mp4")
         try await SyntheticRecording.make(at: small, videoBitRate: 100_000)
-        let whole = try Data(contentsOf: small)
+        let whole = try Data(contentsOf: small, options: .mappedIfSafe)
         do {
             _ = try await VideoCompressor.compress(url, settings: cap, encoder: { _, destination, _ in
                 try whole.prefix(whole.count / 2).write(to: destination)
@@ -404,37 +355,37 @@ final class VideoCompressionQueueTests: XCTestCase {
 
     private func marked(_ folder: URL) -> Bool { VideoCompression.isPending(folder) }
 
-    private final class Log: @unchecked Sendable {
-        private let lock = NSLock()
-        private var starts: [URL] = []
-        private var running = 0
-        private(set) var overlapped = false
-        private var cancelled = 0
-        var cancels: Int { lock.withLock { cancelled } }
-        func noteCancel() { lock.withLock { cancelled += 1 } }
-        var calls: [URL] { lock.withLock { starts } }
-        func begin(_ url: URL) { lock.withLock { starts.append(url); running += 1; if running > 1 { overlapped = true } } }
-        func end() { lock.withLock { running -= 1 } }
+    private struct Log {
+        var calls: [URL] = []
+        var running = 0
+        var overlapped = false
+        var cancels = 0
     }
 
-    private final class Flag: @unchecked Sendable {
-        private let lock = NSLock()
-        private var stored: Bool
-        init(_ value: Bool) { stored = value }
-        var value: Bool { get { lock.withLock { stored } } set { lock.withLock { stored = newValue } } }
-    }
+    private let events = OSAllocatedUnfairLock(initialState: Log())
+    private var log: Log { events.withLock { $0 } }
 
     private func queue(
-        log: Log = Log(), busy: Flag = Flag(false), outcome: VideoCompressor.Outcome = .replaced(before: 100, after: 40)
+        delay: Duration = .milliseconds(20), firstDelay: Duration? = nil,
+        outcome: VideoCompressor.Outcome = .replaced(before: 100, after: 40)
     ) -> VideoCompression {
         let queue = VideoCompression()
         queue.pollInterval = .milliseconds(10)
-        queue.isBusy = { busy.value }
         queue.isTranscribed = { _ in true }
-        queue.compress = { url in
-            log.begin(url)
-            defer { log.end() }
-            try await Task.sleep(for: .milliseconds(20))
+        queue.compress = { [events] url in
+            let wait = events.withLock { log in
+                log.calls.append(url)
+                log.running += 1
+                if log.running > 1 { log.overlapped = true }
+                return log.calls.count == 1 ? firstDelay ?? delay : delay
+            }
+            defer { events.withLock { $0.running -= 1 } }
+            if wait > .zero {
+                do { try await Task.sleep(for: wait) } catch {
+                    events.withLock { $0.cancels += 1 }
+                    throw error
+                }
+            }
             return outcome
         }
         return queue
@@ -442,8 +393,7 @@ final class VideoCompressionQueueTests: XCTestCase {
 
     func testAFinishedTranscriptQueuesTheVideoAndTheMarkerGoesWhenTheJobEnds() async throws {
         let folder = try meeting()
-        let log = Log()
-        let compression = queue(log: log)
+        let compression = queue()
         compression.enqueue(folder)
         XCTAssertTrue(marked(folder), "The marker is written before the job runs, so a crash resumes it.")
         await compression.waitUntilIdle()
@@ -455,8 +405,7 @@ final class VideoCompressionQueueTests: XCTestCase {
 
     func testTurnedOffQueuesNothing() async throws {
         let folder = try meeting()
-        let log = Log()
-        let compression = queue(log: log)
+        let compression = queue()
         compression.isEnabled = { false }
         compression.enqueue(folder)
         await compression.waitUntilIdle()
@@ -466,8 +415,7 @@ final class VideoCompressionQueueTests: XCTestCase {
 
     func testAnAudioOnlyMeetingHasNoVideoToShrink() async throws {
         let folder = try meeting(file: "recording.mov")
-        let log = Log()
-        let compression = queue(log: log)
+        let compression = queue()
         compression.enqueue(folder)
         await compression.waitUntilIdle()
         XCTAssertEqual(log.calls, [])
@@ -477,8 +425,7 @@ final class VideoCompressionQueueTests: XCTestCase {
     func testMeetingsRunOneAtATimeInOrder() async throws {
         let first = try meeting("2026-01-01 10.00.00 — A")
         let second = try meeting("2026-01-02 10.00.00 — B")
-        let log = Log()
-        let compression = queue(log: log)
+        let compression = queue()
         compression.enqueue(first)
         compression.enqueue(second)
         compression.enqueue(first)
@@ -489,14 +436,13 @@ final class VideoCompressionQueueTests: XCTestCase {
 
     func testWaitsWhileTheMacIsRecordingOrTranscribing() async throws {
         let folder = try meeting()
-        let log = Log()
-        let busy = Flag(true)
-        let compression = queue(log: log, busy: busy)
+        let compression = queue()
+        compression.isBusy = { true }
         compression.enqueue(folder)
         try await Task.sleep(for: .milliseconds(150))
         XCTAssertEqual(log.calls, [])
         XCTAssertTrue(marked(folder))
-        busy.value = false
+        compression.isBusy = { false }
         await compression.waitUntilIdle()
         XCTAssertEqual(log.calls.count, 1)
         XCTAssertFalse(marked(folder))
@@ -504,27 +450,14 @@ final class VideoCompressionQueueTests: XCTestCase {
 
     func testARunningJobIsCancelledWhenAnotherJobNeedsTheMacAndRunsAgainAfterwards() async throws {
         let folder = try meeting()
-        let busy = Flag(false)
-        let log = Log()
-        let compression = VideoCompression()
-        compression.pollInterval = .milliseconds(10)
-        compression.isBusy = { busy.value }
-        compression.isTranscribed = { _ in true }
-        compression.compress = { url in
-            log.begin(url)
-            defer { log.end() }
-            if log.calls.count == 1 {
-                do { try await Task.sleep(for: .seconds(30)) } catch { log.noteCancel(); throw error }
-            }
-            return .replaced(before: 100, after: 40)
-        }
+        let compression = queue(delay: .zero, firstDelay: .seconds(30))
         compression.enqueue(folder)
         while log.calls.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
-        busy.value = true
+        compression.isBusy = { true }
         while log.cancels == 0 { try await Task.sleep(for: .milliseconds(5)) }
         XCTAssertTrue(marked(folder), "A cancelled job keeps its marker.")
         XCTAssertEqual(log.calls.count, 1)
-        busy.value = false
+        compression.isBusy = { false }
         await compression.waitUntilIdle()
         XCTAssertEqual(log.calls.count, 2)
         XCTAssertFalse(marked(folder))
@@ -532,17 +465,14 @@ final class VideoCompressionQueueTests: XCTestCase {
 
     func testAMeetingStillTranscribingIsLeftAloneAndFoundAgainAtTheNextLaunch() async throws {
         let folder = try meeting()
-        let log = Log()
-        let transcribing = Flag(true)
-        let compression = queue(log: log)
-        compression.isTranscribed = { _ in !transcribing.value }
+        let compression = queue()
+        compression.isTranscribed = { _ in false }
         compression.enqueue(folder)
         await compression.waitUntilIdle()
         XCTAssertEqual(log.calls, [])
         XCTAssertTrue(marked(folder))
 
-        transcribing.value = false
-        let relaunched = queue(log: log)
+        let relaunched = queue()
         relaunched.resume(in: root, delay: .zero)
         await relaunched.waitUntilIdle()
         XCTAssertEqual(log.calls.count, 1)
@@ -555,8 +485,7 @@ final class VideoCompressionQueueTests: XCTestCase {
         try Data().write(to: dead.appendingPathComponent(VideoCompression.pendingMarkerName))
         let stale = dead.appendingPathComponent(".video-\(UUID().uuidString).mp4")
         try Data(count: 1000).write(to: stale)
-        let log = Log()
-        let compression = queue(log: log)
+        let compression = queue()
         compression.resume(in: root, delay: .zero)
         await compression.waitUntilIdle()
         XCTAssertEqual(log.calls, [dead.appendingPathComponent("recording.mp4")], "Only the marked meeting is resumed.")
@@ -578,14 +507,11 @@ final class VideoCompressionQueueTests: XCTestCase {
 
     func testTurningTheOptionOffStopsTheListWithoutRemovingMarkers() async throws {
         let folder = try meeting()
-        let log = Log()
-        let enabled = Flag(true)
-        let busy = Flag(true)
-        let compression = queue(log: log, busy: busy)
-        compression.isEnabled = { enabled.value }
+        let compression = queue()
+        compression.isBusy = { true }
         compression.enqueue(folder)
-        enabled.value = false
-        busy.value = false
+        compression.isEnabled = { false }
+        compression.isBusy = { false }
         await compression.waitUntilIdle()
         XCTAssertEqual(log.calls, [])
         XCTAssertTrue(marked(folder), "Turning it back on finds the meeting again.")
@@ -610,8 +536,7 @@ final class VideoCompressionQueueTests: XCTestCase {
 
     func testAFileThatCouldNotShrinkIsNotEncodedAgainByALaterTranscript() async throws {
         let folder = try meeting()
-        let log = Log()
-        let compression = queue(log: log, outcome: .skipped(.notSmaller(before: 100, after: 95)))
+        let compression = queue(outcome: .skipped(.notSmaller(before: 100, after: 95)))
         compression.enqueue(folder)
         await compression.waitUntilIdle()
         XCTAssertEqual(log.calls.count, 1)
@@ -627,8 +552,10 @@ final class VideoCompressionQueueTests: XCTestCase {
         defer { removeTempDefaults(defaults, suite: suite, root: tempRoot) }
         let model = makeModel(defaults)
         XCTAssertTrue(model.compressesVideo)
-        let log = Log()
-        model.videoCompression.compress = { url in log.begin(url); log.end(); return .replaced(before: 2, after: 1) }
+        model.videoCompression.compress = { [events] url in
+            events.withLock { $0.calls.append(url) }
+            return .replaced(before: 2, after: 1)
+        }
         model.videoCompression.isTranscribed = { _ in true }
         let folder = tempRoot.appendingPathComponent("2026-01-01 10.00.00 — A", isDirectory: true).standardizedFileURL
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -649,21 +576,10 @@ final class VideoCompressionQueueTests: XCTestCase {
 
     func testTurningTheOptionOffDuringAJobCancelsItAndKeepsTheMarker() async throws {
         let folder = try meeting()
-        let log = Log()
-        let enabled = Flag(true)
-        let compression = VideoCompression()
-        compression.pollInterval = .milliseconds(10)
-        compression.isEnabled = { enabled.value }
-        compression.isTranscribed = { _ in true }
-        compression.compress = { url in
-            log.begin(url)
-            defer { log.end() }
-            do { try await Task.sleep(for: .seconds(30)) } catch { log.noteCancel(); throw error }
-            return .replaced(before: 100, after: 40)
-        }
+        let compression = queue(delay: .seconds(30))
         compression.enqueue(folder)
         while log.calls.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
-        enabled.value = false
+        compression.isEnabled = { false }
         await compression.waitUntilIdle()
         XCTAssertEqual(log.cancels, 1)
         XCTAssertTrue(marked(folder), "Turning the option back on finds the meeting again.")
@@ -671,18 +587,7 @@ final class VideoCompressionQueueTests: XCTestCase {
 
     func testARenameDuringAJobMovesTheMarkerAndQueuesTheNewFolder() async throws {
         let folder = try meeting("2026-01-01 10.00.00 — Old")
-        let log = Log()
-        let compression = VideoCompression()
-        compression.pollInterval = .milliseconds(10)
-        compression.isTranscribed = { _ in true }
-        compression.compress = { url in
-            log.begin(url)
-            defer { log.end() }
-            if log.calls.count == 1 {
-                do { try await Task.sleep(for: .seconds(30)) } catch { log.noteCancel(); throw error }
-            }
-            return .replaced(before: 100, after: 40)
-        }
+        let compression = queue(delay: .zero, firstDelay: .seconds(30))
         compression.enqueue(folder)
         while log.calls.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
         compression.cancelJob(in: folder)
@@ -698,16 +603,7 @@ final class VideoCompressionQueueTests: XCTestCase {
 
     func testResumeLeavesTheRunningMeetingAlone() async throws {
         let folder = try meeting()
-        let log = Log()
-        let compression = VideoCompression()
-        compression.pollInterval = .milliseconds(10)
-        compression.isTranscribed = { _ in true }
-        compression.compress = { url in
-            log.begin(url)
-            defer { log.end() }
-            try await Task.sleep(for: .milliseconds(300))
-            return .replaced(before: 100, after: 40)
-        }
+        let compression = queue(delay: .milliseconds(300))
         compression.enqueue(folder)
         while log.calls.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
         let temporary = folder.appendingPathComponent(".video-\(UUID().uuidString).mp4")
