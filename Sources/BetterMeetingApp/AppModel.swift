@@ -608,7 +608,6 @@ final class AppModel: ObservableObject {
         let meetings = meetingsByRecency
         searchingHistory = true
         historySearchTask = Task.detached(priority: .userInitiated) { [weak self, library] in
-            if !library.hasSearchIndex { try? await Task.sleep(for: .milliseconds(200)) }
             guard !Task.isCancelled else { return }
             let matches = library.search(meetings, query: query)
             await self?.showSearchResults(matches)
