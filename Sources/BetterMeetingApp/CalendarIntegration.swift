@@ -72,7 +72,7 @@ final class CalendarIntegration: ObservableObject {
 
     private let defaults: UserDefaults
     private let reader: any CalendarReading
-    private var revision = 0
+    private var nextRefresh: Date?
     private var loadTask: Task<Void, Never>?
     private var monitoring: AnyCancellable?
 
@@ -94,9 +94,10 @@ final class CalendarIntegration: ObservableObject {
         return "Calendar: \(access) · \(refresh)"
     }
 
-    private func clearSnapshot() {
+    private func clearSnapshot(keepingCalendars: Bool = false) {
+        nextRefresh = nil
         events = []
-        calendars = []
+        if !keepingCalendars { calendars = [] }
         lastSuccessfulRefresh = nil
         isLoading = false
         reminders.update(events: [], enabled: false)
@@ -105,7 +106,6 @@ final class CalendarIntegration: ObservableObject {
     func setEnabled(_ value: Bool) {
         enabled = value
         defaults.set(value, forKey: "calendarIntegrationEnabled")
-        revision += 1
         errorMessage = nil
         clearSnapshot()
     }
@@ -113,11 +113,8 @@ final class CalendarIntegration: ObservableObject {
     func select(_ id: String, enabled: Bool) {
         if enabled { selectedIDs.insert(id) } else { selectedIDs.remove(id) }
         defaults.set(selectedIDs.sorted(), forKey: "selectedCalendarIDs")
-        revision += 1
-        events = []
-        lastSuccessfulRefresh = nil
         errorMessage = nil
-        reminders.update(events: [], enabled: false)
+        clearSnapshot(keepingCalendars: true)
     }
 
     func setNotifyAtStart(_ value: Bool) async {
@@ -141,7 +138,7 @@ final class CalendarIntegration: ObservableObject {
         let timer = Timer.publish(every: 60, on: .main, in: .common).autoconnect().map { _ in () }
         monitoring = Publishers.Merge4(changes, wake, active, timer).sink { [weak self] in
             Task { @MainActor [weak self] in
-            guard let self, self.enabled else { return }
+                guard let self, self.enabled else { return }
                 await self.refresh()
             }
         }
@@ -162,38 +159,37 @@ final class CalendarIntegration: ObservableObject {
     }
 
     func refresh(now: Date = Date()) async {
-        revision += 1
-        let currentRevision = revision
-        // Coalesce bursts: wait for the running load, then load again only if no later call superseded this one.
-        let previousTask = loadTask
-        let task = Task { @MainActor [weak self] in
-            if let previousTask { await previousTask.value }
-            guard let self, self.revision == currentRevision else { return }
-            await self.performRefresh(now: now, revision: currentRevision)
+        // One reader handles the latest request in each burst. All callers wait for a current snapshot.
+        nextRefresh = now
+        if loadTask == nil {
+            loadTask = Task {
+                while let date = nextRefresh.take() { await performRefresh(now: date) }
+                loadTask = nil
+            }
         }
-        loadTask = task
-        await task.value
-        if loadTask == task { loadTask = nil }
+        await loadTask?.value
     }
 
-    private func performRefresh(now: Date, revision currentRevision: Int) async {
-        func stillCurrent() -> Bool {
-            guard revision == currentRevision else { return false }
-            authorization = reader.authorizationStatus
-            guard enabled, authorization == .fullAccess else {
-                clearSnapshot()
-                return false
-            }
-            return true
+    private func canReadEvents() -> Bool {
+        let access = reader.authorizationStatus
+        if authorization != access { authorization = access }
+        guard enabled, access == .fullAccess else {
+            clearSnapshot()
+            return false
         }
-        guard stillCurrent() else { return }
-        isLoading = true
+        return true
+    }
+
+    private func performRefresh(now: Date) async {
+        guard canReadEvents() else { return }
+        if !isLoading { isLoading = true }
         let snapshot = await reader.load(selectedIDs: selectedIDs, now: now)
-        guard stillCurrent() else { return }
-        calendars = snapshot.calendars
-        events = snapshot.events
+        // Changing the selection clears isLoading. A newer refresh supersedes this result.
+        guard isLoading, nextRefresh == nil, canReadEvents() else { return }
+        if calendars != snapshot.calendars { calendars = snapshot.calendars }
+        if events != snapshot.events { events = snapshot.events }
         lastSuccessfulRefresh = now
-        errorMessage = nil
+        if errorMessage != nil { errorMessage = nil }
         isLoading = false
         reminders.update(events: events, enabled: notifyAtStart, now: now)
     }
@@ -201,10 +197,7 @@ final class CalendarIntegration: ObservableObject {
     func eventForRecording(id: String) async throws -> CalendarEvent {
         await refresh()
         // Start recording brings the app forward, and that activation's refresh can supersede ours.
-        while let loadTask {
-            await loadTask.value
-            await Task.yield()
-        }
+        while let loadTask { await loadTask.value }
         guard enabled, authorization == .fullAccess, !isLoading,
               let event = events.first(where: { $0.id == id && selectedIDs.contains($0.providerCalendarId) }),
               event.scheduledEnd > Date() else { throw CalendarRecordingError.eventUnavailable }

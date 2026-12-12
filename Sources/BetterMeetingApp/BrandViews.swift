@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 enum BrandAssets {
@@ -90,23 +91,18 @@ private extension MenuBarStatusLabel {
 @MainActor
 final class MenuBarSpinner: ObservableObject {
     @Published private(set) var frame = 0
-    private var timer: Timer?
+    private var timer: AnyCancellable?
 
     func setAnimating(_ animate: Bool) {
-        timer?.invalidate()
         timer = nil
         frame = 0
         guard animate else { return }
         let count = BrandAssets.processingMenuBarFrames.count
-        // Added to the main run loop, so the callback already runs on the main actor.
-        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
+        timer = Timer.publish(every: 0.1, on: .main, in: .common).autoconnect()
+            .sink { [weak self] _ in
                 guard let self else { return }
                 self.frame = (self.frame + 1) % count
             }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
     }
 }
 

@@ -7,6 +7,7 @@ final class RecordingSession: ObservableObject {
     @Published var state: AppState = .idle { didSet { model.refreshCaptureAccess() } }
     @Published var statusText = "Ready to record your display and audio."
     @Published private(set) var audioWarning = false
+    private static let audioCheckDelay: TimeInterval = 30
     private static let noAudioTitle = "No audio detected yet"
     @Published private(set) var audioWarningTitle = RecordingSession.noAudioTitle
     var audioWarningDetail: String {
@@ -211,7 +212,7 @@ final class RecordingSession: ObservableObject {
             hints: model.transcriptionHints,
             settings: model.speechSettings.withResolvedEngine,
             folderTitle: folderTitle,
-            captureLength: Date().timeIntervalSince(recordedAt)
+            captureLength: model.elapsed
         )
     }
 
@@ -248,8 +249,10 @@ final class RecordingSession: ObservableObject {
                         system: self.recorder.audioLevel(microphone: false)
                     )
                 }
-                self.checkAudio(elapsed: elapsed, audioDetected: self.recorder.hasDetectedAudio,
-                                health: self.recorder.audioHealth())
+                if elapsed >= Self.audioCheckDelay || self.audioWarning {
+                    let heard = self.recorder.hasDetectedAudio
+                    self.checkAudio(elapsed: elapsed, audioDetected: heard, health: heard ? self.recorder.audioHealth() : nil)
+                }
                 if Date().timeIntervalSince(self.lastDiskCheck) >= 10 { self.refreshDiskSpace() }
             }
         }
@@ -259,7 +262,7 @@ final class RecordingSession: ObservableObject {
 
     func checkAudio(elapsed: TimeInterval, audioDetected: Bool, health: RecordingAudioHealth? = nil) {
         guard state == .recording else { return }
-        let title: String? = elapsed < 30 ? nil
+        let title: String? = elapsed < Self.audioCheckDelay ? nil
             : (!audioDetected ? Self.noAudioTitle : health?.warning)
         let warning = title != nil
         guard audioWarning != warning || (warning && audioWarningTitle != title) else { return }
@@ -267,8 +270,7 @@ final class RecordingSession: ObservableObject {
         audioWarning = warning
         let message = "\(audioWarningTitle). \(audioWarningDetail)"
         if warning { model.accessibilityAnnouncement(message) }
-        let previousWarning = audioWarningTask
-        clearAudioWarning()
+        let previousWarning = clearWarning(&audioWarningTask, identifier: id?.uuidString)
         if warning, model.menuWindow?.isVisible != true, let id {
             audioWarningTask = Task {
                 _ = await previousWarning?.value
@@ -299,14 +301,15 @@ final class RecordingSession: ObservableObject {
             model.accessibilityAnnouncement(message)
             // Always notify: the menu cannot show this reason once the recording is processing.
             if let recordingID {
-                Task { await MeetingNotifications.post(MeetingNotifications.diskWarning(recordingID: recordingID, message: message)) }
+                let alert = MeetingNotifications.diskWarning(recordingID: recordingID, message: message, stopped: true)
+                Task { await MeetingNotifications.post(alert) }
             }
             return
         }
         let wasLow = diskSpace?.isLow == true
-        diskSpace = space
+        if diskSpace?.availableBytes != space?.availableBytes { diskSpace = space }
         guard let space, space.isLow else {
-            clearDiskWarning()
+            if wasLow { clearWarning(&diskWarningTask, identifier: id.map(MeetingNotifications.diskWarningID)) }
             return
         }
         guard !wasLow else { return }
@@ -318,26 +321,21 @@ final class RecordingSession: ObservableObject {
         }
     }
 
-    private func clearDiskWarning() {
-        diskWarningTask?.cancel()
-        diskWarningTask = nil
-        if let id { MeetingNotifications.remove(MeetingNotifications.diskWarningID(id)) }
-    }
-
-    private func clearAudioWarning() {
-        audioWarningTask?.cancel()
-        audioWarningTask = nil
-        if let id { MeetingNotifications.remove(id.uuidString) }
+    @discardableResult
+    private func clearWarning(_ task: inout Task<Void, Never>?, identifier: String?) -> Task<Void, Never>? {
+        guard let previous = task.take() else { return nil }
+        previous.cancel()
+        if let identifier { MeetingNotifications.remove(identifier) }
+        return previous
     }
 
     func stopTimer() {
-        timer?.invalidate()
-        timer = nil
-        clearAudioWarning()
-        clearDiskWarning()
-        audioWarning = false
-        audioWarningTitle = Self.noAudioTitle
-        diskSpace = nil
+        timer.take()?.invalidate()
+        clearWarning(&audioWarningTask, identifier: id?.uuidString)
+        clearWarning(&diskWarningTask, identifier: id.map(MeetingNotifications.diskWarningID))
+        if audioWarning { audioWarning = false }
+        if audioWarningTitle != Self.noAudioTitle { audioWarningTitle = Self.noAudioTitle }
+        if diskSpace != nil { diskSpace = nil }
         id = nil
         model.meetingDetector.recordingEnded()
         model.meters.update(microphone: 0, system: 0)

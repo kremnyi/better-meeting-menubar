@@ -446,18 +446,14 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
             }
             // The capture queue can still hold its last buffers when capture ends. A writer or queue that never
             // answers must not hold the stop forever.
-            let outcome = OSAllocatedUnfairLock<Result<Void, Error>?>(initialState: nil)
             let finishTask = Task { [audioQueue] in
                 await withCheckedContinuation { continuation in
                     audioQueue.async { continuation.resume() }
                 }
-                let result: Result<Void, Error>
-                do { try await recording.finish(); result = .success(()) } catch { result = .failure(error) }
-                outcome.withLock { $0 = result }
+                try await recording.finish()
             }
-            await Self.wait(for: finishTask, atMost: stopTimeout)
             var failure = error
-            switch outcome.withLock({ $0 }) {
+            switch await Self.wait(for: finishTask, atMost: stopTimeout) {
             case .success: break
             case .failure(let writeError): failure = failure ?? writeError
             case nil:
@@ -470,10 +466,8 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
     }
 
     private func finishStart(with result: Result<Void, Error>) {
-        guard let continuation = startContinuation else { return }
-        startContinuation = nil
-        startTimeoutTask?.cancel()
-        startTimeoutTask = nil
+        guard let continuation = startContinuation.take() else { return }
+        startTimeoutTask.take()?.cancel()
         switch result {
         case .success: recordingStarted = .now
         case .failure: cleanUp()
@@ -482,8 +476,7 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
     }
 
     private func finishStop(with result: Result<Void, Error>, file: Task<Void, Error> = Task {}) {
-        guard let continuation = stopContinuation else { return }
-        stopContinuation = nil
+        guard let continuation = stopContinuation.take() else { return }
         cleanUp()
         continuation.resume(with: result.map { file })
     }
@@ -531,36 +524,35 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
         }
         captureStopped = false
         recordingStarted = nil
-        startTimeoutTask?.cancel()
-        startTimeoutTask = nil
+        startTimeoutTask.take()?.cancel()
         stream = nil
         recordingOutput = nil
         microphone = nil
-        if let sleepActivity {
-            ProcessInfo.processInfo.endActivity(sleepActivity)
-            self.sleepActivity = nil
-        }
+        if let activity = sleepActivity.take() { ProcessInfo.processInfo.endActivity(activity) }
+        let startTask = startCaptureTask.take()
+        guard let previousStream else { return }
         // Settle the start task first so stopCapture never overlaps a
         // still-in-flight startCapture when an early delegate failure triggers cleanUp.
         // A startCapture that never returns must not keep the stream running, so the wait is bounded.
-        let startTask = startCaptureTask
-        startCaptureTask = nil
-        let stopCapture = stopCapture
-        let limit = callbackTimeout
-        Task {
-            if let startTask { await Self.wait(for: startTask, atMost: limit) }
-            if let previousStream { try? await stopCapture(previousStream) }
+        Task { [stopCapture, callbackTimeout] in
+            if let startTask { _ = await Self.wait(for: startTask, atMost: callbackTimeout) }
+            try? await stopCapture(previousStream)
         }
     }
 
-    private static func wait(for task: Task<Void, Never>, atMost limit: Duration) async {
-        let resumed = OSAllocatedUnfairLock(initialState: false)
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let resume = {
-                if resumed.withLock({ wasResumed in defer { wasResumed = true }; return !wasResumed }) { continuation.resume() }
+    /// A timeout releases the caller but leaves the writer free to finish the recording.
+    private static func wait<Failure: Error>(for task: Task<Void, Failure>, atMost limit: Duration) async -> Result<Void, Failure>? {
+        await withCheckedContinuation { continuation in
+            let pending = OSAllocatedUnfairLock(initialState: Optional(continuation))
+            let timer = Task {
+                try? await Task.sleep(for: limit)
+                pending.withLock { $0.take() }?.resume(returning: nil)
             }
-            let timer = Task { try? await Task.sleep(for: limit); resume() }
-            Task { await task.value; timer.cancel(); resume() }
+            Task {
+                let result = await task.result
+                pending.withLock { $0.take() }?.resume(returning: result)
+                timer.cancel()
+            }
         }
     }
 }
@@ -589,34 +581,15 @@ enum CaptureQuality: Int, CaseIterable {
     }
 }
 
-enum RecorderError: LocalizedError {
-    case alreadyRecording
-    case notRecording
-    case screenPermissionDenied
-    case microphonePermissionDenied
-    case noDisplay
-    case noMicrophone
-    case startTimedOut
-    case stopTimedOut
+enum RecorderError: String, LocalizedError {
+    case alreadyRecording = "A meeting is already being recorded."
+    case notRecording = "There is no active recording to stop."
+    case screenPermissionDenied = "Enable screen access for Better Meeting in System Settings, then restart the app."
+    case microphonePermissionDenied = "Enable Better Meeting in System Settings → Privacy & Security → Microphone, then try again."
+    case noDisplay = "The selected display is unavailable. Choose a connected display in Options."
+    case noMicrophone = "The selected microphone is unavailable. Choose a connected microphone in Options."
+    case startTimedOut = "The recording did not start. Try again."
+    case stopTimedOut = "The recording did not finish saving in time. Check the meeting folder for the file."
 
-    var errorDescription: String? {
-        switch self {
-        case .alreadyRecording:
-            "A meeting is already being recorded."
-        case .notRecording:
-            "There is no active recording to stop."
-        case .screenPermissionDenied:
-            "Enable screen access for Better Meeting in System Settings, then restart the app."
-        case .microphonePermissionDenied:
-            "Enable Better Meeting in System Settings → Privacy & Security → Microphone, then try again."
-        case .noDisplay:
-            "The selected display is unavailable. Choose a connected display in Options."
-        case .noMicrophone:
-            "The selected microphone is unavailable. Choose a connected microphone in Options."
-        case .startTimedOut:
-            "The recording did not start. Try again."
-        case .stopTimedOut:
-            "The recording did not finish saving in time. Check the meeting folder for the file."
-        }
-    }
+    var errorDescription: String? { rawValue }
 }

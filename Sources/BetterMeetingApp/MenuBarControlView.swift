@@ -6,10 +6,13 @@ struct MenuBarControlView: View {
     @EnvironmentObject private var updates: AppUpdater
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State var captureOptionsPresented = false
-    @State private var optionsPage: CaptureOptionsView.Page = .options
+    @State private var optionsPage: CaptureOptionsView.Page?
     @State private var retranscribingMeeting: MeetingHistoryItem?
     @State private var copiedTranscript = false
+
+    init(captureOptionsPresented: Bool = false) {
+        _optionsPage = State(initialValue: captureOptionsPresented ? .options : nil)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -19,7 +22,7 @@ struct MenuBarControlView: View {
             Divider()
 
             HStack(spacing: 8) {
-                Button { captureOptionsPresented.toggle() } label: {
+                Button { optionsPage = optionsPage == nil ? .options : nil } label: {
                     Label("Options", systemImage: "slider.horizontal.3").contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -28,16 +31,11 @@ struct MenuBarControlView: View {
                 .help("Recording and app options (⌘,)")
                 .accessibilityLabel("Options")
                 // Trailing edge: below the footer a tall page runs off screen and AppKit flips the popover to the top.
-                .popover(isPresented: $captureOptionsPresented, arrowEdge: .trailing) {
-                    CaptureOptionsView(page: optionsPage)
-                }
-                .onChange(of: captureOptionsPresented) { _, presented in
-                    if !presented {
-                        optionsPage = .options
-                    }
+                .popover(item: $optionsPage, arrowEdge: .trailing) { page in
+                    CaptureOptionsView(page: page)
                 }
 
-                updateStatus
+                updateStatus.buttonStyle(.plain).font(.caption)
 
                 Spacer()
 
@@ -85,24 +83,17 @@ struct MenuBarControlView: View {
                     .accessibilityHidden(true)
                 Text(updates.status.message)
             }
-            .font(.caption)
             .foregroundStyle(.secondary)
         case .available, .downloaded, .ready:
+            let enabled = updates.canPerformAction
             Button(updates.actionTitle, action: updates.performAction)
-            .buttonStyle(.plain)
-            .font(.caption)
-            .foregroundStyle(updates.canPerformAction ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
-            .disabled(!updates.canPerformAction)
-            .help(updates.waitingMessage ?? "Download and install the update, then relaunch Better Meeting")
+                .foregroundStyle(enabled ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                .disabled(!enabled)
+                .help(updates.waitingMessage ?? "Download and install the update, then relaunch Better Meeting")
         case .failed:
-            Button {
-                optionsPage = .appSettings
-                captureOptionsPresented = true
-            } label: {
+            Button { optionsPage = .appSettings } label: {
                 Label { Text("Update failed") } icon: { warningIcon }
             }
-            .buttonStyle(.plain)
-            .font(.caption)
             .help("Update failed. Open update settings for details.")
             .accessibilityLabel("Update failed. View details")
         default:
@@ -151,7 +142,6 @@ struct MenuBarControlView: View {
 
         UpcomingMeetingView(calendar: model.calendar) {
             optionsPage = .meetings
-            captureOptionsPresented = true
         } record: { event in
             model.startRecording(calendarEvent: event)
         }
@@ -341,46 +331,51 @@ struct MenuBarControlView: View {
 
     @ViewBuilder
     private var processingStatus: some View {
+        let processing = model.processing
+        let batch = model.isTranscribingBatch
+        let exporting = processing.isExportingBundle
+        let headline = batch ? "Transcribing \(processing.batchIndex) of \(processing.batchTotal)"
+            : exporting ? "Exporting bundle" : "Transcribing"
+        let subject = processing.title.isEmpty ? "Untitled meeting" : processing.title
         Divider()
 
         HStack(spacing: 8) {
-            Image(systemName: model.processing.isExportingBundle ? "shippingbox" : "waveform")
+            Image(systemName: exporting ? "shippingbox" : "waveform")
                 .font(.title2)
                 .foregroundStyle(.tint)
                 .contentTransition(.symbolEffect(.replace))
                 .symbolEffect(.variableColor.iterative.dimInactiveLayers, options: .repeating,
-                              isActive: !reduceMotion && !model.processing.isExportingBundle)
+                              isActive: !reduceMotion && !exporting)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(processingHeadline)
+                Text(headline)
                     .font(.callout.weight(.medium))
-                Text(processingSubject)
+                Text(subject)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .help(processingSubject)
+                    .help(subject)
             }
             Spacer(minLength: 0)
             Button("Cancel", action: model.cancelTranscription)
-                .disabled(!model.processing.canCancel)
-                .accessibilityLabel(model.isTranscribingBatch ? "Cancel transcription queue"
-                    : model.processing.isExportingBundle ? "Cancel export" : "Cancel transcription")
-                .help(model.isTranscribingBatch ? "Stops the queue and keeps saved transcripts and recordings"
-                    : model.processing.isExportingBundle ? "Keeps the transcript and previous export bundle"
+                .disabled(!processing.canCancel)
+                .accessibilityLabel(batch ? "Cancel transcription queue" : exporting ? "Cancel export" : "Cancel transcription")
+                .help(batch ? "Stops the queue and keeps saved transcripts and recordings"
+                    : exporting ? "Keeps the transcript and previous export bundle"
                     : "Keeps the recording and completed language passes so you can resume later")
         }
 
         processingIndicator
-            .accessibilityLabel(model.processing.statusText)
+            .accessibilityLabel(processing.statusText)
 
         HStack(alignment: .top) {
-            Text(model.processing.statusText)
+            Text(processing.statusText)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
-            if model.isTranscribingBatch {
+            if batch {
                 Text("\(model.transcriptionBatchWaiting) waiting")
                     .fixedSize()
-            } else if let phase = model.processing.phase {
+            } else if let phase = processing.phase {
                 Text(phase.stepText)
                     .fixedSize()
             }
@@ -389,17 +384,6 @@ struct MenuBarControlView: View {
         .foregroundStyle(.secondary)
 
         Divider()
-    }
-
-    private var processingHeadline: String {
-        if model.isTranscribingBatch {
-            return "Transcribing \(model.processing.batchIndex) of \(model.processing.batchTotal)"
-        }
-        return model.processing.isExportingBundle ? "Exporting bundle" : "Transcribing"
-    }
-
-    private var processingSubject: String {
-        model.processing.title.isEmpty ? "Untitled meeting" : model.processing.title
     }
 
     private var processingIndicator: some View {
@@ -433,7 +417,7 @@ struct MenuBarControlView: View {
                 }
             } else if model.showsRecordingOptionsAction {
                 // Trying again with the same missing device fails the same way; choosing another comes first.
-                settingsButton("Open Recording Options", symbol: "slider.horizontal.3") { captureOptionsPresented = true }
+                settingsButton("Open Recording Options", symbol: "slider.horizontal.3") { optionsPage = .options }
             } else {
                 primaryActionButton
             }
@@ -467,14 +451,9 @@ struct MenuBarControlView: View {
 
     private var primaryActionButton: some View {
         Button(action: model.primaryAction) {
-            Label {
-                Text(model.primaryButtonTitle)
-                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-            } icon: {
-                Image(systemName: model.primaryButtonSymbol)
-                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-            }
-            .frame(maxWidth: .infinity)
+            Label(model.primaryButtonTitle, systemImage: model.primaryButtonSymbol)
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                .frame(maxWidth: .infinity)
         }
         .buttonStyle(.borderedProminent)
         .controlSize(.large)
@@ -543,13 +522,9 @@ private struct StartRecordingButton: View {
             let event = Self.imminentEvent(in: calendar, title: meetingTitle, at: context.date)
             Button { start(event, .screen) } label: {
                 HStack(spacing: 0) {
-                    Label {
-                        Text(event.map { "Record “\($0.title)”" } ?? "Start recording")
-                            .lineLimit(1)
-                    } icon: {
-                        Image(systemName: "record.circle")
-                    }
-                    .frame(maxWidth: .infinity)
+                    Label(event.map { "Record “\($0.title)”" } ?? "Start recording", systemImage: "record.circle")
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
                     Color.white.opacity(0.25)
                         .frame(width: 1, height: 14)
                         .accessibilityHidden(true)

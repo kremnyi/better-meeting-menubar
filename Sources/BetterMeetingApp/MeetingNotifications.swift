@@ -4,6 +4,7 @@ import UserNotifications
 enum MeetingNotifications {
     static let audioWarningCategory = "recording-audio-warning"
     static let diskWarningCategory = "recording-disk-warning"
+    private static let diskStopCategory = "recording-disk-stop"
     static let transcriptReadyCategory = "transcript-ready"
     static let openTranscriptAction = "open-transcript"
     static let copyTranscriptAction = "copy-transcript"
@@ -17,11 +18,8 @@ enum MeetingNotifications {
         ], intentIdentifiers: [])
     }
 
-    static var center: UNUserNotificationCenter? {
-        // Command-line tests do not have an application identity for notifications.
-        guard Bundle.main.bundleURL.pathExtension == "app" else { return nil }
-        return .current()
-    }
+    // Command-line tests do not have an application identity for notifications.
+    static let center: UNUserNotificationCenter? = Bundle.main.bundleURL.pathExtension == "app" ? .current() : nil
 
     /// macOS keeps the first answer, so every request asks for the same options.
     static let authorizationOptions: UNAuthorizationOptions = [.alert, .sound]
@@ -39,29 +37,39 @@ enum MeetingNotifications {
     static func post(_ request: UNNotificationRequest) async {
         guard let center else { return }
         let status = await center.notificationSettings().authorizationStatus
-        let isRecordingWarning = [audioWarningCategory, diskWarningCategory].contains(request.content.categoryIdentifier)
+        let warning = isRecordingWarning(request.content.categoryIdentifier)
         guard status == .authorized || status == .provisional,
-              !isRecordingWarning || !Task.isCancelled else { return }
+              !warning || !Task.isCancelled else { return }
         try? await center.add(request)
-        if isRecordingWarning && Task.isCancelled { remove(request.identifier) }
+        if warning && Task.isCancelled { remove(request.identifier) }
+    }
+
+    static func isRecordingWarning(_ category: String) -> Bool {
+        category == audioWarningCategory || category == diskWarningCategory
     }
 
     static func audioWarning(recordingID: UUID, message: String) -> UNNotificationRequest {
-        warning(recordingID.uuidString, title: "Check your recording", message: message, category: audioWarningCategory)
+        request(recordingID.uuidString, title: "Check your recording", message: message, category: audioWarningCategory)
     }
 
     static func diskWarningID(_ recordingID: UUID) -> String { recordingID.uuidString + "-disk" }
 
-    static func diskWarning(recordingID: UUID, message: String) -> UNNotificationRequest {
-        warning(diskWarningID(recordingID), title: "Low recording disk space", message: message, category: diskWarningCategory)
+    static func diskWarning(recordingID: UUID, message: String, stopped: Bool = false) -> UNNotificationRequest {
+        // The stop alert must survive cleanup and the foreground check for an active recording.
+        let identifier = diskWarningID(recordingID) + (stopped ? "-stopped" : "")
+        return request(identifier, title: "Low recording disk space", message: message,
+                       category: stopped ? diskStopCategory : diskWarningCategory)
     }
 
-    private static func warning(_ identifier: String, title: String, message: String, category: String) -> UNNotificationRequest {
+    static func request(_ identifier: String, title: String, message: String, category: String,
+                        info: [AnyHashable: Any] = [:], trigger: UNNotificationTrigger? = nil) -> UNNotificationRequest {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = message
         content.categoryIdentifier = category
-        return UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+        content.userInfo = info
+        if !isRecordingWarning(category), category != diskStopCategory { content.sound = .default }
+        return UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
     }
 
     static func remove(_ identifier: String) {

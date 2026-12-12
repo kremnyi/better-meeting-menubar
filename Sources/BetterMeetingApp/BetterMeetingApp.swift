@@ -193,7 +193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     func openNotification(_ request: UNNotificationRequest, action: String = UNNotificationDefaultActionIdentifier) {
-        if [MeetingNotifications.audioWarningCategory, MeetingNotifications.diskWarningCategory].contains(request.content.categoryIdentifier) {
+        if MeetingNotifications.isRecordingWarning(request.content.categoryIdentifier) {
             guard action == UNNotificationDefaultActionIdentifier, model?.state == .recording,
                   let id = model?.recording.id else { return }
             let identifier = request.content.categoryIdentifier == MeetingNotifications.diskWarningCategory
