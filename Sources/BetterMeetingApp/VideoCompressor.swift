@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreMedia
 import Foundation
+import os
 
 /// Re-encodes a saved screen recording with Apple's hardware HEVC encoder, then replaces the file only when the
 /// copy passes every check. ScreenCaptureKit writes the original with no bitrate control (1.3 to 1.8 Mbps), so this
@@ -75,9 +76,10 @@ enum VideoCompressor {
         let folder = recording.deletingLastPathComponent()
         removeTemporaries(in: folder)
         let asset = AVURLAsset(url: recording)
-        guard try await !asset.loadTracks(withMediaType: .video).isEmpty else { return .skipped(.noVideo) }
+        guard let video = try await asset.loadTracks(withMediaType: .video).first else { return .skipped(.noVideo) }
         if await isCompressed(asset) { return .skipped(.alreadyCompressed) }
-        if try await hasLowBitRate(asset, settings: settings) { return .skipped(.lowBitRate) }
+        let rate = Double(try await video.load(.estimatedDataRate))
+        if rate > 0 && rate <= Double(settings.videoBitRate) * settings.skipsBelowRatio { return .skipped(.lowBitRate) }
 
         let before = try fileSize(recording)
         if let free = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
@@ -112,12 +114,6 @@ enum VideoCompressor {
 
     private static func fileSize(_ url: URL) throws -> Int64 {
         Int64(try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64 ?? 0)
-    }
-
-    private static func hasLowBitRate(_ asset: AVURLAsset, settings: Settings) async throws -> Bool {
-        guard let video = try await asset.loadTracks(withMediaType: .video).first else { return false }
-        let rate = Double(try await video.load(.estimatedDataRate))
-        return rate > 0 && rate <= Double(settings.videoBitRate) * settings.skipsBelowRatio
     }
 
     // MARK: Tag
@@ -295,10 +291,7 @@ enum VideoCompressor {
         reader.add(videoOutput)
         writer.add(videoInput)
 
-        // One serial queue for every pump: AVFoundation crashed when a failing video append met an audio append
-        // on another thread.
-        let queue = DispatchQueue(label: "VideoCompressor.pump", qos: .utility)
-        var pumps = [Pump(output: videoOutput, input: videoInput, queue: queue)]
+        var pumps = [MediaPump(output: videoOutput, input: videoInput)]
         for track in audioTracks {
             guard let description = try await track.load(.formatDescriptions).first,
                   let format = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee else {
@@ -316,87 +309,79 @@ enum VideoCompressor {
             guard reader.canAdd(output), writer.canAdd(input) else { throw Failure.cannotEncode("audio setup") }
             reader.add(output)
             writer.add(input)
-            pumps.append(Pump(output: output, input: input, queue: queue))
+            pumps.append(MediaPump(output: output, input: input))
         }
 
-        guard reader.startReading() else { throw Failure.cannotEncode(reader.error?.localizedDescription ?? "reader") }
-        guard writer.startWriting() else { throw Failure.cannotEncode(writer.error?.localizedDescription ?? "writer") }
-        writer.startSession(atSourceTime: .zero)
-
-        // AVFoundation forbids cancelling a reader or writer while another thread copies from or appends to it.
-        // A cancel therefore only stops the pumps; the reader and the writer are cancelled once they are quiet.
-        await withTaskCancellationHandler {
-            await withTaskGroup(of: Void.self) { group in
-                for pump in pumps { group.addTask { await pump.run() } }
-            }
-        } onCancel: {
-            pumps.forEach { $0.finish() }
-        }
-        if Task.isCancelled {
-            pumps.forEach { $0.drain() }
-            reader.cancelReading()
-            writer.cancelWriting()
+        do {
+            return try await MediaPump.run(pumps, reader: reader, writer: writer, start: .zero)
+        } catch is CancellationError {
             throw CancellationError()
+        } catch {
+            throw Failure.cannotEncode(error.localizedDescription)
         }
-        if reader.status == .failed { throw Failure.cannotEncode(reader.error?.localizedDescription ?? "reader") }
-        if writer.status == .failed { throw Failure.cannotEncode(writer.error?.localizedDescription ?? "writer") }
-        await writer.finishWriting()
-        guard writer.status == .completed else { throw Failure.cannotEncode(writer.error?.localizedDescription ?? "writer") }
-        return pumps[0].samples
+    }
+}
+
+/// A reader output and its matching writer input. Only the serial queue touches the track while it runs.
+final class MediaPump: @unchecked Sendable {
+    private let output: AVAssetReaderOutput
+    private let input: AVAssetWriterInput
+    private var finished = false
+    private var samples = 0
+
+    init(output: AVAssetReaderOutput, input: AVAssetWriterInput) {
+        self.output = output
+        self.input = input
     }
 
-    /// Moves the samples of one track from the reader to the writer on its own queue.
-    private final class Pump: @unchecked Sendable {
-        let output: AVAssetReaderOutput
-        let input: AVAssetWriterInput
-        private let queue: DispatchQueue
-        private let lock = NSLock()
-        private var continuation: CheckedContinuation<Void, Never>?
-        private var finished = false
-        private var count = 0
-        /// Valid after `run` returns.
-        var samples: Int { lock.withLock { count } }
-
-        init(output: AVAssetReaderOutput, input: AVAssetWriterInput, queue: DispatchQueue) {
-            self.output = output
-            self.input = input
-            self.queue = queue
+    /// Returns the first track's sample count. AVFoundation can crash if two appends fail concurrently.
+    static func run(_ tracks: [MediaPump], reader: AVAssetReader, writer: AVAssetWriter, start: CMTime) async throws -> Int {
+        try Task.checkCancellation()
+        defer {
+            if reader.status == .reading { reader.cancelReading() }
+            if writer.status == .writing { writer.cancelWriting() }
         }
-
-        /// Returns when a block that is running on the pump's queue has ended.
-        func drain() { queue.sync {} }
-
-        /// Ends `run` once, from the queue or from a cancel.
-        func finish() {
-            let waiting = lock.withLock {
-                finished = true
-                defer { continuation = nil }
-                return continuation
-            }
-            waiting?.resume()
+        guard !tracks.isEmpty, reader.startReading(), writer.startWriting() else {
+            throw reader.error ?? writer.error ?? AVError(.unknown)
         }
-
-        private var isFinished: Bool { lock.withLock { finished } }
-
-        func run() async {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                let done = lock.withLock {
-                    if !finished { self.continuation = continuation }
-                    return finished
-                }
-                if done { return continuation.resume() }
-                input.requestMediaDataWhenReady(on: queue) { [self] in
-                    while !isFinished, input.isReadyForMoreMediaData {
-                        guard let sample = output.copyNextSampleBuffer() else {
-                            if !isFinished { input.markAsFinished() }
-                            return finish()
-                        }
-                        // A false append means the writer failed or was cancelled; its status carries the error.
-                        guard !isFinished, input.append(sample) else { return finish() }
-                        lock.withLock { count += 1 }
+        writer.startSession(atSourceTime: start)
+        let queue = DispatchQueue(label: "Better Meeting media transfer", qos: .utility)
+        let stopped = OSAllocatedUnfairLock(initialState: false)
+        let (results, done) = AsyncStream<Bool>.makeStream()
+        for track in tracks {
+            track.input.requestMediaDataWhenReady(on: queue) { [weak track] in
+                guard let track else { return }
+                while !track.finished, !stopped.withLock({ $0 }), track.input.isReadyForMoreMediaData {
+                    guard let sample = track.output.copyNextSampleBuffer() else {
+                        track.finished = true
+                        track.input.markAsFinished()
+                        done.yield(true)
+                        return
                     }
+                    guard track.input.append(sample) else {
+                        track.finished = true
+                        done.yield(false)
+                        return
+                    }
+                    track.samples += 1
                 }
             }
         }
+        var remaining = tracks.count
+        for await success in results {
+            guard success else { break }
+            remaining -= 1
+            if remaining == 0 { break }
+        }
+        // AsyncStream ends on cancellation. Drain the active callback before cancelling either AV object.
+        stopped.withLock { $0 = true }
+        let samples = queue.sync { tracks[0].samples }
+        try Task.checkCancellation()
+        guard remaining == 0, reader.status != .failed, writer.status == .writing else {
+            throw reader.error ?? writer.error ?? AVError(.unknown)
+        }
+        await writer.finishWriting()
+        guard writer.status == .completed else { throw writer.error ?? AVError(.unknown) }
+        return samples
     }
 }
