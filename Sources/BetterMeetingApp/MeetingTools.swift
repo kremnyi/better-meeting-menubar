@@ -438,30 +438,7 @@ struct MeetingTools {
         let input = AVAssetWriterInput(mediaType: .audio, outputSettings: clipSettings)
         input.expectsMediaDataInRealTime = false
         writer.add(input)
-        guard reader.startReading(), writer.startWriting() else {
-            throw reader.error ?? writer.error ?? ToolError("The audio clip cannot be made from this recording.")
-        }
-        writer.startSession(atSourceTime: range.start)
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            var done = false
-            input.requestMediaDataWhenReady(on: DispatchQueue(label: "Better Meeting MCP clip")) {
-                while !done, input.isReadyForMoreMediaData {
-                    if let buffer = samples.copyNextSampleBuffer(), input.append(buffer) { continue }
-                    done = true
-                    input.markAsFinished()
-                    if reader.status == .reading { reader.cancelReading() }
-                    if let error = reader.status == .failed ? reader.error : writer.status == .failed ? writer.error : nil {
-                        continuation.resume(throwing: error)
-                    } else {
-                        continuation.resume()
-                    }
-                }
-            }
-        }
-        await writer.finishWriting()
-        guard writer.status == .completed else {
-            throw writer.error ?? ToolError("The audio clip cannot be made from this recording.")
-        }
+        _ = try await MediaPump.run([MediaPump(output: samples, input: input)], reader: reader, writer: writer, start: range.start)
         return end
     }
 
