@@ -389,6 +389,15 @@ enum MeetingArtifacts {
         return (try? FileManager.default.removeItem(at: folder)) != nil
     }
 
+    /// Jobs must stop on a failed restore. Keep the read under the same lock as recovery.
+    static func existingTranscript(in folder: URL) throws -> MeetingHistoryItem? {
+        try transcriptLock.withLock {
+            try recoverTranscript(in: folder)
+            guard let item = savedMeeting(in: folder), !item.needsTranscription else { return nil }
+            return item
+        }
+    }
+
     static func meeting(in folder: URL, measuringSize: Bool = true) -> MeetingHistoryItem? {
         transcriptLock.lock()
         defer { transcriptLock.unlock() }
@@ -467,7 +476,7 @@ enum MeetingArtifacts {
         return collapsed.isEmpty ? "Meeting" : collapsed
     }
 
-    private static func resolvedTitle(_ title: String, recordedAt: Date) -> String {
+    static func resolvedTitle(_ title: String, recordedAt: Date) -> String {
         title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? folderDateFormatter.string(from: recordedAt) : normalizedTitle(title)
     }

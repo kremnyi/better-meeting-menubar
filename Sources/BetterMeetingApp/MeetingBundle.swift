@@ -146,27 +146,32 @@ enum MeetingBundle {
     }
 
     static func timeline(segments: [TranscriptSegment], screens: [ScreenEvent]) -> String {
-        var entries: [(time: Double, text: String)] = []
+        var timeline = ["# Meeting timeline", "", "Screen entries contain newly recognized text. Gaps are inferred from transcript timestamps.", ""]
+            .joined(separator: "\n\n")
+        var pending = screens.sorted { $0.time < $1.time }[...]
+        // Emit screens as we reach them. Speech and gaps precede screens on a tie.
+        func appendScreens(before time: Double? = nil) {
+            while let screen = pending.first, time.map({ screen.time < $0 }) ?? true {
+                pending.removeFirst()
+                let link = screen.screenshot.map { " [Screenshot](\($0))" } ?? ""
+                let lines = screen.added.map { "> " + $0 }.joined(separator: "\n")
+                timeline += "\n\n[\(Timecode.string(screen.time))] Screen:\(link)\n"
+                timeline += lines.isEmpty ? "> No new text recognized." : lines
+            }
+        }
         var previousEnd: Double?
         for segment in segments.sorted(by: { $0.start < $1.start }) {
             if let previousEnd, segment.start - previousEnd >= 8 {
-                entries.append((previousEnd, "Gap between speech segments: \(Int(segment.start - previousEnd)) seconds."))
+                appendScreens(before: previousEnd)
+                timeline += "\n\n[\(Timecode.string(previousEnd))] Gap between speech segments: \(Int(segment.start - previousEnd)) seconds."
             }
+            appendScreens(before: segment.start)
             let language = segment.language.map { " [\($0)]" } ?? ""
             let speaker = segment.speakerLabel.map { " (\($0))" } ?? ""
-            entries.append((segment.start, "Speech\(language)\(speaker): \(segment.text)"))
+            timeline += "\n\n[\(Timecode.string(segment.start))] Speech\(language)\(speaker): \(segment.text)"
             previousEnd = max(previousEnd ?? 0, segment.end)
         }
-        for screen in screens {
-            let link = screen.screenshot.map { " [Screenshot](\($0))" } ?? ""
-            let lines = screen.added.map { "> " + $0 }.joined(separator: "\n")
-            entries.append((screen.time, "Screen:\(link)\n" + (lines.isEmpty ? "> No new text recognized." : lines)))
-        }
-        // Speech and its gaps are already chronological. Stable sorting keeps speech first on ties.
-        if !screens.isEmpty { entries.sort { $0.time < $1.time } }
-        var timeline = ["# Meeting timeline", "", "Screen entries contain newly recognized text. Gaps are inferred from transcript timestamps.", ""]
-            .joined(separator: "\n\n")
-        for entry in entries { timeline += "\n\n[\(Timecode.string(entry.time))] \(entry.text)" }
+        appendScreens()
         return timeline + "\n"
     }
 }

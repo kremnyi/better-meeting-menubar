@@ -180,20 +180,22 @@ final class ProcessingQueue: ObservableObject {
         if ending.keepsAppOpen { model.completeTermination(false) }
     }
 
-    private func runExport(_ meeting: MeetingHistoryItem) async -> Bool {
-        var succeeded = false
+    @discardableResult
+    private func runExport(_ meeting: MeetingHistoryItem, afterTranscription: Bool = false) async -> Bool {
+        defer { if !afterTranscription { model.showJobResult(in: meeting.folderURL) } }
         do {
             let destination = try await createBundle(for: meeting)
             model.completionMessage = "Export bundle saved in the meeting folder."
-            NSWorkspace.shared.open(destination)
-            succeeded = true
+            if !afterTranscription { NSWorkspace.shared.open(destination) }
+            return true
         } catch {
-            model.completionMessage = Task.isCancelled
-                ? "Export cancelled. Existing meeting files and bundle are kept."
-                : "Export failed: \(error.localizedDescription)"
+            let cancelled = afterTranscription
+                ? "Export cancelled; any previous bundle is kept."
+                : "Export cancelled. Existing meeting files and bundle are kept."
+            let reason = Task.isCancelled ? cancelled : "Export failed: \(error.localizedDescription)"
+            model.completionMessage = afterTranscription ? "Transcript saved. " + reason : reason
+            return false
         }
-        model.showJobResult(in: meeting.folderURL)
-        return succeeded
     }
 
     private func createBundle(for meeting: MeetingHistoryItem) async throws -> URL {
@@ -234,10 +236,7 @@ final class ProcessingQueue: ObservableObject {
             markedFolder = folder.standardizedFileURL
             // Runs before the catch below, so its history refresh finds the marker gone.
             defer { endAttempt(succeeded: false) }
-            try MeetingArtifacts.recoverTranscript(in: folder)
-            if let saved = MeetingArtifacts.meeting(in: folder, measuringSize: false), !saved.needsTranscription {
-                replacing = saved
-            }
+            replacing = try MeetingArtifacts.existingTranscript(in: folder) ?? replacing
             await MeetingNotifications.requestPermission()
             var title = run.title
             let recordedAt = run.recordedAt
@@ -337,26 +336,16 @@ final class ProcessingQueue: ObservableObject {
 
             endAttempt(succeeded: true)
             model.transcriptSaved(in: folder)
-            let meeting = MeetingArtifacts.meeting(in: folder, measuringSize: false)
-            if !inBatch {
-                model.completionMessage = "Transcript saved."
-            }
-            if model.exportAfterRecording, let meeting {
-                do {
-                    _ = try await createBundle(for: meeting)
-                    model.completionMessage = "Export bundle saved in the meeting folder."
-                } catch {
-                    model.completionMessage = Task.isCancelled
-                        ? "Transcript saved. Export cancelled; any previous bundle is kept."
-                        : "Transcript saved. Export failed: \(error.localizedDescription)"
-                }
+            if !inBatch { model.completionMessage = "Transcript saved." }
+            if model.exportAfterRecording, let meeting = MeetingArtifacts.meeting(in: folder, measuringSize: false) {
+                await runExport(meeting, afterTranscription: true)
             }
             if let speakerWarning {
                 model.completionMessage = [speakerWarning, model.completionMessage].compactMap { $0 }.joined(separator: "\n")
             }
             if !inBatch { model.accessibilityAnnouncement("Transcript ready for \(title).") }
             await MeetingNotifications.post(
-                title: meeting?.title ?? folder.lastPathComponent,
+                title: MeetingArtifacts.resolvedTitle(replacing?.title ?? title, recordedAt: replacing?.recordedAt ?? recordedAt),
                 folder: folder, failed: false
             )
             return true
