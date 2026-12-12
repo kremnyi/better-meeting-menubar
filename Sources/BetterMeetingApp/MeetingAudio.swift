@@ -15,6 +15,13 @@ struct AudioStamp: Sendable {
     }
 }
 
+extension Task where Failure == Error {
+    /// Only for work owned by one job. Shared downloads must continue when a job is cancelled.
+    func cancellableValue() async throws -> Success {
+        try await withTaskCancellationHandler { try await value } onCancel: { cancel() }
+    }
+}
+
 private struct Waiting<T> {
     var cancelled = false
     var continuation: CheckedContinuation<T, Error>?
@@ -42,11 +49,7 @@ final class MeetingAudio: Sendable {
             task = started
             return started
         }
-        let samples = try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            task.cancel()
-        }
+        let samples = try await task.cancellableValue()
         try Task.checkCancellation()
         return samples
     }

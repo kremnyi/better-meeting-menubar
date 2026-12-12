@@ -23,6 +23,10 @@ struct StoredModelInfo: Identifiable, Sendable {
         case parakeet
         case speakerLabels
 
+        init(_ settings: SpeechSettings) {
+            self = settings.selectedEngine == .whisper ? .whisper(settings.model) : .parakeet
+        }
+
         func isUsed(by settings: SpeechSettings) -> Bool {
             switch self {
             case .whisper(let model): settings.selectedEngine == .whisper && settings.model == model
@@ -262,21 +266,22 @@ actor LocalTranscriber {
         )
     }
 
-    func downloadParakeet(progress: @escaping @Sendable (Double) -> Void) async throws {
-        try repairParakeetVocabulary()
-        _ = try await AsrModels.download(
-            to: Self.parakeetDirectory(in: downloadBase),
-            version: Self.parakeetVersion,
-            progressHandler: { update in
+    func download(_ kind: StoredModelInfo.Kind, progress: @escaping @Sendable (Double) -> Void) async throws {
+        switch kind {
+        case .whisper(let model):
+            try await download(model: model, progress: progress)
+        case .parakeet:
+            try repairParakeetVocabulary()
+            _ = try await AsrModels.download(
+                to: Self.parakeetDirectory(in: downloadBase), version: Self.parakeetVersion
+            ) { update in
                 guard case .downloading = update.phase, let fraction = update.fractionCompleted.unitClamped else { return }
                 progress(fraction)
             }
-        )
-    }
-
-    func downloadSpeakerModels() async throws {
-        guard !Self.hasSpeakerModels(in: Self.speakerKitDirectory(in: downloadBase)) else { return }
-        _ = try await SpeakerKit(PyannoteConfig(downloadBase: downloadBase.path, verbose: false))
+        case .speakerLabels:
+            guard !Self.hasSpeakerModels(in: Self.speakerKitDirectory(in: downloadBase)) else { return }
+            _ = try await SpeakerKit(PyannoteConfig(downloadBase: downloadBase.path, verbose: false))
+        }
     }
 
     private func prepareSpeakerKit() async throws -> SpeakerKit {

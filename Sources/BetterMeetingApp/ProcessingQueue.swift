@@ -208,11 +208,7 @@ final class ProcessingQueue: ObservableObject {
         let work = Task.detached(priority: .utility) {
             try await MeetingBundle.build(for: meeting, progress: report)
         }
-        return try await withTaskCancellationHandler {
-            try await work.value
-        } onCancel: {
-            work.cancel()
-        }
+        return try await work.cancellableValue()
     }
 
     private static func audioDuration(_ audioURL: URL) throws -> Double {
@@ -417,13 +413,6 @@ final class ProcessingQueue: ObservableObject {
             }
         }
         export = exporting
-        let exported: @Sendable () async throws -> Void = {
-            try await withTaskCancellationHandler {
-                try await exporting.value
-            } onCancel: {
-                exporting.cancel()
-            }
-        }
         let decoded = MeetingAudio(url: recordingURL)
         do {
             let duration = Double(try await decoded.load().count) / Double(WhisperKit.sampleRate)
@@ -432,38 +421,34 @@ final class ProcessingQueue: ObservableObject {
                 await MainActor.run { [weak self] in
                     if let self, !self.cancelling { self.statusText = "Saving audio.m4a…" }
                 }
-                try await exported()
+                try await exporting.cancellableValue()
             })
         } catch {
             try Task.checkCancellation()
             // The export reports a recording it cannot read; otherwise transcribe its m4a.
-            try await exported()
+            try await exporting.cancellableValue()
             return (MeetingAudio(url: audioURL), try Self.audioDuration(audioURL), nil)
         }
     }
 
     /// Waits for a model preparation or Options download this job needs.
     private func waitForModel(_ settings: SpeechSettings) async throws {
-        if let preparation = model.modelPreparationTask,
-           model.modelPreparationSettings.map({ $0.selectedEngine == settings.selectedEngine
-               && ($0.selectedEngine != .whisper || $0.model == settings.model) }) ?? true {
-            setPhase(.preparingModel, fraction: model.modelSetupFraction)
-            statusText = model.modelSetupStatus
-            // Poll, not await: the download is shared, so cancel must end only the wait.
-            while model.modelPreparationTask == preparation {
-                try await Task.sleep(for: .milliseconds(250))
-            }
-            try await preparation.value
+        // A job can stop waiting without cancelling a download shared with the menu.
+        if let preparation = model.modelPreparationTask, model.modelPreparationKind?.isUsed(by: settings) == true {
+            setPhase(.preparingModel, fraction: model.modelSetupFraction, status: model.modelSetupStatus)
+            for await _ in model.$modelPreparationTask.first(where: { $0 != preparation }).values { break }
             try Task.checkCancellation()
+            try await preparation.value
         }
-        // Poll, not await: an Options download would race this job into the same folder, and cancel must end only the wait.
-        if model.modelDownloadKind?.isUsed(by: settings) == true {
-            setPhase(.downloadingModel)
-            while model.modelDownloadKind?.isUsed(by: settings) == true {
-                setFraction(model.modelDownload?.fraction)
-                try await Task.sleep(for: .milliseconds(250))
+        if model.modelDownload?.kind.isUsed(by: settings) == true {
+            let progress = model.$modelDownload.sink { [weak self] download in
+                guard let self, !cancelling, let download else { return }
+                setPhase(.downloadingModel, fraction: download.fraction)
             }
+            defer { progress.cancel() }
+            for await _ in model.$modelDownload.first(where: { $0 == nil }).values { break }
         }
+        try Task.checkCancellation()
     }
 
     func updateTranscriptionProgress(_ progress: LocalTranscriptionProgress) {
@@ -471,18 +456,17 @@ final class ProcessingQueue: ObservableObject {
         if let step = progress.modelStep {
             setPhase(step.phase, fraction: step.fraction)
         } else if case .transcribing(let fraction, let language, let pass, let total) = progress {
-            setPhase(.transcribing, fraction: fraction)
             let name = TranscriptionLanguage(rawValue: language)?.label ?? language
-            statusText = "Transcribing \(name) · pass \(pass) of \(total)…"
+            setPhase(.transcribing, fraction: fraction, status: "Transcribing \(name) · pass \(pass) of \(total)…")
         } else if case .engineTranscribing(let fraction) = progress {
-            setPhase(.transcribing, fraction: fraction)
-            statusText = "Transcribing with Parakeet…"
+            setPhase(.transcribing, fraction: fraction, status: "Transcribing with Parakeet…")
         }
     }
 
-    private func setPhase(_ phase: ProcessingPhase, fraction: Double? = nil) {
-        self.phase = phase
-        statusText = phase.statusText
+    private func setPhase(_ phase: ProcessingPhase, fraction: Double? = nil, status: String? = nil) {
+        if self.phase != phase { self.phase = phase }
+        let text = status ?? phase.statusText
+        if statusText != text { statusText = text }
         setFraction(fraction)
     }
 
