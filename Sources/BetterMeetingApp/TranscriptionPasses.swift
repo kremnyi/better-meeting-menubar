@@ -183,9 +183,7 @@ enum TranscriptionPasses {
             for index in open {
                 let segment = segments[index]
                 if segment.start < cursor, segment.end - cursor >= 1 { reserve = preferred(reserve, segment) }
-                guard !seen.contains(segment.lang),
-                      segment.start >= cursor || uncovered(segment, taken: merged) >= (segment.end - segment.start) / 2
-                else { continue }
+                guard !seen.contains(segment.lang), segment.start >= cursor || addsSpeech(segment, after: merged) else { continue }
                 seen.insert(segment.lang)
                 best = preferred(best, segment)
             }
@@ -210,23 +208,20 @@ enum TranscriptionPasses {
         return second.score > first.score ? second : first
     }
 
-    // Seconds of the line that no taken line covers; taken lines are in order of end time.
-    private static func uncovered(_ segment: ScoredSegment, taken: [ScoredSegment]) -> Double {
-        var spans: [(Double, Double)] = []
+    // End times increase, so walking backward counts each overlap once, even when a later line starts earlier.
+    private static func addsSpeech(_ segment: ScoredSegment, after taken: [ScoredSegment]) -> Bool {
+        let half = (segment.end - segment.start) / 2
+        var covered = 0.0, reach = segment.end
         for line in taken.reversed() {
-            if line.end <= segment.start { break }
-            spans.append((max(line.start, segment.start), min(line.end, segment.end)))
+            let end = min(line.end, reach)
+            if end <= segment.start { break }
+            let start = max(line.start, segment.start)
+            guard start < end else { continue }
+            covered += end - start
+            if covered > half { return false }
+            reach = start
         }
-        var covered = 0.0, reach = segment.start
-        spans.sort(by: <)
-        for (from, to) in spans {
-            let from = max(from, reach)
-            if to > from {
-                covered += to - from
-                reach = to
-            }
-        }
-        return segment.end - segment.start - covered
+        return true
     }
 }
 

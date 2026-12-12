@@ -16,6 +16,7 @@ enum OwnVoice {
     static let minimumSeconds = 5.0
     /// The sidecar starts with its first microphone buffer and the MP4 with its first frame; they differ by well under this.
     static let maximumLagFrames = 150
+    private static let minimumOverlap = 250
 
     /// The microphone alone: the screen recording's sidecar, or the second track of an audio-only recording.
     /// A track holds its asset only weakly, so the asset is returned with it.
@@ -46,8 +47,8 @@ enum OwnVoice {
               let source = try await microphoneTrack(in: folder) else { return segments }
         let microphone = try await energies(of: source.track, in: source.asset)
         try Task.checkCancellation()
-        // A muted microphone contributes no speaker ratios. Leave a cached mix on disk.
-        guard microphone.contains(where: { $0 > 0 }) else { return segments }
+        // A short or muted track cannot identify a speaker. Leave a cached mix on disk.
+        guard microphone.count >= minimumOverlap, microphone.contains(where: { $0 > 0 }) else { return segments }
         return label(segments, microphone: microphone, mix: energies(of: try await mix()))
     }
 
@@ -76,6 +77,7 @@ enum OwnVoice {
             guard total > 0, heard > 0 else { continue }
             ratios[speaker, default: []].append((10 * log10(heard / total), segment.end - segment.start))
         }
+        guard ratios.count >= 2 else { return nil }
         let medians: [(speaker: Int, ratio: Float)] = ratios.compactMap { speaker, values in
             guard values.reduce(0, { $0 + $1.seconds }) >= minimumSeconds else { return nil }
             return (speaker, weightedMedian(values))
@@ -122,7 +124,7 @@ enum OwnVoice {
             DispatchQueue.concurrentPerform(iterations: lags) { index in
                 let shift = offset + index - maximumLagFrames
                 let first = max(0, -shift), end = min(a.count, b.count - shift)
-                guard end - first >= 250 else { return }
+                guard end - first >= minimumOverlap else { return }
                 scores[index] = correlation(a, b, shift: shift, range: first..<end)
             }
         }
@@ -168,7 +170,7 @@ enum OwnVoice {
     /// Mean square of each 20 ms frame.
     static func energies(of samples: [Float]) -> [Float] {
         let count = samples.count / frameSamples
-        let chunk = 512
+        let chunk = 256
         return samples.withUnsafeBufferPointer { samples in
             [Float](unsafeUninitializedCapacity: count) { energies, initialized in
                 // Frames are independent, so chunks of frames run on every core.
@@ -182,14 +184,13 @@ enum OwnVoice {
         }
     }
 
-    /// Frame energies of samples that arrive in pieces. Whole frames go to every core a block at a time (about five minutes,
-    /// 21 MB, by default); a partial frame waits for the next piece.
+    /// Process 5 MB at a time in parallel. A partial frame waits for the next piece.
     struct FrameEnergies {
         private let block: Int
         private var pending: [Float] = []
         private var energies: [Float] = []
 
-        init(blockFrames: Int = 16_384) {
+        init(blockFrames: Int = 4_096) {
             block = frameSamples * blockFrames
             pending.reserveCapacity(block + 8_192)
         }

@@ -30,9 +30,9 @@ enum SpeakerLabels {
         // A pending export has no cache yet; its turns are keyed on the m4a once it is written.
         let stamp = try audioReady == nil ? AudioStamp(of: audioURL) : nil
         let cacheURL = audioURL.deletingLastPathComponent().appendingPathComponent("speaker_turns.json")
-        let cache = (try? Data(contentsOf: cacheURL)).flatMap { try? JSONDecoder().decode(Cache.self, from: $0) }
         let turns: [Turn]
-        if let cache, let stamp, cache.backend == backend, cache.audioSize == stamp.size,
+        if let stamp, let data = try? Data(contentsOf: cacheURL), let cache = try? JSONDecoder().decode(Cache.self, from: data),
+           cache.backend == backend, cache.audioSize == stamp.size,
            cache.audioModified == stamp.modified, cache.turns.allSatisfy(\.isValid) {
             turns = cache.turns
         } else {
@@ -71,7 +71,7 @@ enum SpeakerLabels {
     // shortcut: one label per transcript segment; use word timings if mid-segment speaker changes need splitting.
     static func assign(_ turns: [Turn], to segments: [TranscriptSegment]) -> [TranscriptSegment] {
         // Sweep by start time, so one long turn never makes us revisit all the shorter turns that ended under it.
-        var pending = turns.filter(\.isValid).sorted { $0.start < $1.start }[...]
+        var pending = turns.lazy.filter(\.isValid).sorted { $0.start < $1.start }[...]
         var active: [Turn] = []
         var overlap: [Int: Double] = [:]
         var labeled = segments

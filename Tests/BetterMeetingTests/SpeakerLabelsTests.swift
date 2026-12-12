@@ -97,9 +97,10 @@ final class SpeakerLabelsTests: XCTestCase {
                 return mix.indices.contains(source) ? mix[source] * (0.2 + 0.1 * random()) : (run % 3 == 0 ? 0 : random() * 1e-6)
             }
             let lag = OwnVoice.lag(of: microphone, in: mix, frames: window)
-            XCTAssertEqual(lag, SequentialOwnVoice.lag(of: microphone, in: mix, frames: window), "Run \(run)")
+            let reference = SequentialOwnVoice.scores(of: microphone, in: mix, frames: window)
+            XCTAssertEqual(lag, SequentialOwnVoice.lag(reference), "Run \(run)")
             XCTAssertEqual(OwnVoice.lagScores(of: microphone, in: mix, frames: window)?.map(\.bitPattern),
-                           SequentialOwnVoice.scores(of: microphone, in: mix, frames: window)?.map { ($0 ?? .nan).bitPattern }, "Run \(run)")
+                           reference?.map { ($0 ?? .nan).bitPattern }, "Run \(run)")
             if lag != nil { found += 1 }
             let samples = (0..<(Int(random() * 5_000) + run)).map { _ in random() * 2 - 1 }
             XCTAssertEqual(OwnVoice.energies(of: samples).map(\.bitPattern), SequentialOwnVoice.energies(of: samples).map(\.bitPattern))
@@ -218,9 +219,9 @@ final class SpeakerLabelsTests: XCTestCase {
 
 /// The single-threaded lag search and frame energies that OwnVoice replaced, kept to check that the results did not change.
 private enum SequentialOwnVoice {
-    static func lag(of microphone: [Float], in mix: [Float], frames: Int) -> Int? {
+    static func lag(_ scores: [Float?]?) -> Int? {
         var best: (lag: Int, score: Float)?
-        guard let scores = scores(of: microphone, in: mix, frames: frames) else { return nil }
+        guard let scores else { return nil }
         for (index, score) in scores.enumerated() {
             guard let score else { continue }
             if score > best?.score ?? -.infinity { best = (index - OwnVoice.maximumLagFrames, score) }
