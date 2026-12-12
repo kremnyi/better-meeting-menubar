@@ -193,6 +193,14 @@ final class MCPServerTests: XCTestCase {
         let edited = "[00:00:10] A\n" + String(repeating: "note ", count: 40) + "\n[00:00:20] Next"
         let page = MeetingTools.markdown(edited, from: 10, to: .infinity, limit: 80, turns: true)
         XCTAssertTrue(page.hasSuffix("with from \"00:00:20\" to read more.]"), page)
+
+        let fractional = "[00:00:10.1] One\n[00:00:10.5] Two"
+        let cutAtFraction = MeetingTools.markdown(fractional, from: 10, to: .infinity, limit: 22)
+        XCTAssertTrue(cutAtFraction.hasSuffix("with from \"10.5\" to read more.]"), cutAtFraction)
+        XCTAssertEqual(MeetingTools.markdown(fractional, from: 10.5, to: .infinity, limit: 22), "[00:00:10.5] Two")
+        let rows = [10.1, 10.504].map { TranscriptSegment(start: $0, end: $0 + 0.1, text: "OK", language: nil) }
+        let chunk = MeetingTools.segments(rows, id: "call", from: 10, to: .infinity, limit: 90)
+        XCTAssertEqual(chunk["next_from"]?.number, 10.504)
     }
 
     /// One line per segment repeats the timecode and speaker every few words; turns must join only a speaker's own
@@ -288,7 +296,8 @@ final class MCPServerTests: XCTestCase {
         XCTAssertEqual(try MeetingTools.seconds("75.5", name: "from"), 75.5)
         XCTAssertEqual(try MeetingTools.seconds("01:15", name: "from"), 75)
         XCTAssertEqual(try MeetingTools.seconds("01:02:03", name: "from"), 3723)
-        for bad: JSON in ["-5", "1:2:3:4", "soon", -1, true] {
+        XCTAssertEqual(MeetingTools.timecode(atStartOf: "[ 01:15.5 ] Edited"), 75.5)
+        for bad: JSON in ["", "-5", "1:2:3:4", "1e308:00", "soon", -1, true] {
             XCTAssertThrowsError(try MeetingTools.seconds(bad, name: "from"), "\(bad)")
         }
     }

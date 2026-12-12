@@ -84,9 +84,13 @@ final class MeetingLibrary: Sendable {
 
     /// Meetings best match first. `query` also finds the best passages inside a transcript.
     func ranked(_ meetings: [MeetingHistoryItem], query text: String) -> (meetings: [MeetingHistoryItem], query: MeetingSearch.Query?) {
-        guard let snapshot = searchSnapshot(for: meetings),
-              let found = MeetingSearch.rank(text, indexes: meetings.map { snapshot.entries[$0.folderURL]!.index },
-                                             vocabulary: snapshot.vocabulary) else { return ([], nil) }
+        guard !meetings.isEmpty, !Task.isCancelled else { return ([], nil) }
+        var words: [String] = []
+        MeetingSearch.forEachToken(in: text) { words.append(String(decoding: $0, as: UTF8.self)) }
+        guard !words.isEmpty, let snapshot = searchSnapshot(for: meetings) else { return ([], nil) }
+        let indexes = meetings.map { snapshot.entries[$0.folderURL]!.index }
+        guard let found = MeetingSearch.rank(text, words: words, indexes: indexes, vocabulary: snapshot.vocabulary)
+        else { return ([], nil) }
         return (found.order.map { meetings[$0] }, found.query)
     }
 
@@ -287,13 +291,10 @@ enum MeetingSearch {
     private static let rareMatches = 3
     private static let maxPrefixStems = 40
 
-    /// Returns the matching indexes, best first, or nil when the query has no words or the task was cancelled.
+    /// Returns matching indexes, best first. Stop as soon as the intersection is empty.
     /// A meeting must match every word, as the old substring search did. A phrase in quotes is required, not only preferred.
-    static func rank(_ text: String, indexes: [Index], vocabulary: [String])
+    fileprivate static func rank(_ text: String, words: [String], indexes: [Index], vocabulary: [String])
         -> (order: [Int], query: Query)? {
-        var words: [String] = []
-        forEachToken(in: text) { words.append(String(decoding: $0, as: UTF8.self)) }
-        guard !words.isEmpty, !indexes.isEmpty else { return nil }
         let stemmed = words.map(stem)
         var variants = stemmed.map { [$0: Float(1)] }
         // The last word may still be typing.
@@ -305,7 +306,7 @@ enum MeetingSearch {
         }
         let average = indexes.reduce(0) { $0 + $1.length } / Float(indexes.count)
         var scores = [Float](repeating: 0, count: indexes.count)
-        var matched = [Int](repeating: 0, count: indexes.count)
+        var order = Array(indexes.indices)
         for position in words.indices {
             guard !Task.isCancelled else { return nil }
             var frequencies = counts(variants[position])
@@ -318,14 +319,15 @@ enum MeetingSearch {
                     containing = Float(frequencies.count { $0 > 0 })
                 }
             }
+            order.removeAll { frequencies[$0] == 0 }
+            guard !order.isEmpty else { return nil }
             let idf = log(1 + (Float(indexes.count) - containing + 0.5) / (containing + 0.5))
-            for (index, tf) in frequencies.enumerated() where tf > 0 {
+            for index in order {
+                let tf = frequencies[index]
                 let k1: Float = 1.2, b: Float = 0.75
                 scores[index] += idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * indexes[index].length / average))
-                matched[index] += 1
             }
         }
-        var order = indexes.indices.filter { matched[$0] == words.count }
         // Equal scores keep the caller's order, which is newest first.
         order.sort { scores[$0] != scores[$1] ? scores[$0] > scores[$1] : $0 < $1 }
 
@@ -345,7 +347,7 @@ enum MeetingSearch {
     /// Lowercase words without accents; letters and digits only. An apostrophe joins a word, as in "п'ять".
     /// Works on UTF-8 bytes, about six times faster than walking Unicode scalars over a whole transcript.
     /// Any non-ASCII letter counts as a word byte; only the Latin-1 and general punctuation blocks ("«", "—", "…") split.
-    private static func forEachToken(in text: String, _ emit: (Data) -> Void, newline: () -> Void = {}) {
+    fileprivate static func forEachToken(in text: String, _ emit: (Data) -> Void, newline: () -> Void = {}) {
         // Foundation returns an NSString. Convert it in bulk instead of copying one Unicode scalar at a time.
         let folded = text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil) as NSString
         guard let data = folded.data(using: String.Encoding.utf8.rawValue) else { return }
@@ -420,19 +422,19 @@ enum MeetingSearch {
 
     /// Stems one letter away: one letter changed, missing, or extra.
     private static func typoMatches(of stem: String, in vocabulary: [String]) -> [String] {
-        let letters = Array(stem.unicodeScalars)
+        let letters = stem.unicodeScalars
         let size = stem.utf8.count
         return vocabulary.filter { candidate in
-            // The byte length is a cheap check before the letter-by-letter one.
             guard abs(candidate.utf8.count - size) <= 2 else { return false }
-            let other = Array(candidate.unicodeScalars)
-            guard abs(other.count - letters.count) <= 1, other != letters else { return false }
-            let shortest = min(letters.count, other.count)
-            var front = 0
-            while front < shortest, letters[front] == other[front] { front += 1 }
-            var back = 0
-            while back < shortest - front, letters[letters.count - 1 - back] == other[other.count - 1 - back] { back += 1 }
-            return front + back >= max(letters.count, other.count) - 1
+            // After the first difference, one deletion on either side or a substitution must suffice.
+            var a = letters[...], b = candidate.unicodeScalars[...]
+            while let first = a.first, first == b.first {
+                a.removeFirst()
+                b.removeFirst()
+            }
+            if a.isEmpty || b.isEmpty { return a.count + b.count == 1 }
+            return a.dropFirst().elementsEqual(b) || a.elementsEqual(b.dropFirst())
+                || a.dropFirst().elementsEqual(b.dropFirst())
         }
     }
 
