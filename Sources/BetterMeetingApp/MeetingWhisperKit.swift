@@ -60,7 +60,7 @@ extension WhisperKit {
     }
 
     /// Whisper names a language even for silence, so mostly silent windows are skipped unless all are.
-    func languageProbabilities(in samples: [Float], limit: Int = 12) async throws -> [[String: Float]] {
+    func languageProbabilities(in samples: [Float], candidates: [String], limit: Int = 12) async throws -> [[String: Float]] {
         let length = Constants.defaultWindowSamples
         let count = Self.languageWindowCount(samples: samples.count, limit: limit)
         let windows = (0..<count).lazy.map { index in
@@ -68,22 +68,25 @@ extension WhisperKit {
             return Array(samples[start..<min(start + length, samples.count)])
         }
         let detector = voiceActivityDetector ?? EnergyVAD()
+        var remaining = Set(candidates)
         var probabilities: [[String: Float]] = []
-        func detect(_ window: [Float]) async throws {
-            // WhisperKit 1.1.1 still spells the array variant this way and reports only the likeliest language's log probability.
-            probabilities.append(try await detectLangauge(audioArray: window).langProbs.mapValues { exp($0) })
-        }
         // Keep only one 30-second window in memory. Use every window if none contains at least 10% speech.
-        for window in windows {
-            try Task.checkCancellation()
-            let activity = detector.voiceActivity(in: window)
-            if activity.count(where: { $0 }) * 10 >= activity.count { try await detect(window) }
-        }
-        if probabilities.isEmpty {
+        for includeSilence in [false, true] {
             for window in windows {
                 try Task.checkCancellation()
-                try await detect(window)
+                if !includeSilence {
+                    let activity = detector.voiceActivity(in: window)
+                    guard activity.count(where: { $0 }) * 10 >= activity.count else { continue }
+                }
+                // Once every candidate has qualified, no later window can change the chosen passes.
+                let scores = try await detectLangauge(audioArray: window).langProbs.mapValues { exp($0) }
+                probabilities.append(scores)
+                for (language, score) in scores where score >= TranscriptionPasses.detectionThreshold {
+                    remaining.remove(language)
+                }
+                if remaining.isEmpty { return probabilities }
             }
+            if !probabilities.isEmpty { break }
         }
         return probabilities
     }

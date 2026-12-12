@@ -160,13 +160,14 @@ enum TranscriptionPasses {
         noSpeechThreshold: Float = SpeechSettings().noSpeechThreshold,
         logProbThreshold: Float = SpeechSettings().logProbThreshold
     ) -> [ScoredSegment] {
-        let segments = withoutSilence(passes, noSpeechThreshold: noSpeechThreshold, logProbThreshold: logProbThreshold)
-            .sorted { $0.start < $1.start }
+        var segments = withoutSilence(passes, noSpeechThreshold: noSpeechThreshold, logProbThreshold: logProbThreshold)
+        segments.sort { $0.start < $1.start }
         guard var cursor = segments.first?.start else { return [] }
         var merged: [ScoredSegment] = []
         // The cursor only moves forward, so the reachable segments form a growing prefix.
         var reached = 0
         var open: [Int] = []
+        var seen = Set<String>()
         var following = 0
         while true {
             while reached < segments.count, segments[reached].start <= cursor + 2 {
@@ -178,7 +179,7 @@ enum TranscriptionPasses {
             open.removeAll { !(segments[$0].end > cursor + 0.2 || (segments[$0].start >= cursor && segments[$0].end > cursor)) }
             var best: ScoredSegment?, reserve: ScoredSegment?
             // Only a language's next line competes; its later lines would otherwise win and skip the next one.
-            var seen = Set<String>()
+            seen.removeAll(keepingCapacity: true)
             for index in open {
                 let segment = segments[index]
                 if segment.start < cursor, segment.end - cursor >= 1 { reserve = preferred(reserve, segment) }

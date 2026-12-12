@@ -5,7 +5,7 @@ import NaturalLanguage
 enum ParakeetLanguage {
     private static let languages = SpeechSettings.parakeetLanguages.map(NLLanguage.init(rawValue:))
 
-    static func tag(_ text: String) -> String? {
+    static func tag(_ text: String, recognizer: NLLanguageRecognizer = NLLanguageRecognizer()) -> String? {
         let words = text.lowercased().split { !$0.isLetter && $0 != "'" && $0 != "’" }
         if text.unicodeScalars.contains(where: { (0x0400...0x04FF).contains($0.value) }) {
             let ukrainian = score(words, markers: "іїєґ", vocabulary: ukrainianWords)
@@ -16,18 +16,17 @@ enum ParakeetLanguage {
         }
         guard words.contains(where: { englishWords.contains(String($0)) }) else { return nil }
         // "was", "will", "to", "on" and "is" are also German, Polish, French or Dutch words.
-        let recognizer = NLLanguageRecognizer()
+        recognizer.reset()
         recognizer.languageConstraints = languages
         recognizer.processString(text)
         return recognizer.dominantLanguage == .english ? "en" : nil
     }
 
     static func tagging(_ segments: [TranscriptSegment]) -> [TranscriptSegment] {
-        segments.map { segment in
-            TranscriptSegment(
-                start: segment.start, end: segment.end, text: segment.text,
-                language: tag(segment.text)
-            )
+        let recognizer = NLLanguageRecognizer()
+        return segments.map { segment in
+            TranscriptSegment(start: segment.start, end: segment.end, text: segment.text,
+                              language: tag(segment.text, recognizer: recognizer))
         }
     }
 

@@ -42,10 +42,12 @@ enum OwnVoice {
         for segment in segments where segment.end > segment.start {
             if let speaker = segment.speaker { seconds[speaker, default: 0] += segment.end - segment.start }
         }
-        guard seconds.values.filter({ $0 >= minimumSeconds }).count >= 2,
+        guard seconds.values.count(where: { $0 >= minimumSeconds }) >= 2,
               let source = try await microphoneTrack(in: folder) else { return segments }
         let microphone = try await energies(of: source.track, in: source.asset)
         try Task.checkCancellation()
+        // A muted microphone contributes no speaker ratios. Leave a cached mix on disk.
+        guard microphone.contains(where: { $0 > 0 }) else { return segments }
         return label(segments, microphone: microphone, mix: energies(of: try await mix()))
     }
 
@@ -97,14 +99,11 @@ enum OwnVoice {
     /// the mix, so their loudness rises and falls together; nil when it never does, as with a muted microphone.
     /// It compares the `frames` where the microphone is loudest, so a call where the user speaks only late still aligns.
     static func lag(of microphone: [Float], in mix: [Float], frames: Int = 30_000) -> Int? {
-        guard let scores = lagScores(of: microphone, in: mix, frames: frames) else { return nil }
-        // In lag order with a strict comparison, so a tie keeps the smallest lag.
-        var best: (lag: Int, score: Float)?
-        for (index, score) in scores.enumerated() where !score.isNaN && score > best?.score ?? -.infinity {
-            best = (index - maximumLagFrames, score)
-        }
-        guard let best, best.score >= 0.3 else { return nil }
-        return best.lag
+        // max keeps the first equal score, so ties favor the smallest lag. The threshold also excludes NaN.
+        guard let scores = lagScores(of: microphone, in: mix, frames: frames),
+              let best = scores.indices.lazy.filter({ scores[$0] >= 0.3 }).max(by: { scores[$0] < scores[$1] })
+        else { return nil }
+        return best - maximumLagFrames
     }
 
     /// The correlation at each lag from -maximumLagFrames to maximumLagFrames; NaN where too few frames overlap or one side is flat.
@@ -226,20 +225,14 @@ enum OwnVoice {
             AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true, AVLinearPCMIsNonInterleaved: false,
             AVLinearPCMIsBigEndianKey: false,
         ])
-        output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { return [] }
-        reader.add(output)
-        guard reader.startReading() else { throw reader.error ?? AudioExtractionError.cannotCreateExporter }
-        defer { reader.cancelReading() }
         var energies = FrameEnergies()
-        while let buffer = output.copyNextSampleBuffer() {
-            if isCancelled() { throw CancellationError() }
+        try reader.readAudio(from: output, isCancelled: isCancelled) { buffer in
             try buffer.withAudioBufferList { list, _ in
                 guard let data = list.first?.mData?.assumingMemoryBound(to: Float.self) else { return }
                 energies.append(UnsafeBufferPointer(start: data, count: Int(list[0].mDataByteSize) / MemoryLayout<Float>.size))
             }
         }
-        if reader.status == .failed { throw reader.error ?? AudioExtractionError.cannotCreateExporter }
         return energies.finish()
     }
 }
