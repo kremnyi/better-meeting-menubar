@@ -62,13 +62,14 @@ enum MeetingTitle {
             }
         } else {
             // In languages without lexical tags, require a capital inside a sentence at least once.
-            for word in words where word.text.contains(where: \.isUppercase) {
+            for word in words where word.text.contains(where: \.isUppercase) && !nameKeys.contains(word.key) {
                 guard !Task.isCancelled else { return nil }
                 if insideSentence(word) { nameKeys.insert(word.key) }
             }
         }
 
         let subjectKeys = nameKeys.isEmpty ? productKeys : nameKeys
+        guard !subjectKeys.isEmpty else { return nil }
         let excludedNames = nameKeys.union(productKeys)
         func canStartTopic(_ word: Word) -> Bool {
             guard !excludedNames.contains(word.key) else { return false }
@@ -77,13 +78,14 @@ enum MeetingTitle {
                 && word.key.count(where: \.isLetter) >= 4
         }
 
-        var names: [String: (text: String, count: Int, index: Int)] = [:]
-        var topics: [String: (text: String, count: Int, length: Int, index: Int)] = [:]
+        typealias Candidate = (text: String, count: Int, length: Int, index: Int)
+        var names: [String: Candidate] = [:]
+        var topics: [String: Candidate] = [:]
         var previous: Word?
         for (index, word) in words.enumerated() {
             if subjectKeys.contains(word.key), tagged || (word.text.first?.isUppercase == true
                 && word.text != word.text.uppercased() && !untaggedIgnored.contains(word.key)) {
-                names[word.key, default: (word.text, 0, index)].count += 1
+                names[word.key, default: (word.text, 0, 1, index)].count += 1
             }
             guard canStartTopic(word) else { previous = nil; continue }
             defer { previous = word }
@@ -97,17 +99,12 @@ enum MeetingTitle {
             }
         }
 
-        let name = names.values.lazy.filter { tagged || $0.count >= 2 }.min {
-            $0.count != $1.count ? $0.count > $1.count : $0.index < $1.index
+        // Prefer more repeated words, then longer phrases, then the earliest occurrence.
+        func rank(_ candidate: Candidate) -> (Int, Int, Int) {
+            (candidate.count * candidate.length, candidate.length, -candidate.index)
         }
-        let topic = topics.values.lazy.filter { $0.count >= 2 }.min {
-            let leftScore = $0.count * $0.length
-            let rightScore = $1.count * $1.length
-            if leftScore != rightScore { return leftScore > rightScore }
-            if $0.length != $1.length { return $0.length > $1.length }
-            return $0.index < $1.index
-        }
-        guard let name, let topic else { return nil }
+        guard let name = names.values.lazy.filter({ tagged || $0.count >= 2 }).max(by: { rank($0) < rank($1) }),
+              let topic = topics.values.lazy.filter({ $0.count >= 2 }).max(by: { rank($0) < rank($1) }) else { return nil }
         // `capitalized` lowercases the rest of each word, so "API" became "Api"; words with capitals keep them.
         let topicTitle = topic.text.split(separator: " ").map { word in
             word.contains(where: \.isUppercase) ? String(word) : word.prefix(1).uppercased() + word.dropFirst()
@@ -117,8 +114,8 @@ enum MeetingTitle {
 
     private static func stem(_ word: String) -> String {
         var stem = word.lowercased()
-        if stem.contains("’") || stem.contains("ʼ") {
-            stem = stem.replacingOccurrences(of: "[’ʼ]", with: "'", options: .regularExpression)
+        for mark in ["’", "ʼ"] where stem.contains(mark) {
+            stem = stem.replacingOccurrences(of: mark, with: "'", options: .literal)
         }
         guard stem.count >= 6 else { return stem }
         for _ in 0..<2 where "аеєиіїоуюяьйыэёaeiouy".contains(stem.last!) { stem.removeLast() }
