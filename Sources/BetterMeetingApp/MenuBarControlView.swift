@@ -62,7 +62,6 @@ struct MenuBarControlView: View {
         .onAppear {
             model.refreshHistory()
             model.refreshCaptureAccess()
-            CaptureOptionsView.refreshLaunchAtLoginStatusInBackground()
         }
         .onChange(of: model.completionMessage) { copiedTranscript = false }
         .onDisappear {

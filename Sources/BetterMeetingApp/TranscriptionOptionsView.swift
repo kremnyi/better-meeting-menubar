@@ -13,23 +13,11 @@ struct CaptureOptionsView: View {
         var id: Self { self }
     }
 
-    /// Cached and read off the main thread: each read is a slow login-items round trip and the view redraws often.
-    private(set) static var knownLaunchAtLoginStatus: SMAppService.Status?
-
-    static func refreshLaunchAtLoginStatusInBackground(updating state: Binding<SMAppService.Status?>? = nil) {
-        Task.detached(priority: .utility) {
-            let status = SMAppService.mainApp.status
-            await MainActor.run {
-                knownLaunchAtLoginStatus = status
-                state?.wrappedValue = status
-            }
-        }
-    }
-
     @EnvironmentObject private var model: AppModel
     @State var page: Page = .options
-    @State var launchAtLoginStatus: SMAppService.Status? = Self.knownLaunchAtLoginStatus
+    @State var launchAtLoginStatus: SMAppService.Status?
     @State var launchAtLoginError: String?
+    @State private var loginRefresh = 0
     var version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
 
     var body: some View {
@@ -52,7 +40,12 @@ struct CaptureOptionsView: View {
             case .about:
                 AboutView(version: version)
             case .appSettings:
-                appSettings
+                appSettings.task(id: loginRefresh) {
+                    // Login Items makes a slow round trip. Only this page needs its status.
+                    guard launchAtLoginStatus == nil else { return }
+                    let status = await Task.detached(priority: .utility) { SMAppService.mainApp.status }.value
+                    if !Task.isCancelled { launchAtLoginStatus = status }
+                }
             case .options:
                 basicOptions
                 if let notice = model.settingsLockNotice {
@@ -81,8 +74,9 @@ struct CaptureOptionsView: View {
         .onChange(of: model.speechSettings.model) { model.speechModelChanged() }
         .onChange(of: model.speechSettings.engine) { model.speechModelChanged() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            Self.refreshLaunchAtLoginStatusInBackground(updating: $launchAtLoginStatus)
+            launchAtLoginStatus = nil
             launchAtLoginError = nil
+            loginRefresh += 1
         }
     }
 
@@ -154,6 +148,18 @@ struct CaptureOptionsView: View {
         }
     }
 
+    private func videoPicker<Value: CaseIterable & Hashable>(
+        _ title: LocalizedStringKey, selection: Binding<Value>, label: @escaping (Value) -> String
+    ) -> some View where Value.AllCases: RandomAccessCollection {
+        Section(title) {
+            Picker(title, selection: selection) {
+                ForEach(Value.allCases, id: \.self) { Text(label($0)).tag($0) }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        }
+    }
+
     private var basicOptions: some View {
         Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
             GridRow {
@@ -167,20 +173,8 @@ struct CaptureOptionsView: View {
                 let videoQualityLabel = model.captureResolution.label + " · \(model.captureQuality.rawValue) fps"
                 Text("Video")
                 Menu(videoQualityLabel) {
-                    Section("Resolution") {
-                        Picker("Resolution", selection: $model.captureResolution) {
-                            ForEach(CaptureResolution.allCases, id: \.self) { Text($0.label).tag($0) }
-                        }
-                        .pickerStyle(.inline)
-                        .labelsHidden()
-                    }
-                    Section("Frame rate") {
-                        Picker("Frame rate", selection: $model.captureQuality) {
-                            ForEach(CaptureQuality.allCases, id: \.self) { Text($0.label).tag($0) }
-                        }
-                        .pickerStyle(.inline)
-                        .labelsHidden()
-                    }
+                    videoPicker("Resolution", selection: $model.captureResolution, label: \.label)
+                    videoPicker("Frame rate", selection: $model.captureQuality, label: \.label)
                 }
                 .lineLimit(1)
                 .frame(minWidth: 0, maxWidth: .infinity)
@@ -232,8 +226,7 @@ struct CaptureOptionsView: View {
         } catch {
             launchAtLoginError = error.localizedDescription
         }
-        Self.knownLaunchAtLoginStatus = service.status
-        launchAtLoginStatus = Self.knownLaunchAtLoginStatus
+        launchAtLoginStatus = service.status
     }
 
     private var destinationButton: some View {
