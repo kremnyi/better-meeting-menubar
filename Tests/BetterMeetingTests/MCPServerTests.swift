@@ -156,7 +156,7 @@ final class MCPServerTests: XCTestCase {
     }
 
     /// Ranges keep the header and the lines that the user added under a timecode; a long reply says where to continue.
-    func testMarkdownRangeKeepsEditedLinesAndSaysWhereToContinue() {
+    func testMarkdownRangeKeepsEditedLinesAndSaysWhereToContinue() throws {
         let markdown = """
             # Planning
             - Duration: 00:05:00
@@ -201,6 +201,12 @@ final class MCPServerTests: XCTestCase {
         let rows = [10.1, 10.504].map { TranscriptSegment(start: $0, end: $0 + 0.1, text: "OK", language: nil) }
         let chunk = MeetingTools.segments(rows, id: "call", from: 10, to: .infinity, limit: 90)
         XCTAssertEqual(chunk["next_from"]?.number, 10.504)
+        let edge = [TranscriptSegment(start: 10.1, end: 10.2, text: "OK", language: nil),
+                    TranscriptSegment(start: 10.504, end: 10.504, text: "OK", language: nil)]
+        let edgeFrom = try XCTUnwrap(MeetingTools.segments(edge, id: "call", from: 10, to: .infinity, limit: 90)["next_from"]?.number)
+        XCTAssertEqual(MeetingTools.segments(edge, id: "call", from: edgeFrom, to: .infinity, limit: 90)["segments"],
+                       .array([.object(["start": .double(10.5), "end": .double(10.5), "text": "OK"])]),
+                       "A page must not skip a zero-length line at its edge")
     }
 
     /// One line per segment repeats the timecode and speaker every few words; turns must join only a speaker's own

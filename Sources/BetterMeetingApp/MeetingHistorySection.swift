@@ -339,7 +339,7 @@ private struct MeetingSearchField: NSViewRepresentable {
         field.toolTip = "Search titles, transcripts, and calendar attendees (⌘F)"
         field.setAccessibilityLabel("Search all meetings")
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        field.sendsSearchStringImmediately = true
+        field.sendsSearchStringImmediately = false
         field.sendsWholeSearchString = false
         field.target = context.coordinator
         field.action = #selector(Coordinator.search(_:))
