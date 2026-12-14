@@ -4,6 +4,7 @@ import Foundation
 enum AudioExtractor {
     /// ScreenCaptureKit can report a recording finished before the MP4 index is written, notably after a stop from the screen-sharing menu.
     /// After that stop macOS creates the file only later, so a missing file is also waited for.
+    /// A file read while it is written in place can also fail as unknown or as media data that cannot load.
     static func waitUntilReadable(
         _ recordingURL: URL, timeout: Duration, interval: Duration = .seconds(1)
     ) async throws {
@@ -13,7 +14,7 @@ enum AudioExtractor {
                 _ = try await AVURLAsset(url: recordingURL).load(.tracks)
                 return
             } catch let error as AVError
-                where ([.fileFormatNotRecognized, .fileFailedToParse].contains(error.code)
+                where ([.fileFormatNotRecognized, .fileFailedToParse, .failedToLoadMediaData, .unknown].contains(error.code)
                     || !FileManager.default.fileExists(atPath: recordingURL.path))
                 && ContinuousClock.now < deadline {
                 try await Task.sleep(for: interval)
