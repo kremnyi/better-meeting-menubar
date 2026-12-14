@@ -1,0 +1,12 @@
+# Replay the evaluation error that the last successful batch item has no report.
+# expect: testEveryReachableQueueStateKeepsItsPromises
+--- a/Sources/BetterMeetingApp/JobSchedule.swift
++++ b/Sources/BetterMeetingApp/JobSchedule.swift
+@@ -68,6 +68,6 @@
+         let report = BatchReport(completed: batchCompleted, total: batchTotal, cancelled: outcome == .cancelled)
+         batchTotal = 0
+         batchCompleted = 0
+-        return Ending(outcome: outcome, batch: report)
++        return Ending(outcome: outcome, batch: outcome == .succeeded ? nil : report)
+     }
+ }

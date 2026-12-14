@@ -18,6 +18,16 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+      - name: Reject tracked signing keys
+        run: |
+          if git ls-files | grep -Ei '\.(key|p12|pfx|secret)$'; then
+            exit 1
+          fi
+          if git grep -IlE -e '^-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----' -- .; then
+            exit 1
+          else
+            test "$?" = 1
+          fi
       # Package.swift needs Swift 6.2 for the FluidAudio trait opt-out; the image's default Xcode can be older, and build-app.sh keeps a DEVELOPER_DIR that is already set.
       - name: Select Xcode 26
         run: echo "DEVELOPER_DIR=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)/Contents/Developer" >> "$GITHUB_ENV"
@@ -39,6 +49,15 @@ jobs:
       - name: Build the app bundle
         if: ${{ !cancelled() }}
         run: ./scripts/build-app.sh
+      - name: Verify the bundled notices
+        run: |
+          resources="dist/Better Meeting.app/Contents/Resources"
+          cmp LICENSE "$resources/LICENSE.txt"
+          cmp NOTICE "$resources/NOTICE.txt"
+          cmp ThirdPartyNotices.md "$resources/ThirdPartyNotices.md"
+          for notice in $(grep -Eo '[a-zA-Z0-9-]+-(LICENSE|NOTICES)\.(txt|md)' ThirdPartyNotices.md); do
+            test -s "$resources/$notice" || { echo "Missing $notice"; exit 1; }
+          done
       - name: Save crash reports if a check fails
         if: failure()
         uses: actions/upload-artifact@v7

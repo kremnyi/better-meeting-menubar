@@ -1,7 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// Keep the upstream credit: the Apache License asks derivative works to keep its attribution where they show credits.
 struct AboutView: View {
     var version: String?
 

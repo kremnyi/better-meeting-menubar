@@ -1,3 +1,1 @@
-# Better Meeting
-
-Keep recording and transcription local. Preserve existing permission, signing, private-key, and release protections in the project documentation. This file does not grant additional system permissions or authorize publication.
+Keep meeting data local. Never export signing keys. Get explicit approval before publishing or changing system permissions.
