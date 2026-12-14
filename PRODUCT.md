@@ -53,9 +53,10 @@ for real audio.
 ## Capabilities and Constraints
 
 - Captures one whole display, or system audio and microphone without video through **Record audio-only**. Window-only capture is not available.
-- Two local engines: Parakeet v3 (FluidAudio, the default; one pass without a
-  cache, 25 European languages) and Whisper (WhisperKit; one pass per language,
-  merged by confidence). Meetings transcribed with Whisper keep it when retried
+- Two local engines: Parakeet v3 (FluidAudio, the default, 25 European
+  languages, separate passes for independent audio tracks) and Whisper
+  (WhisperKit, one pass per detected language, merged by confidence).
+  Meetings transcribed with Whisper keep it when retried
   or re-transcribed.
 - Optional speaker labels (SpeakerKit) and heuristic automatic meeting titles.
 - Screen extraction samples every two seconds, reads text with Vision OCR, and

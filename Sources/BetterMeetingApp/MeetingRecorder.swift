@@ -11,7 +11,7 @@ enum CaptureMode {
     case screen, audioOnly
     var filename: String { self == .screen ? "recording.mp4" : "recording.mov" }
     /// ScreenCaptureKit mixes the microphone into the MP4's one audio track, so a screen recording also keeps the
-    /// microphone alone here. Transcription compares it with the mix to find which speaker is the user.
+    /// microphone alone here for speech recovery and the You label.
     static let microphoneFilename = "microphone.mov"
 }
 

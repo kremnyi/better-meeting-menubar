@@ -1,0 +1,131 @@
+import Foundation
+
+enum CallTranscript {
+    /// Keep 50 levels per second so the first track's audio can be released before reading the second.
+    struct Signal {
+        private let levels: [Float]
+        private let start: Int
+
+        init(_ speech: SpeechWindows, start: Double) {
+            levels = speech.energy.map { $0.squareRoot() }
+            self.start = Int((start * OwnVoice.framesPerSecond).rounded())
+        }
+
+        func echoes(_ system: Signal, during line: TranscriptSegment) -> Bool {
+            let first = Int(line.start * OwnVoice.framesPerSecond) - start
+            let last = Int(line.end * OwnVoice.framesPerSecond) - start
+            // Allow up to 400 ms for playback. Compare at least half a second of both tracks.
+            for delay in 0...20 {
+                let shift = start - system.start - delay
+                let lower = max(0, first, -shift)
+                let upper = min(levels.count, last, system.levels.count - shift)
+                guard upper - lower >= 25 else { continue }
+                if OwnVoice.correlation(levels, system.levels, shift: shift, range: lower..<upper) >= 0.55 { return true }
+            }
+            return false
+        }
+    }
+
+    /// Require both an aligned microphone and evidence of another source in the mix.
+    /// A meeting recorded in one room should never get a second copy of the room audio.
+    static func alignedMicrophone(_ microphone: [Float], in mix: SpeechWindows) -> (samples: [Float], start: Double)? {
+        let mic = OwnVoice.energies(of: microphone)
+        let mixed = mix.energy
+        guard let peak = mic.max(), peak > 0 else { return nil }
+        // A loud remote voice can hide the correlation. Try the quieter parts of
+        // the mix alone, still requiring the same alignment score.
+        let aligned = OwnVoice.lag(of: mic, in: mixed)
+        guard let lag = aligned ?? OwnVoice.lag(of: mic, in: mixed.map { $0 > peak * 4 ? 0 : $0 }) else { return nil }
+        var remote = 0
+        for i in mixed.indices where mic.indices.contains(i - lag) {
+            if mixed[i] > 0.00001 && mixed[i] > 32 * mic[i - lag] { remote += 1 }
+            if remote >= 50 {
+                // A sidecar can start before or end after the recording. Only decode their intersection.
+                let offset = lag * OwnVoice.frameSamples
+                let range = max(0, -offset)..<min(microphone.count, mix.samples.count - offset)
+                let samples = range == microphone.indices ? microphone : Array(microphone[range])
+                return (samples, Double(max(lag, 0)) / OwnVoice.framesPerSecond)
+            }
+        }
+        return nil
+    }
+
+    /// The microphone can pick up playback through the speakers. Compare only
+    /// simultaneous lines, so a later repeat stays.
+    static func merge(
+        system: [TranscriptSegment], microphone: [TranscriptSegment], labelSources: Bool, alreadyMixed: Bool = false,
+        signals: (system: Signal, microphone: Signal)? = nil
+    ) -> [TranscriptSegment] {
+        guard !system.isEmpty else { return microphone }
+        guard !microphone.isEmpty else { return system }
+        var result = system
+        var first = 0
+        for var line in microphone {
+            let heard = words(line.text)
+            // With a mixed recording only insert a missing phrase, never a competing spelling.
+            if alreadyMixed, heard.count < 3 { continue }
+            while first < system.count, system[first].end <= line.start { first += 1 }
+            var last = first
+            while last < system.count, system[last].start < line.end { last += 1 }
+            if first < last {
+                let simultaneous = system[first..<last]
+                if alreadyMixed {
+                    let playing = simultaneous.flatMap { words($0.text) }
+                    if let recovered = simultaneous.lazy.compactMap({ prefix(of: line, before: $0) }).first {
+                        line = recovered
+                        if playing.contains(words(line.text)) { continue }
+                    } else {
+                        let known = Set(playing)
+                        if heard.count(where: known.contains) * 2 >= heard.count { continue }
+                    }
+                } else {
+                    if simultaneous.contains(where: { overlaps($0, line) && sameLine($0.text, line.text) }) { continue }
+                    // A reply such as "No" can also appear inside the other speaker's sentence.
+                    // Only remove a partial phrase when the audio also matches playback.
+                    if heard.count >= 3, let signals, simultaneous.contains(where: { words($0.text).contains(heard) }),
+                       signals.microphone.echoes(signals.system, during: line) { continue }
+                }
+                if labelSources {
+                    for i in first..<last where overlaps(system[i], line) {
+                        if !alreadyMixed { result[i].source = .system }
+                        line.source = .microphone
+                    }
+                }
+            }
+            result.append(line)
+        }
+        return result.sorted { $0.start < $1.start }
+    }
+
+    /// Two sources or two language passes may share part of a sentence.
+    /// Require three consecutive matching words before joining them.
+    static func prefix(of line: TranscriptSegment, before next: TranscriptSegment) -> TranscriptSegment? {
+        guard next.start > line.start + 0.5, line.end - next.start >= 0.2 else { return nil }
+        let heard = words(line.text)
+        guard heard.count >= 5 else { return nil }
+        let other = words(next.text)
+        for count in stride(from: min(heard.count - 2, other.count), through: 3, by: -1)
+        where heard.suffix(count).elementsEqual(other.prefix(count)) {
+            let original = line.text.split { !$0.isLetter && !$0.isNumber }
+            guard original.count == heard.count else { return nil }
+            let end = original[original.count - count].startIndex
+            let text = line.text[..<end].trimmingCharacters(in: .whitespacesAndNewlines)
+            return TranscriptSegment(start: line.start, end: next.start, text: text, language: line.language)
+        }
+        return nil
+    }
+
+    static func words(_ text: String) -> [Substring] {
+        text.lowercased().split { !$0.isLetter && !$0.isNumber }
+    }
+
+    private static func overlaps(_ a: TranscriptSegment, _ b: TranscriptSegment) -> Bool {
+        let overlap = min(a.end, b.end) - max(a.start, b.start)
+        return overlap > min(0.2, (a.end - a.start) / 2, (b.end - b.start) / 2)
+    }
+
+    static func sameLine(_ lhs: String, _ rhs: String) -> Bool {
+        let boundary = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".,!?…"))
+        return lhs.trimmingCharacters(in: boundary).caseInsensitiveCompare(rhs.trimmingCharacters(in: boundary)) == .orderedSame
+    }
+}

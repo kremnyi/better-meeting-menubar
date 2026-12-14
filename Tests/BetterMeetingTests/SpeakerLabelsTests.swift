@@ -41,6 +41,27 @@ final class SpeakerLabelsTests: XCTestCase {
             .init(start: 1, end: 2, speaker: 0), .init(start: 5, end: 3, speaker: 2)
         ]
         XCTAssertEqual(SpeakerLabels.assign(long, to: segments).map(\.speaker), [1, 1, 1, 1])
+        let call = TranscriptSegment(start: 0, end: 4, text: "Check the invoice.", language: "en")
+        let local = TranscriptSegment(start: 1, end: 3, text: "Which office?", language: "en")
+        let repeatLater = TranscriptSegment(start: 7, end: 8, text: call.text, language: "en")
+        let voices = CallTranscript.merge(system: [call], microphone: [call, local, repeatLater], labelSources: true)
+        XCTAssertEqual(voices.map(\.text), [call.text, local.text, repeatLater.text], "Remove only the simultaneous echo")
+        XCTAssertEqual(SpeakerLabels.assign(long, to: voices).map(\.speakerLabel), ["System audio", "Microphone", "Speaker 2"])
+        XCTAssertEqual(CallTranscript.merge(system: [call], microphone: [local], labelSources: false), [call, local])
+        let full = TranscriptSegment(start: 1, end: 6, text: "Can we move it to next Wednesday?", language: "en")
+        let tail = TranscriptSegment(start: 4, end: 6, text: "To next Wednesday?", language: "en")
+        let restored = CallTranscript.merge(system: [call, tail], microphone: [full], labelSources: true, alreadyMixed: true)
+        XCTAssertEqual(restored.map(\.text), [call.text, "Can we move it", tail.text])
+        XCTAssertEqual(restored[1].end, tail.start)
+        let question = TranscriptSegment(start: 0, end: 3, text: "Are there no objections?", language: "en")
+        let answer = TranscriptSegment(start: 2, end: 2.5, text: "No.", language: "en")
+        let repeated = TranscriptSegment(start: 2.49, end: 3, text: "No.", language: "en")
+        XCTAssertEqual(CallTranscript.merge(system: [question], microphone: [answer], labelSources: false), [question, answer])
+        XCTAssertEqual(CallTranscript.merge(system: [answer], microphone: [repeated], labelSources: false), [answer, repeated])
+        let echo = TranscriptSegment(start: 2.05, end: 2.55, text: "no", language: "en")
+        XCTAssertEqual(CallTranscript.merge(system: [answer], microphone: [echo], labelSources: false), [answer])
+        let later = TranscriptSegment(start: 5.99, end: 8, text: tail.text, language: "en")
+        XCTAssertNil(CallTranscript.prefix(of: full, before: later), "A repeated phrase after a turn is new speech")
     }
 
     /// The user's voice is on the microphone at the mix's level; a remote voice leaks in through the speakers 25 dB down.
@@ -76,6 +97,23 @@ final class SpeakerLabelsTests: XCTestCase {
 
         XCTAssertEqual(OwnVoice.label(segments, microphone: mix, mix: mix), segments, "One room: every voice is on the microphone")
         XCTAssertEqual(OwnVoice.label(segments, microphone: [Float](repeating: 0, count: 6_000), mix: mix), segments)
+        let isolated = local.map { $0 < 0.001 ? 0 : $0 }
+        XCTAssertEqual(OwnVoice.label(segments, microphone: isolated, mix: mix, offset: 0), labeled)
+        XCTAssertEqual(OwnVoice.label(segments, microphone: isolated.map { $0 * 0.001 }, mix: mix, offset: 0), segments)
+
+        let room = mix.prefix(600).flatMap { Array(repeating: $0.squareRoot(), count: OwnVoice.frameSamples) }
+        let mic = local.prefix(600).flatMap { Array(repeating: $0.squareRoot(), count: OwnVoice.frameSamples) }
+        let padding = [Float](repeating: 0, count: lag * OwnVoice.frameSamples)
+        let aligned = try XCTUnwrap(CallTranscript.alignedMicrophone(padding + mic + padding, in: SpeechWindows(room)))
+        XCTAssertEqual(aligned.start, 0)
+        XCTAssertTrue(aligned.samples == mic, "Only decode the part of the sidecar inside the recording")
+        let line = TranscriptSegment(start: 0, end: 4, text: "Do not change the date.", language: "en")
+        let reply = TranscriptSegment(start: 1, end: 3, text: "Change the date.", language: "en")
+        let playback = CallTranscript.Signal(SpeechWindows(room), start: 0)
+        XCTAssertEqual(CallTranscript.merge(system: [line], microphone: [reply], labelSources: false,
+                                             signals: (playback, .init(SpeechWindows(padding + room), start: 0))), [line])
+        XCTAssertEqual(CallTranscript.merge(system: [line], microphone: [reply], labelSources: false,
+                                             signals: (playback, .init(SpeechWindows(padding), start: 0))), [line, reply])
     }
 
     /// The lag search and frame energies run on every core; each must give the same bits as one thread summing in order.

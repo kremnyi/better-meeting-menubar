@@ -77,6 +77,7 @@ enum SpeakerLabels {
         var labeled = segments
         for index in segments.indices.sorted(by: { segments[$0].start < segments[$1].start }) {
             let segment = segments[index]
+            guard segment.source == nil else { continue }
             active.removeAll { $0.end <= segment.start }
             while let turn = pending.first, turn.start <= segment.start {
                 if turn.end > segment.start { active.append(turn) }
