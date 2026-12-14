@@ -78,7 +78,7 @@ fi
 [[ $(uname -m) == arm64 ]] || problem "Releases are packaged on an Apple silicon Mac."
 if [[ -z $notes || ! -s $notes ]]; then
     problem "Pass non-empty release notes with --notes <file>."
-elif ! grep -qi "self-signed" "$notes"; then
+elif ! grep -qi "self-signed" "$notes" || ! grep -Eqi 'open[[:space:]]+anyway' "$notes"; then
     problem "Release notes must explain self-signing and first-launch approval (see the Installing section of earlier releases)."
 fi
 if ! command -v gh >/dev/null; then

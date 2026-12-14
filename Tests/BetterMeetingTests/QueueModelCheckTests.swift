@@ -155,10 +155,19 @@ final class QueueModelCheckTests: XCTestCase {
             }
             let order = enqueued.filter { job in !dropped.contains(job) }.map(\.id)
             if Array(order.prefix(started.count)) != started { found.append("Jobs started out of order: \(started)") }
+            let batch = enqueued.filter(\.isBatchItem)
+            let runningBatch = schedule.current?.isBatchItem == true
+            let finishedBatch = !batch.isEmpty && !runningBatch
+            if reports.count != (finishedBatch ? 1 : 0) { found.append("Missing, early or duplicate batch report") }
+            if schedule.batchTotal != (runningBatch ? batch.count : 0) { found.append("Incorrect batch total") }
+            let startedItems = batch.count { started.contains($0.id) }
+            if schedule.batchIndex != (runningBatch ? startedItems : 0) { found.append("Incorrect batch index") }
             for report in reports {
-                let items = enqueued.filter(\.isBatchItem)
-                if report.total != items.count { found.append("The batch report counts \(report.total) of \(items.count) items") }
-                if report.completed != items.count(where: { processed.contains($0.id) }) {
+                if report.cancelled != batch.contains(where: { cancelledWhileRunning.contains($0.id) }) {
+                    found.append("Incorrect batch cancellation status")
+                }
+                if report.total != batch.count { found.append("The batch report counts \(report.total) of \(batch.count) items") }
+                if report.completed != batch.count(where: { processed.contains($0.id) }) {
                     found.append("The batch report counts \(report.completed) finished items")
                 }
             }

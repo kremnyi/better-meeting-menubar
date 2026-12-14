@@ -12,7 +12,7 @@ final class RepositoryRulesTests: XCTestCase {
     }
 
     private func files(in folder: String, withExtension ext: String) throws -> [String] {
-        try FileManager.default.contentsOfDirectory(atPath: Self.root.appendingPathComponent(folder).path)
+        try FileManager.default.subpathsOfDirectory(atPath: Self.root.appendingPathComponent(folder).path)
             .filter { $0.hasSuffix(".\(ext)") }
             .sorted()
             .map { "\(folder)/\($0)" }
@@ -40,7 +40,7 @@ final class RepositoryRulesTests: XCTestCase {
         ]
         var found: [String] = []
         for path in try files(in: "Sources/BetterMeetingApp", withExtension: "swift") {
-            let name = (path as NSString).lastPathComponent
+            let name = String(path.dropFirst("Sources/BetterMeetingApp/".count))
             let code = String(SwiftSource.blankingComments(try read(path)))
             for use in networkUses where code.contains(use) && allowed[name]?.contains(use) != true {
                 found.append("\(name): \(use)")
@@ -51,7 +51,7 @@ final class RepositoryRulesTests: XCTestCase {
 
     /// Calendar data is read-only, and only the reader behind the Allow calendar access button asks for it.
     /// An EventKit write, a sign-in or subscription, a reminders or write-only prompt, or a second prompt fails here.
-    func testCalendarAccessIsReadOnlyAndAskedForInOnePlace() throws {
+    func testCalendarIsReadOnlyAndOnlyOwnersRequestPermissions() throws {
         let forbidden = [
             "EKSpan", "span:", "saveCalendar(", "removeCalendar(", ".commit()", "saveReminder(", "removeReminder(",
             "EKEvent(eventStore:", "EKCalendar(for:", "requestWriteOnlyAccessToEvents", "requestFullAccessToReminders",
@@ -60,10 +60,12 @@ final class RepositoryRulesTests: XCTestCase {
         let prompts: [String: String] = [
             "requestFullAccessToEvents": "CalendarIntegration.swift",
             "calendar.requestAccess()": "CalendarViews.swift",
+            "CGRequestScreenCaptureAccess": "MeetingRecorder.swift",
+            "AVCaptureDevice.requestAccess": "MeetingRecorder.swift",
         ]
         var found: [String] = []
         for path in try files(in: "Sources/BetterMeetingApp", withExtension: "swift") {
-            let name = (path as NSString).lastPathComponent
+            let name = String(path.dropFirst("Sources/BetterMeetingApp/".count))
             let source = try read(path)
             // Words in UI text are fine, but a subscription URL lives in a string literal.
             let code = String(SwiftSource.blankingCommentsAndStrings(source))
@@ -71,7 +73,24 @@ final class RepositoryRulesTests: XCTestCase {
             if String(SwiftSource.blankingComments(source)).contains("webcal:") { found.append("\(name): webcal:") }
             found += prompts.filter { code.contains($0.key) && $0.value != name }.map { "\(name): \($0.key)" }
         }
-        XCTAssertEqual(found.sorted(), [], "Calendar access stays read-only, and only the Allow calendar access button asks for it.")
+        XCTAssertEqual(found.sorted(), [], "Keep calendar access read-only and permission requests in their owners.")
+    }
+
+    func testExplicitAnimationsRespectReduceMotion() throws {
+        let unguarded = #"(?:\.animation|\bwithAnimation)\s*(?:\((?!\s*(?:reduceMotion\s*\?\s*nil\s*:|nil\b))|\{)"#
+        for path in try files(in: "Sources/BetterMeetingApp", withExtension: "swift") {
+            let code = String(SwiftSource.blankingCommentsAndStrings(try read(path)))
+            XCTAssertNil(code.range(of: unguarded, options: .regularExpression), "\(path): disable animations under Reduce Motion")
+        }
+    }
+
+    func testAppAndWebsiteCreditBothProjects() throws {
+        for path in ["Sources/BetterMeetingApp/AboutView.swift", "site/index.html"] {
+            let text = try read(path)
+            for credit in ["Bohdan Kremnyi", "github.com/GivenFLY/better-meeting", "Oleksii Moshura"] {
+                XCTAssertTrue(text.contains(credit), "\(path) is missing \(credit)")
+            }
+        }
     }
 
     // MARK: Tests
@@ -193,10 +212,17 @@ final class RepositoryRulesTests: XCTestCase {
 
     /// Installed apps accept only updates signed for this key from this feed, so a change must be a deliberate edit here.
     func testUpdateKeyAndFeedStayPinned() throws {
-        let plist = try read("App/Info.plist")
-        XCTAssertTrue(plist.contains("<string>bV+KvsBh6+VG7x7ZGPKPkiVMvN+/JHLoR/YNS+fKlAY=</string>"), "SUPublicEDKey changed")
-        XCTAssertTrue(plist.contains("<string>https://raw.githubusercontent.com/kremnyi/better-meeting-menubar/main/appcast.xml</string>"),
-                      "SUFeedURL changed")
+        let plist = try XCTUnwrap(NSDictionary(contentsOf: Self.root.appendingPathComponent("App/Info.plist")))
+        XCTAssertEqual(plist["SUPublicEDKey"] as? String, "bV+KvsBh6+VG7x7ZGPKPkiVMvN+/JHLoR/YNS+fKlAY=")
+        XCTAssertEqual(plist["SUFeedURL"] as? String, "https://raw.githubusercontent.com/kremnyi/better-meeting-menubar/main/appcast.xml")
+        XCTAssertEqual(plist["SUVerifyUpdateBeforeExtraction"] as? Bool, true)
+        XCTAssertEqual(plist["CFBundleIdentifier"] as? String, "com.kremnyi.bettermeeting")
+        let prompts = (plist.allKeys.compactMap { $0 as? String }).filter { $0.hasSuffix("UsageDescription") }
+        XCTAssertEqual(prompts.sorted(), ["NSCalendarsFullAccessUsageDescription", "NSMicrophoneUsageDescription",
+                                          "NSScreenCaptureUsageDescription"])
+        for prompt in prompts {
+            XCTAssertFalse(try XCTUnwrap(plist[prompt] as? String).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
     }
 
     /// Stable versions read N.N.N and betas N.N.NbK. The beta cask never trails the stable one, and a higher version
@@ -239,7 +265,7 @@ final class RepositoryRulesTests: XCTestCase {
     func testDocsNameFilesTestsAndVariablesThatExist() throws {
         XCTAssertEqual(try? FileManager.default.destinationOfSymbolicLink(atPath: Self.root.appendingPathComponent("CLAUDE.md").path),
                        "AGENTS.md", "CLAUDE.md must stay a link to AGENTS.md; a copy or a write through it loses one of them")
-        let docs = ["AGENTS.md", "CONTRIBUTING.md", "README.md", "PRODUCT.md", "SECURITY.md"].filter(exists)
+        let docs = ["AGENTS.md", "CONTRIBUTING.md", "README.md", "SECURITY.md"]
             + (try files(in: "docs", withExtension: "md"))
         let checkedFolders: Set<String> = ["Sources", "Tests", "scripts", "docs", "App", "Casks", ".github", "site", "Assets"]
         let code = try (files(in: "Sources/BetterMeetingApp", withExtension: "swift")

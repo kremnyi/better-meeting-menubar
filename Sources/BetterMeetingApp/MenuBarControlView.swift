@@ -294,7 +294,7 @@ struct MenuBarControlView: View {
                 .accessibilityHidden(!model.recording.audioWarning)
             }
             .font(.callout)
-            .animation(.easeInOut(duration: 0.2), value: model.recording.audioWarning)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: model.recording.audioWarning)
 
             diskSpaceWarning
 
