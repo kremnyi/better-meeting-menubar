@@ -42,6 +42,14 @@ final class AudioOnlyRecordingTests: XCTestCase {
         try movie.writeHeader(to: disabled, fileType: .mov, options: .addMovieHeaderToDestination)
         let disabledAudio = root.appendingPathComponent("disabled.m4a")
         try await AudioExtractor.extract(from: disabled, to: disabledAudio) { _ in }
+        let retry = try await MeetingAudio(url: audioURL).callTracks()
+        XCTAssertEqual(retry.count, 2, "A retry can recover the original tracks beside the mix")
+        let microphone = try XCTUnwrap(retry.last)
+        let mic = try await microphone.samples()
+        let first = try XCTUnwrap(mic.firstIndex { abs($0) > 0.01 })
+        XCTAssertEqual(microphone.start + Double(first) / 16_000, 0.3, accuracy: 0.06)
+        let muted = try await MeetingAudio(url: disabled).callTracks()
+        XCTAssertTrue(muted.isEmpty, "A disabled source must not enter the transcript")
         var levels: [Double] = []
         for (source, exported) in [(recording, audioURL), (disabled, disabledAudio)] {
             let direct = try await MeetingAudio(url: source).load()

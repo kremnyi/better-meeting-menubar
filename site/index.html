@@ -885,10 +885,10 @@ are ready for review.</pre>
       <div class="engines">
         <article class="engine featured reveal">
           <div class="engine-top"><h3>Parakeet v3</h3><span class="badge">Default</span></div>
-          <p>One fast pass with automatic language detection and punctuation.</p>
+          <p>Detects languages automatically and can recover overlapping voices.</p>
           <ul>
             <li><b>Languages</b><span>25 European languages, including Ukrainian, Russian, and English</span></li>
-            <li><b>Passes</b><span>One pass over the whole recording</span></li>
+            <li><b>Passes</b><span>Separate microphone and system audio when available</span></li>
             <li><b>Model</b><span>About 470 MB, downloaded once</span></li>
           </ul>
           <p class="via">Runs through FluidAudio · Model weights CC-BY-4.0, © NVIDIA</p>
@@ -898,7 +898,7 @@ are ready for review.</pre>
           <p>For every other language, and for meetings that switch between them.</p>
           <ul>
             <li><b>Languages</b><span>Every language WhisperKit lists</span></li>
-            <li><b>Passes</b><span>One per selected language, merged by confidence, with a silence filter</span></li>
+            <li><b>Passes</b><span>One per detected language from your list, merged by confidence</span></li>
             <li><b>Models</b><span>Small, Large v3 Turbo (about 1.6 GB), or Large v3, plus vocabulary hints and tunable decoding</span></li>
           </ul>
           <p class="via">Runs through WhisperKit by Argmax</p>
@@ -938,7 +938,7 @@ are ready for review.</pre>
         <div class="feature">
           <svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 13.7-5.6L20 8.7M20 4v4.7h-4.7M20 12a8 8 0 0 1-13.7 5.6L4 15.3M4 20v-4.7h4.7"/></svg>
           <h3>Resumable</h3>
-          <p>Whisper reuses finished language passes. Parakeet restarts its single pass. Both can retry from a saved recording after a restart; force quit or power loss can leave an unreadable video.</p>
+          <p>Whisper reuses finished language passes. Parakeet starts again from the saved recording. A force quit or power loss can leave an unreadable video.</p>
         </div>
         <div class="feature">
           <svg viewBox="0 0 24 24"><path d="M4 7V5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5V7M12 4v16M8.5 20h7"/></svg>

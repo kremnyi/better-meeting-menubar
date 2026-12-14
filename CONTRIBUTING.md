@@ -20,6 +20,7 @@ BETTER_MEETING_MODEL_CHECK=offline swift test --filter testModelPreparationAcros
 BETTER_MEETING_TRANSCRIPTION_CHECK=/path/to/mixed.wav swift test --filter testRealMultilingualRecording
 BETTER_MEETING_MODEL_SWITCH_CHECK=/path/to/pricing.wav swift test --filter testActualModelSwitching
 BETTER_MEETING_SPEAKER_CHECK=/path/to/speech.wav swift test --filter testRealSpeakerDetection
+BETTER_MEETING_OWN_VOICE_CHECK=/path/to/disposable-meeting swift test --filter testRealOwnVoiceLabel
 BETTER_MEETING_ENGINE_CHECK=/path/to/meeting.wav swift test --filter testCompareEnginesOnRealAudio
 ```
 
@@ -27,6 +28,14 @@ The engine check needs `/path/to/meeting.wav.expected.json`: a list of
 `{"start": 0, "end": 5, "phrases": ["план запуску"]}` windows in seconds. An empty
 `phrases` list marks silence. Keep silent windows away from speech boundaries,
 because segment times can cross them.
+
+Set `BETTER_MEETING_ENGINE_CHECK_HINTS` to exercise the same vocabulary
+field as the app. The report gives each line's start and end in seconds.
+Use a disposable two-track MOV with both tracks enabled
+to check overlapping speech. Include phrases unique to each track in the
+reference. A check for a shared word alone can pass with one voice missing.
+See the [local accuracy comparison](docs/transcription-accuracy.md) for
+the reference audio and word error calculation.
 
 ## Publish a release
 

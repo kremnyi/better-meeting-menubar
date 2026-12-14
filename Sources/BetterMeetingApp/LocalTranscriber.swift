@@ -348,21 +348,36 @@ actor LocalTranscriber {
     ) async throws -> [TranscriptSegment] {
         activeTranscriptions += 1
         defer { activeTranscriptions -= 1 }
+        let vocabulary = TranscriptVocabulary(hints)
+        let segments: [TranscriptSegment]
         switch settings.selectedEngine {
         case .parakeet:
-            return try await transcribeParakeet(audio: audio, progressHandler: progressHandler)
+            segments = try await transcribeParakeet(audio: audio, labelSources: settings.speakerLabels == true,
+                                                   progressHandler: progressHandler)
         case .whisper:
-            let hints = hints.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hints = vocabulary.prompt
             var promptTokens: [Int]?
             var chunks: [AudioChunk] = []
-            return try await TranscriptionPasses.run(
+            var prepared: SpeechWindows?
+            func speech() async throws -> SpeechWindows {
+                if let prepared { return prepared }
+                let samples = try await audio.load()
+                let input = samples.contains(where: { $0 != 0 }) ? SpeechWindows(samples).leveled().speech : SpeechWindows([])
+                prepared = input
+                return input
+            }
+            segments = try await TranscriptionPasses.run(
                 audioURL: audioURL, languages: languages, hints: hints, settings: settings, audioReady: audioReady,
                 detectLanguages: {
+                    let samples = try await speech().samples
+                    guard !samples.isEmpty else { return [] }
                     let whisper = try await self.prepare(model: settings.model, progressHandler: progressHandler)
-                    return try await whisper.languageProbabilities(in: audio.load(), candidates: languages)
+                    return try await whisper.languageProbabilities(in: samples, candidates: languages)
                 },
                 progressHandler: progressHandler
             ) { options, report in
+                let input = try await speech()
+                guard !input.samples.isEmpty else { return [] }
                 let whisper = try await self.prepare(model: settings.model, progressHandler: progressHandler)
                 guard let language = options.language else { throw TranscriptionError.invalidLanguages }
                 var options = options
@@ -372,9 +387,8 @@ actor LocalTranscriber {
                 }
                 options.promptTokens = promptTokens
                 report(0)
-                let samples = try await audio.load()
                 try Task.checkCancellation()
-                let duration = Double(samples.count) / Double(WhisperKit.sampleRate)
+                let duration = Double(input.samples.count) / Double(WhisperKit.sampleRate)
                 // Chunks decoded in parallel finish out of order; report the furthest point reached.
                 let furthest = OSAllocatedUnfairLock(initialState: 0.0)
                 whisper.segmentDiscoveryCallback = { segments in
@@ -385,7 +399,7 @@ actor LocalTranscriber {
                     })
                 }
                 defer { whisper.segmentDiscoveryCallback = nil }
-                let results = try await whisper.transcribePass(samples, options: options, chunks: &chunks)
+                let results = try await whisper.transcribePass(input, options: options, chunks: &chunks)
                 try Task.checkCancellation()
                 return results.lazy.flatMap(\.segments).compactMap { segment in
                     let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -406,23 +420,142 @@ actor LocalTranscriber {
                 }
             }
         }
+        try Task.checkCancellation()
+        return vocabulary.apply(to: segments)
     }
 
     private func transcribeParakeet(
-        audio: MeetingAudio,
+        audio: MeetingAudio, labelSources: Bool,
         progressHandler: @escaping @Sendable (LocalTranscriptionProgress) -> Void
     ) async throws -> [TranscriptSegment] {
-        let samples = try await audio.load()
+        func half(_ index: Int) -> @Sendable (LocalTranscriptionProgress) -> Void {
+            { progress in
+                if case .engineTranscribing(let fraction) = progress {
+                    progressHandler(.engineTranscribing((Double(index) + (fraction ?? 0)) / 2))
+                } else {
+                    progressHandler(progress)
+                }
+            }
+        }
+        // AudioOnlyRecording writes system audio first, then microphone. Decode them in turn
+        // so we hold at most one isolated track in addition to the mix used for speaker labels.
+        if let tracks = try? await audio.callTracks(), tracks.count == 2 {
+            var sources: [(lines: [TranscriptSegment], signal: CallTranscript.Signal)] = []
+            for (index, track) in tracks.enumerated() {
+                try Task.checkCancellation()
+                guard let samples = try? await track.samples(), !samples.isEmpty else { break }
+                let input = SpeechWindows(samples)
+                let lines = try await transcribeParakeet(input, start: track.start, progressHandler: half(index))
+                sources.append((lines, CallTranscript.Signal(input, start: track.start)))
+            }
+            if sources.count == 2 {
+                return CallTranscript.merge(system: sources[0].lines, microphone: sources[1].lines, labelSources: labelSources,
+                                            signals: (sources[0].signal, sources[1].signal))
+            }
+        }
+        // A missing, disabled or unreadable source must not prevent use of the normal mix.
         try Task.checkCancellation()
+        let mix = SpeechWindows(try await audio.load())
+        if let mic = try? await audio.screenMicrophone(),
+           let aligned = CallTranscript.alignedMicrophone(mic, in: mix) {
+            // The mix already contains both voices. A rolling decode can join the
+            // start of one turn to the end of another, hiding the microphone words.
+            let primary = try await transcribeParakeet(mix, start: 0, separateTurns: true, progressHandler: half(0))
+            let extra = try await recoverSpeech(after: primary) {
+                try await transcribeParakeet(SpeechWindows(aligned.samples), start: aligned.start, separateTurns: true,
+                                             progressHandler: half(1))
+            }
+            return CallTranscript.merge(system: primary, microphone: extra, labelSources: labelSources, alreadyMixed: true)
+        }
+        return try await transcribeParakeet(mix, start: 0, progressHandler: progressHandler)
+    }
+
+    /// An extra attempt must not lose a completed decode. Cancellation still stops the whole job.
+    private func recoverSpeech(
+        after primary: [TranscriptSegment], _ attempt: () async throws -> [TranscriptSegment]
+    ) async throws -> [TranscriptSegment] {
+        do {
+            return try await attempt()
+        } catch {
+            try Task.checkCancellation()
+            guard !primary.isEmpty, !(error is CancellationError) else { throw error }
+            return []
+        }
+    }
+
+    private func transcribeParakeet(
+        _ input: SpeechWindows, start: Double, separateTurns: Bool = false,
+        progressHandler: @escaping @Sendable (LocalTranscriptionProgress) -> Void
+    ) async throws -> [TranscriptSegment] {
+        try Task.checkCancellation()
+        let samples = input.samples
         // FluidAudio rejects audio this short with an error, so a recording stopped at once gets an empty transcript and no model load.
-        guard samples.count >= ASRConstants.minimumRequiredSamples(forSampleRate: ASRConfig.default.sampleRate) else { return [] }
+        guard samples.count >= ASRConstants.minimumRequiredSamples(forSampleRate: ASRConfig.default.sampleRate),
+              samples.contains(where: { $0 != 0 }) else { return [] }
         let manager = try await prepareParakeet(progressHandler: progressHandler)
         progressHandler(.engineTranscribing(nil))
-        // FluidAudio ends its progress stream only for audio over this length; a stream read for shorter audio stays dead for the next job.
+        let (windows, quiet) = input.leveled(window: ASRConstants.maxModelSamples)
+        let ranges = windows.ranges(window: ASRConstants.maxModelSamples)
+        // Keep the model's rolling context for normal conversation. A full
+        // window needing at least 12 dB of gain should use the leveled input
+        // from the start. Language changes also benefit from independent turns.
+        func pass(_ sections: [(range: Range<Int>, boost: Bool)], from base: Double, to end: Double) async throws -> [TranscriptSegment] {
+            var lines: [TranscriptSegment] = []
+            let scale = (end - base) / Double(samples.count)
+            for (range, boost) in sections {
+                try Task.checkCancellation()
+                let source = boost ? windows.samples : samples
+                let part = range == source.indices ? source : Array(source[range])
+                let offset = start + Double(range.lowerBound) / Double(ASRConstants.sampleRate)
+                let decoded = try await decodeParakeet(part, manager: manager, offset: offset) { fraction in
+                    let reached = Double(range.lowerBound) + fraction * Double(range.count)
+                    progressHandler(.engineTranscribing(base + scale * reached))
+                }
+                lines.append(contentsOf: decoded)
+                progressHandler(.engineTranscribing(base + scale * Double(range.upperBound)))
+            }
+            return lines
+        }
+        let turns = ranges.map { (range: $0, boost: true) }
+        let continuous = !separateTurns && samples.count > ASRConstants.maxModelSamples
+        let primary = continuous ? windows.sections(ranges, quiet: quiet) : turns
+        let canSplit = ranges.count > 1 && primary.contains { !$0.boost }
+        var segments = try await pass(primary, from: 0, to: canSplit ? 0.6 : 0.95)
+        if canSplit && (segments.isEmpty || ParakeetLanguage.containsSwitch(in: segments)) {
+            let separated = try await recoverSpeech(after: segments) { try await pass(turns, from: 0.6, to: 0.95) }
+            if !separated.isEmpty { segments = separated }
+        }
+        // The loudest turn can mask the rest of a gap. If we recovered only
+        // part of it, try the smaller uncovered interval once. Never repeat a decode.
+        var attempted = Set<Range<Int>>()
+        for _ in 0..<2 {
+            let before = segments.count
+            let gaps = windows.gaps(in: segments, offset: start)
+            for gap in gaps where attempted.insert(gap).inserted {
+                try Task.checkCancellation()
+                let offset = start + Double(gap.lowerBound) / Double(ASRConstants.sampleRate)
+                let recovered = try await recoverSpeech(after: segments) {
+                    try await decodeParakeet(Array(windows.samples[gap]), manager: manager, offset: offset,
+                                             recovering: true) { _ in }
+                }
+                segments.append(contentsOf: recovered)
+            }
+            if segments.count == before { break }
+            segments.sort { $0.start < $1.start }
+        }
+        progressHandler(.engineTranscribing(1))
+        return ParakeetLanguage.tagging(segments)
+    }
+
+    private func decodeParakeet(
+        _ samples: [Float], manager: AsrManager, offset: Double, recovering: Bool = false,
+        progress: @escaping @Sendable (Double) -> Void
+    ) async throws -> [TranscriptSegment] {
+        // FluidAudio ends its progress stream only for audio over this length.
         let progressTask = samples.count > ASRConstants.maxModelSamples ? Task {
             do {
                 for try await fraction in await manager.transcriptionProgressStream {
-                    progressHandler(.engineTranscribing(fraction))
+                    progress(fraction)
                 }
             } catch {}
         } : nil
@@ -431,8 +564,15 @@ actor LocalTranscriber {
         // Parakeet detects the language itself; pinning one garbled English product names in a Russian call.
         let result = try await manager.transcribe(samples, decoderState: &decoderState, language: nil)
         try Task.checkCancellation()
-        // shortcut: Parakeet returns one fast pass, so cancellation just restarts it; no pass cache until measurements ask for one.
-        return ParakeetLanguage.tagging(Self.segments(from: result))
+        // A retry adds new text. Require a phrase and confidence above FluidAudio's
+        // fallback of 0.5 when token probabilities are missing.
+        if recovering, result.confidence <= 0.5 || CallTranscript.words(result.text).count < 2 { return [] }
+        let duration = Double(samples.count) / Double(ASRConstants.sampleRate)
+        return Self.segments(from: result).compactMap { line in
+            let start = max(0, line.start), end = min(duration, line.end)
+            guard end > start else { return nil }
+            return TranscriptSegment(start: start + offset, end: end + offset, text: line.text, language: nil)
+        }
     }
 
     static func segments(from result: ASRResult) -> [TranscriptSegment] {

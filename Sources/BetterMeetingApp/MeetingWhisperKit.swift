@@ -5,15 +5,60 @@ import WhisperKit
 final class MeetingWhisperKit: WhisperKit {
     /// The caller owns the chunks for one recording. Language and prompt changes don't change its VAD cuts.
     func transcribePass(
-        _ audioArray: [Float], options: DecodingOptions, chunks: inout [AudioChunk]
+        _ speech: SpeechWindows, options: DecodingOptions, chunks: inout [AudioChunk]
     ) async throws -> [TranscriptionResult] {
+        let audioArray = speech.samples
         let window = featureExtractor.windowSamples ?? Constants.defaultWindowSamples
-        guard audioArray.count > window, options.chunkingStrategy == .vad else {
+        guard options.chunkingStrategy == .vad else {
             return try await transcribe(audioArray: audioArray, decodeOptions: options)
+        }
+        // Model windows are zero-padded. Never let a timestamp from the padded
+        // part hide real speech in the next chunk when merging language passes.
+        func trim(_ results: [TranscriptionResult], offset: Int, count: Int) {
+            let rate = Float(WhisperKit.sampleRate)
+            for result in results {
+                var previous: TranscriptionSegment?
+                result.segments = result.segments.compactMap { segment in
+                    guard segment.start.isFinite, segment.end.isFinite else { return nil }
+                    var line = segment
+                    line.start = max(0, line.start)
+                    line.end = min(Float(count) / rate, line.end)
+                    guard line.end > line.start,
+                          speech.hasSpeech(from: offset + Int(line.start * rate),
+                                           to: offset + Int(line.end * rate)) else { return nil }
+                    // A seek can land inside the preceding word. Discard only
+                    // a short, contiguous suffix, never a repeated whole word.
+                    if let previous, line.seek > previous.seek, abs(line.start - previous.end) < 0.02,
+                       line.end - line.start < 0.5 {
+                        let words = CallTranscript.words(line.text)
+                        if words.count == 1, let tail = words.first, tail.count >= 3,
+                           let word = CallTranscript.words(previous.text).last,
+                           word.count > tail.count, word.hasSuffix(tail) { return nil }
+                    }
+                    previous = line
+                    return line
+                }
+            }
         }
         let chunker = VADAudioChunker(vad: voiceActivityDetector)
         if chunks.isEmpty {
-            chunks = try await chunker.chunkAll(audioArray: audioArray, maxChunkLength: window, decodeOptions: options)
+            // Whisper fixes the language for the full chunk. A short turn is
+            // enough to change it, so allow a cut after a 400 ms pause.
+            let ranges = speech.ranges(minimumSeconds: 2, pauseFrames: 20)
+            if ranges.count == 1, audioArray.count <= window {
+                let results = try await transcribe(audioArray: audioArray, decodeOptions: options)
+                trim(results, offset: 0, count: audioArray.count)
+                return results
+            }
+            for range in ranges {
+                try Task.checkCancellation()
+                let part = range == audioArray.indices ? audioArray : Array(audioArray[range])
+                let cuts = try await chunker.chunkAll(audioArray: part, maxChunkLength: window, decodeOptions: options)
+                for cut in cuts {
+                    chunks.append(AudioChunk(seekOffsetIndex: range.lowerBound + cut.seekOffsetIndex,
+                                             audioSamples: cut.audioSamples))
+                }
+            }
         }
         try Task.checkCancellation()
         progress.totalUnitCount = max(progress.totalUnitCount, Int64(chunks.count))
@@ -24,7 +69,12 @@ final class MeetingWhisperKit: WhisperKit {
             seekOffsets: chunks.map(\.seekOffsetIndex))
         // WhisperKit 1.1.1 only logs a failed chunk when joining. Fail the pass before it can save a gap.
         try Task.checkCancellation()
-        for case .failure(let error) in results { throw error }
+        guard results.count == chunks.count else {
+            throw WhisperError.audioProcessingFailed("Missing recognition results for part of the recording")
+        }
+        for (result, chunk) in zip(results, chunks) {
+            trim(try result.get(), offset: chunk.seekOffsetIndex, count: chunk.audioSamples.count)
+        }
         return chunker.updateSeekOffsetsForResults(chunkedResults: results, audioChunks: chunks)
     }
 
@@ -52,19 +102,27 @@ extension WhisperKit {
 
     /// Whisper names a language even for silence, so mostly silent windows are skipped unless all are.
     func languageProbabilities(in samples: [Float], candidates: [String], limit: Int = 12) async throws -> [[String: Float]] {
-        let length = Constants.defaultWindowSamples
+        // Keep the full-window vote for continuous speech. Shorter probes also give
+        // brief language changes a chance to qualify, even on a sub-30-second clip.
         let count = Self.languageWindowCount(samples: samples.count, limit: limit)
-        let windows = (0..<count).lazy.map { index in
-            let start = count > 1 ? index * (samples.count - length) / (count - 1) : 0
-            return Array(samples[start..<min(start + length, samples.count)])
+        var windows: [Range<Int>] = []
+        for length in [Constants.defaultWindowSamples, 8 * WhisperKit.sampleRate] {
+            let n = max(count, min(limit, (samples.count + length - 1) / length))
+            for index in 0..<n {
+                let start = n > 1 ? index * (samples.count - length) / (n - 1) : 0
+                let range = start..<min(start + length, samples.count)
+                if range != windows.last { windows.append(range) }
+            }
         }
-        let detector = voiceActivityDetector ?? EnergyVAD()
+        // Detection must include quieter voices than the normal chunker's pause threshold.
+        let detector = voiceActivityDetector ?? EnergyVAD(energyThreshold: 0.004)
         var remaining = Set(candidates)
         var probabilities: [[String: Float]] = []
-        // Keep only one 30-second window in memory. Use every window if none contains at least 10% speech.
+        // Keep only one window in memory. Use every window if none contains at least 10% speech.
         for includeSilence in [false, true] {
-            for window in windows {
+            for range in windows {
                 try Task.checkCancellation()
+                let window = Array(samples[range])
                 if !includeSilence {
                     let activity = detector.voiceActivity(in: window)
                     guard activity.count(where: { $0 }) * 10 >= activity.count else { continue }

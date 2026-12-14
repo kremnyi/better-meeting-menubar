@@ -56,13 +56,14 @@ final class EngineComparisonTests: XCTestCase {
             let started = Date()
             defer { sampler.cancel() }
             let segments = try await transcriber.transcribe(
-                audioURL: audio, audio: MeetingAudio(url: audio), languages: languages, hints: "", settings: run.settings,
+                audioURL: audio, audio: MeetingAudio(url: audio), languages: languages,
+                hints: environment["BETTER_MEETING_ENGINE_CHECK_HINTS"] ?? "", settings: run.settings,
                 audioReady: nil, progressHandler: { _ in }
             )
             let elapsed = Date().timeIntervalSince(started)
             sampler.cancel()
             let peakMB = await probe.peakMB
-            let lines = segments.map { "[\(Timecode.string($0.start))] \($0.text)" }
+            let lines = segments.map { String(format: "[%.2f–%.2f] %@", $0.start, $0.end, $0.text) }
             let report = """
             # \(run.name)
 

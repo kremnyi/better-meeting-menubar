@@ -44,16 +44,24 @@ enum OwnVoice {
             if let speaker = segment.speaker { seconds[speaker, default: 0] += segment.end - segment.start }
         }
         guard seconds.values.count(where: { $0 >= minimumSeconds }) >= 2,
-              let source = try await microphoneTrack(in: folder) else { return segments }
+              let source = try await microphoneTrack(in: folder),
+              try await source.track.load(.isEnabled) else { return segments }
         let microphone = try await energies(of: source.track, in: source.asset)
         try Task.checkCancellation()
         // A short or muted track cannot identify a speaker. Leave a cached mix on disk.
         guard microphone.count >= minimumOverlap, microphone.contains(where: { $0 > 0 }) else { return segments }
-        return label(segments, microphone: microphone, mix: energies(of: try await mix()))
+        // Audio-only tracks share a timeline. With headphones, the microphone can be
+        // silent during every remote turn, leaving little correlation with the mix.
+        var offset: Int?
+        if source.asset.url.lastPathComponent == CaptureMode.audioOnly.filename {
+            let start = try await source.track.load(.timeRange).start.seconds
+            if start.isFinite, start >= 0 { offset = Int((start * framesPerSecond).rounded()) }
+        }
+        return label(segments, microphone: microphone, mix: energies(of: try await mix()), offset: offset)
     }
 
-    static func label(_ segments: [TranscriptSegment], microphone: [Float], mix: [Float]) -> [TranscriptSegment] {
-        guard let lag = lag(of: microphone, in: mix),
+    static func label(_ segments: [TranscriptSegment], microphone: [Float], mix: [Float], offset: Int? = nil) -> [TranscriptSegment] {
+        guard let lag = offset ?? lag(of: microphone, in: mix),
               let you = speaker(segments, microphone: microphone, mix: mix, lag: lag) else { return segments }
         return segments.map { segment in
             var labeled = segment
@@ -74,15 +82,19 @@ enum OwnVoice {
                 heard += microphone[frame - lag]
                 total += mix[frame]
             }
-            guard total > 0, heard > 0 else { continue }
-            ratios[speaker, default: []].append((10 * log10(heard / total), segment.end - segment.start))
+            guard total > 0 else { continue }
+            // Digital silence is evidence for a remote speaker. Floor the ratio
+            // before taking its logarithm, and never identify faint bleed as You.
+            let ratio = 10 * log10(max(heard / total, 1e-10))
+            ratios[speaker, default: []].append((ratio, segment.end - segment.start))
         }
         guard ratios.count >= 2 else { return nil }
         let medians: [(speaker: Int, ratio: Float)] = ratios.compactMap { speaker, values in
             guard values.reduce(0, { $0 + $1.seconds }) >= minimumSeconds else { return nil }
             return (speaker, weightedMedian(values))
         }.sorted { $0.ratio > $1.ratio }
-        guard medians.count >= 2, medians[0].ratio - medians[1].ratio >= margin else { return nil }
+        guard medians.count >= 2, medians[0].ratio >= -margin,
+              medians[0].ratio - medians[1].ratio >= margin else { return nil }
         return medians[0].speaker
     }
 
@@ -148,7 +160,7 @@ enum OwnVoice {
     }
 
     /// Pearson correlation of a[range] with b[range + shift]. Sums run in index order, so the score does not depend on threads.
-    private static func correlation(_ a: [Float], _ b: [Float], shift: Int, range: Range<Int>) -> Float {
+    static func correlation(_ a: [Float], _ b: [Float], shift: Int, range: Range<Int>) -> Float {
         let count = Float(range.count)
         var sumA: Float = 0, sumB: Float = 0
         for index in range {
@@ -216,22 +228,10 @@ enum OwnVoice {
 
     /// Decodes in pieces, so an hour of microphone never sits in memory as samples.
     static func energies(of track: AVAssetTrack, in asset: AVURLAsset) async throws -> [Float] {
-        try await MeetingAudio.blocking { isCancelled in try readEnergies(of: track, in: asset, isCancelled: isCancelled) }
-    }
-
-    private static func readEnergies(of track: AVAssetTrack, in asset: AVURLAsset, isCancelled: () -> Bool) throws -> [Float] {
-        let reader = try AVAssetReader(asset: asset)
-        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
-            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16_000, AVNumberOfChannelsKey: 1,
-            AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true, AVLinearPCMIsNonInterleaved: false,
-            AVLinearPCMIsBigEndianKey: false,
-        ])
-        guard reader.canAdd(output) else { return [] }
-        var energies = FrameEnergies()
-        try reader.readAudio(from: output, isCancelled: isCancelled) { list, _ in
-            guard let data = list.first?.mData?.assumingMemoryBound(to: Float.self) else { return }
-            energies.append(UnsafeBufferPointer(start: data, count: Int(list[0].mDataByteSize) / MemoryLayout<Float>.size))
+        try await MeetingAudio.blocking { isCancelled in
+            var energies = FrameEnergies()
+            try MeetingAudio.readMono(track, in: asset, isCancelled: isCancelled) { energies.append($0) }
+            return energies.finish()
         }
-        return energies.finish()
     }
 }

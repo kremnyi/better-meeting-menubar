@@ -61,6 +61,83 @@ final class MeetingAudio: Sendable {
         }
     }
 
+    /// Audio-only recordings have two independent sources. A retry normally opens audio.m4a,
+    /// so look for its original too. Never decode a disabled track or a different-length export.
+    func callTracks() async throws -> [Track] {
+        let recording: URL
+        if url.pathExtension == "mov" {
+            recording = url
+        } else if url.lastPathComponent == "audio.m4a" {
+            recording = MeetingArtifacts.recordingURL(in: url.deletingLastPathComponent())
+            guard recording.lastPathComponent == CaptureMode.audioOnly.filename else { return [] }
+        } else {
+            return []
+        }
+        let asset = AVURLAsset(url: recording)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        guard tracks.count == 2 else { return [] }
+        if recording != url {
+            let duration = try await AVURLAsset(url: url).load(.duration).seconds
+            guard abs(try await asset.load(.duration).seconds - duration) < 0.5 else { return [] }
+        }
+        var sources: [Track] = []
+        for track in tracks {
+            guard try await track.load(.isEnabled) else { return [] }
+            let start = try await track.load(.timeRange).start.seconds
+            guard start.isFinite else { return [] }
+            sources.append(Track(asset: asset, track: track, start: max(0, start)))
+        }
+        return sources
+    }
+
+    struct Track {
+        let asset: AVURLAsset
+        let track: AVAssetTrack
+        let start: Double
+
+        func samples() async throws -> [Float] {
+            let seconds = try await track.load(.timeRange).duration.seconds
+            return try await MeetingAudio.blocking { isCancelled in
+                var samples: [Float] = []
+                if seconds.isFinite, seconds > 0 {
+                    samples.reserveCapacity((Int(min(seconds, 3_600)) + 1) * WhisperKit.sampleRate)
+                }
+                try MeetingAudio.readMono(track, in: asset, isCancelled: isCancelled) { samples.append(contentsOf: $0) }
+                return samples
+            }
+        }
+    }
+
+    /// ScreenCaptureKit already mixed the microphone into the screen recording.
+    /// The separate microphone file can recover speech masked by the other side.
+    func screenMicrophone() async throws -> [Float]? {
+        guard url.pathExtension == "mp4" || url.lastPathComponent == "audio.m4a" else { return nil }
+        let file = url.deletingLastPathComponent().appendingPathComponent(CaptureMode.microphoneFilename)
+        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
+        let asset = AVURLAsset(url: file)
+        guard let track = try await asset.loadTracks(withMediaType: .audio).first,
+              try await track.load(.isEnabled) else { return nil }
+        return try await Track(asset: asset, track: track, start: 0).samples()
+    }
+
+    static func readMono(
+        _ track: AVAssetTrack, in asset: AVURLAsset, isCancelled: () -> Bool, consume: (UnsafeBufferPointer<Float>) -> Void
+    ) throws {
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: WhisperKit.sampleRate, AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true, AVLinearPCMIsNonInterleaved: false,
+            AVLinearPCMIsBigEndianKey: false,
+        ])
+        guard reader.canAdd(output) else { throw AudioExtractionError.cannotCreateExporter }
+        try reader.readAudio(from: output, isCancelled: isCancelled) { list, frames in
+            guard let data = list.first?.mData?.assumingMemoryBound(to: Float.self) else {
+                throw AudioExtractionError.cannotCreateExporter
+            }
+            consume(UnsafeBufferPointer(start: data, count: frames))
+        }
+    }
+
     /// Cancelling resumes the caller at once; the work runs on unobserved unless it polls `isCancelled`.
     static func blocking<T: Sendable>(_ work: @escaping @Sendable (_ isCancelled: @Sendable () -> Bool) throws -> T) async throws -> T {
         let state = OSAllocatedUnfairLock(initialState: Waiting<T>())

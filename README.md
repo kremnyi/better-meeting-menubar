@@ -140,8 +140,8 @@ recording runs, the Mac does not sleep from inactivity.
   started, or after 5 minutes when it sent sound before, because noise gates and
   virtual microphones send zeros while you only listen.
 - Local transcription with Parakeet v3 (25 European languages, automatic
-  language detection) or Whisper (more languages, one pass per selected
-  language).
+  language detection) or Whisper (more languages, one pass per language
+  detected from your list).
 - Optional speaker labels (**Speaker 1**, **Speaker 2**) from SpeakerKit. They
   are on by default and describe voices in one meeting, not real names. Your own
   voice is labeled **You** when the microphone alone shows it: on a call, your
@@ -193,6 +193,27 @@ Open **Options** in the bottom-left corner of the menu.
   read meetings.
 - **App & updates**: launch at login, recording time in the menu bar, updates,
   beta releases, and **About Better Meeting**.
+
+### Improving a transcript
+
+- **People talk over each other.** Choose **Parakeet v3** and record audio only.
+  Parakeet can read the microphone and system audio separately. When speaker
+  labels are on, simultaneous lines can show **Microphone** and **System audio**.
+  With a screen recording, the app can recover some missing phrases if it can
+  align the separate microphone file with the mixed audio. Echoes can still
+  cause repeated words. Headphones help.
+- **Names and technical terms.** In **Advanced transcription → Vocabulary**,
+  enter preferred spellings separated by commas, such as `GitHub, RevenueCat`.
+  Both engines can join split names such as “Git Hub”. For a repeated mistake,
+  enter `Jon -> John`. This replaces every matching whole word or phrase,
+  regardless of case. Use it only when the original spelling is always wrong.
+  Whisper also gets the preferred names as hints before it transcribes.
+- **Language changes.** With Whisper, include every language you expect.
+  The app checks short and long samples. A brief switch can still be missed.
+
+Both engines can raise quiet speech in a temporary copy. The recording and
+exported audio stay unchanged. **Re-transcribe…** applies changes to an
+existing meeting and replaces any manual edits to its transcript.
 
 ## Use with AI apps (MCP)
 
@@ -249,8 +270,8 @@ in **Options → Files**. Each meeting has its own folder:
 ```text
 2026-09-04 14.30.00 — Product sync/
 ├── recording.mp4       screen recording (recording.mov for audio-only)
-├── microphone.mov      screen recordings: the microphone alone, for the You label
-├── audio.m4a           audio used for transcription
+├── microphone.mov      screen recordings: microphone for speech recovery and the You label
+├── audio.m4a           mixed audio for playback and transcription
 ├── transcript.md       transcript with timestamps
 ├── transcript.json     timed segments, language tags, speaker IDs
 ├── metadata.json       title, date, duration, settings, status
