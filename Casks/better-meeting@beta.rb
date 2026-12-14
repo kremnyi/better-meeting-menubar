@@ -1,6 +1,6 @@
 cask "better-meeting@beta" do
-  version "0.4.12b8"
-  sha256 "49541a55fb684b3692c91c985b7421ea4f0b2ce75c3db3f3f6695d27663a4d1c"
+  version "0.4.12b9"
+  sha256 "974725112c4d2428299df2f56e7b3ade284164455cb233c4056f09eac7e93428"
 
   url "https://github.com/kremnyi/better-meeting-menubar/releases/download/v#{version}/Better-Meeting-#{version}-arm64.zip"
   name "Better Meeting Beta"
