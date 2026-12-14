@@ -317,7 +317,7 @@ struct MeetingTools {
         var items: [JSON] = []
         var size = 0
         var nextFrom: TimeInterval?
-        for segment in segments where segment.end > from && segment.start <= to {
+        for segment in segments where (segment.end > from || segment.start == from) && segment.start <= to {
             let length = segment.text.utf16.count + 80
             if size + length > limit {
                 nextFrom = segment.start

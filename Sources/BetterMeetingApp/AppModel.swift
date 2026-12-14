@@ -394,6 +394,7 @@ final class AppModel: ObservableObject {
             }
             do {
                 try await download(report)
+                modelDownload = nil
                 modelReady = Self.modelIsCached(speechSettings)
                 await refreshStoredModels()
             } catch {
