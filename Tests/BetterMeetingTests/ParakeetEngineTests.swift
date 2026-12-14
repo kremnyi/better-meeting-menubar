@@ -67,6 +67,12 @@ final class ParakeetEngineTests: XCTestCase {
         XCTAssertEqual(segments.map(\.text), ["Hello world.", "Next sentence"])
         XCTAssertEqual(segments[0].start, 0, accuracy: 0.001)
         XCTAssertEqual(segments[1].start, 3.0, accuracy: 0.001)
+
+        // A quiet ending must not split earlier speech at every pause.
+        let windows = SpeechWindows([Float](repeating: 0, count: 1600))
+        let sections = windows.sections([0..<640, 640..<960, 960..<1600], quiet: [1100..<1500])
+        XCTAssertEqual(sections.map(\.range), [0..<960, 960..<1600])
+        XCTAssertEqual(sections.map(\.boost), [false, true])
     }
 
     func testSegmentsCapLongUnpunctuatedRuns() throws {

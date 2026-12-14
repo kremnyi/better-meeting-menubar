@@ -40,7 +40,7 @@ struct TranscriptionLanguage: RawRepresentable, Hashable {
 }
 
 enum TranscriptionPasses {
-    private static let backend = "WhisperKit-1.1.0-nospeech-3-vad-samples"
+    private static let backend = "WhisperKit-1.1.1-speech-windows-5"
 
     private struct Cache: Codable {
         let model: String
@@ -143,8 +143,14 @@ enum TranscriptionPasses {
                 audioSize: stamp.size, audioModified: stamp.modified, candidates: languages, languages: detected
             )).write(to: detectionURL, options: .atomic)
         }
-        return merge(segments, singlePass: total == 1, noSpeechThreshold: settings.noSpeechThreshold,
-                     logProbThreshold: settings.logProbThreshold).map(\.transcript)
+        var lines = merge(segments, singlePass: total == 1, noSpeechThreshold: settings.noSpeechThreshold,
+                          logProbThreshold: settings.logProbThreshold).map(\.transcript)
+        // Two language passes can agree on several words while disagreeing on
+        // the sentence boundary. Retain the shared phrase only once.
+        for i in lines.indices.dropLast() where lines[i].language != lines[i + 1].language {
+            if let prefix = CallTranscript.prefix(of: lines[i], before: lines[i + 1]) { lines[i] = prefix }
+        }
+        return lines
     }
 
     static func withoutSilence(_ segments: [ScoredSegment], noSpeechThreshold: Float, logProbThreshold: Float) -> [ScoredSegment] {
@@ -188,6 +194,11 @@ enum TranscriptionPasses {
             seen.removeAll(keepingCapacity: true)
             for index in open {
                 let segment = segments[index]
+                // A different pass can return the very same sentence with a longer trailing pause.
+                // Its extra second isn't new speech, even when it would qualify as a reserve line.
+                if let last = merged.last, segment.lang != last.lang,
+                   last.end - max(last.start, segment.start) > (last.end - last.start) / 2,
+                   CallTranscript.sameLine(last.text, segment.text) { continue }
                 if segment.start < cursor, segment.end - cursor >= 1 { reserve = preferred(reserve, segment) }
                 guard !seen.contains(segment.lang), segment.start >= cursor || addsSpeech(segment, after: merged) else { continue }
                 seen.insert(segment.lang)

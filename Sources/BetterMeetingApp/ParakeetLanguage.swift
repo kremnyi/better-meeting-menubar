@@ -25,6 +25,17 @@ enum ParakeetLanguage {
         return recognizer.dominantLanguage == .english ? "en" : nil
     }
 
+    static func containsSwitch(in segments: [TranscriptSegment]) -> Bool {
+        let recognizer = NLLanguageRecognizer()
+        var first: String?
+        for segment in segments {
+            guard let language = tag(segment.text, recognizer: recognizer) else { continue }
+            if let first, first != language { return true }
+            first = language
+        }
+        return false
+    }
+
     static func tagging(_ segments: [TranscriptSegment]) -> [TranscriptSegment] {
         let recognizer = NLLanguageRecognizer()
         return segments.map { segment in

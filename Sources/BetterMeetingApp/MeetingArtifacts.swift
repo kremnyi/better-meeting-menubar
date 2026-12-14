@@ -1,15 +1,23 @@
 import Foundation
 
 struct TranscriptSegment: Codable, Equatable, Sendable {
+    enum Source: String, Codable {
+        case microphone = "Microphone"
+        case system = "System audio"
+    }
+
     let start: TimeInterval
     let end: TimeInterval
-    let text: String
+    var text: String
     let language: String?
     var speaker: Int? = nil
     /// The speaker is the user: the microphone alone carries this voice. Saved only when true.
     var you: Bool? = nil
+    // The mixed audio cannot identify both simultaneous voices. Keep the known source instead.
+    var source: Source? = nil
 
     var speakerLabel: String? {
+        if let source { return source.rawValue }
         guard let speaker, speaker >= 0 else { return nil }
         return you == true ? "You" : "Speaker \(speaker + 1)"
     }

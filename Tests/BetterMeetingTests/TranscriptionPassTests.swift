@@ -38,6 +38,9 @@ final class TranscriptionPassTests: XCTestCase {
     }
 
     func testMergeSkipsSentencesAnotherPassAlreadyCovered() {
+        let earlier = ScoredSegment(start: 0, end: 4, text: "Ready to ship.", lang: "en", score: -0.1, nospeech: 0)
+        let repeated = ScoredSegment(start: 0, end: 5.2, text: "Ready to ship!", lang: "uk", score: -0.2, nospeech: 0)
+        XCTAssertEqual(TranscriptionPasses.merge([earlier, repeated]), [earlier])
         // The longer copy of the same sentence outscores the next sentence but adds only half a second.
         let merged = TranscriptionPasses.merge([
             segment(3, 9.5, "en", -0.2), segment(3, 10, "uk", -0.25), segment(10, 16, "ru", -0.3)
@@ -315,7 +318,7 @@ final class TranscriptionPassTests: XCTestCase {
         let samples = [Float](repeating: 0, count: WhisperKit.sampleRate * 70)
         var chunks: [AudioChunk] = []
         do {
-            let results = try await whisper.transcribePass(samples, options: SpeechSettings().decodingOptions(language: "en"), chunks: &chunks)
+            let results = try await whisper.transcribePass(SpeechWindows(samples), options: SpeechSettings().decodingOptions(language: "en"), chunks: &chunks)
             XCTFail("A failed chunk must fail the pass, not save a transcript with a gap: \(results.count) results")
         } catch WhisperError.modelsUnavailable {}
         XCTAssertGreaterThan(chunks.count, 1)
@@ -370,6 +373,17 @@ final class TranscriptionPassTests: XCTestCase {
     }
 
     func testVocabularyChangesInvalidatePassCache() async throws {
+        let vocabulary = TranscriptVocabulary("GitHub, C++, Джон -> John, Лі -> Lee")
+        XCTAssertEqual(vocabulary.prompt, "GitHub, C++, John, Lee")
+        let line = TranscriptSegment(start: 1, end: 3, text: "Джон і Лі: git hub, c++, Ліна.", language: "uk", speaker: 2)
+        var corrected = line
+        corrected.text = "John і Lee: GitHub, C++, Ліна."
+        XCTAssertEqual(vocabulary.apply(to: [line]), [corrected])
+        let names = TranscriptSegment(start: 0, end: 2, text: "Jon and Jonathan", language: "en")
+        for hints in ["Jon -> John, Jonathan -> Jon", "Jonathan -> Jon, Jon -> John"] {
+            XCTAssertEqual(TranscriptVocabulary(hints).apply(to: [names]).first?.text, "John and Jon",
+                           "Explicit corrections take priority over capitalization and apply only once")
+        }
         let root = temporaryRoot()
         let audio = root.appendingPathComponent("audio.m4a")
         try Data([1]).write(to: audio)

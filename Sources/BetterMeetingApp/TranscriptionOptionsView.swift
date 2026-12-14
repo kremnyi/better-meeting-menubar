@@ -406,7 +406,7 @@ struct AdvancedTranscriptionView: View {
             HStack(spacing: 6) {
                 Text(caption)
                     .wrappingCaption()
-                HelpPopover(text: "The engine picks speed or accuracy; the model trades memory for quality; vocabulary and decoding help Whisper with names and noisy audio. Defaults suit most meetings.")
+                HelpPopover(text: "Vocabulary sets preferred spellings for both engines. Whisper also uses the names as hints while listening.")
                 Spacer(minLength: 0)
             }
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
@@ -436,19 +436,24 @@ struct AdvancedTranscriptionView: View {
                         Text("")
                         Text(settings.model.detail + " Downloads once, then works offline.").wrappingCaption()
                     }
-                    GridRow {
-                        Text("Vocabulary")
-                        TextField("Names and terms (optional)", text: $hints)
-                            .textFieldStyle(.roundedBorder)
-                            .help("Comma-separated names, companies, or technical terms to help Whisper recognize them")
-                    }
+                }
+                GridRow {
+                    Text("Vocabulary")
+                    TextField("GitHub, Jon -> John", text: $hints)
+                        .textFieldStyle(.roundedBorder)
+                        .help("Separate names with commas. Use Jon -> John to correct every occurrence of Jon.")
+                }
+                GridRow {
+                    Text("")
+                    Text("Separate names with commas. Use heard -> correct for a repeated mistake.")
+                        .wrappingCaption()
                 }
                 GridRow {
                     Toggle("Add speaker labels", isOn: Binding(
                         get: { settings.speakerLabels == true },
                         set: { settings.speakerLabels = $0 }
                     ))
-                    .setting(help: "Adds Speaker 1, Speaker 2… after transcription. Downloads about 11 MB once, takes longer, and needs review.")
+                    .setting(help: "Adds speaker numbers. Overlapping voices may show Microphone or System audio. Downloads about 11 MB once. Check labels for mistakes.")
                     .toggleStyle(.checkbox)
                     .gridCellColumns(2)
                 }
@@ -489,7 +494,7 @@ struct AdvancedTranscriptionView: View {
                     .padding(.top, 2)
                 }
             } else {
-                Text("Parakeet detects each language automatically. Languages, vocabulary, and decoding options apply to Whisper only.")
+                Text("Parakeet detects languages automatically. Only Whisper uses the language list and decoding options.")
                     .wrappingCaption()
             }
             Divider()
