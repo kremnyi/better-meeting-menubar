@@ -91,6 +91,9 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
     // ScreenCaptureKit normally reports a recording output within a second. A minute is far beyond that, so only a callback
     // that will never come ends the wait.
     var callbackTimeout: Duration = .seconds(60)
+    // Clean-up waits this long before a second stop attempt, and twice as long before the third.
+    var stopRetryDelay: Duration = .seconds(2)
+    private static let log = Logger(subsystem: "com.kremnyi.bettermeeting", category: "MeetingRecorder")
     // ScreenCaptureKit finishes the MP4 only after capture stops, and the time grows with its length: a 23-minute recording
     // took 82 seconds. The file wait adds a quarter of the recorded time to callbackTimeout.
     private var stopTimeout: Duration {
@@ -274,7 +277,8 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
             Task {
                 do {
                     captureStopped = true
-                    try await stopCapture(stream)
+                    // macOS can stop the stream from its screen-sharing menu just before this stop reaches it.
+                    do { try await stopCapture(stream) } catch let error where Self.isAlreadyStopped(error) {}
                     guard stream === self.stream, stopContinuation != nil else { return }
                     if let output = recordingOutput {
                         // The stream is already stopped, so the next recording can start while ScreenCaptureKit finishes
@@ -442,7 +446,8 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
         Task {
             if error != nil, !captureStopped, let stream {
                 captureStopped = true
-                try? await stopCapture(stream)
+                // Clean-up retries a stop that failed here.
+                do { try await stopCapture(stream) } catch { captureStopped = Self.isAlreadyStopped(error) }
             }
             // The capture queue can still hold its last buffers when capture ends. A writer or queue that never
             // answers must not hold the stop forever.
@@ -531,13 +536,41 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
         if let activity = sleepActivity.take() { ProcessInfo.processInfo.endActivity(activity) }
         let startTask = startCaptureTask.take()
         guard let previousStream else { return }
-        // Settle the start task first so stopCapture never overlaps a
-        // still-in-flight startCapture when an early delegate failure triggers cleanUp.
-        // A startCapture that never returns must not keep the stream running, so the wait is bounded.
-        Task { [stopCapture, callbackTimeout] in
-            if let startTask { _ = await Self.wait(for: startTask, atMost: callbackTimeout) }
-            try? await stopCapture(previousStream)
+        // Settle the start task first so stopCapture never overlaps a still-in-flight startCapture when a start
+        // timeout or an early output or writer failure triggers cleanUp. A stream that reported its own stop is skipped.
+        // A startCapture that never returns must not keep the stream running, so the wait is bounded. A start that
+        // outlives the wait can still begin capture after the stop, so the stream is stopped again when that start ends.
+        Task { [stopCapture, callbackTimeout, stopRetryDelay] in
+            var startStillRunning = false
+            if let startTask { startStillRunning = await Self.wait(for: startTask, atMost: callbackTimeout) == nil }
+            await Self.stop(previousStream, with: stopCapture, retryDelay: stopRetryDelay)
+            guard startStillRunning, let startTask else { return }
+            await startTask.value
+            await Self.stop(previousStream, with: stopCapture, retryDelay: stopRetryDelay)
         }
+    }
+
+    /// Nothing tracks a stream after clean-up, so a failed stop would leave it capturing: the stop is tried three times.
+    /// A stream that is already stopped counts as stopped.
+    private static func stop(
+        _ stream: SCStream, with stopCapture: (SCStream) async throws -> Void, retryDelay: Duration
+    ) async {
+        for attempt in 1...3 {
+            do {
+                try await stopCapture(stream)
+                return
+            } catch {
+                if isAlreadyStopped(error) { return }
+                guard attempt < 3 else { return log.error("Capture did not stop: \(error as NSError, privacy: .public)") }
+                try? await Task.sleep(for: retryDelay * attempt)
+            }
+        }
+    }
+
+    /// ScreenCaptureKit's answer to a stop of a stream that is not running.
+    private static func isAlreadyStopped(_ error: Error) -> Bool {
+        let error = error as NSError
+        return error.domain == SCStreamErrorDomain && error.code == SCStreamError.Code.attemptToStopStreamState.rawValue
     }
 
     /// A timeout releases the caller but leaves the writer free to finish the recording.

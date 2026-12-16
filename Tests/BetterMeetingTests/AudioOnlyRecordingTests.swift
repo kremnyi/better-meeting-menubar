@@ -202,6 +202,87 @@ final class AudioOnlyRecordingTests: XCTestCase {
     }
 
     @MainActor
+    func testFailedStopIsRetriedUntilCaptureStops() async throws {
+        struct StopFailure: Error {}
+        let root = temporaryRoot()
+        // Errors in call order; later calls succeed. The first call is the user's stop. An audio-only stop tries once more
+        // before it finishes the file; the remaining calls are clean-up retries.
+        let cases: [(name: String, mode: CaptureMode, errors: [Error], calls: Int)] = [
+            ("retry succeeds", .screen, [StopFailure(), StopFailure()], 3),
+            ("already stopped", .screen, [StopFailure(), SCStreamError(.attemptToStopStreamState)], 2),
+            ("every retry fails", .screen, [StopFailure(), StopFailure(), StopFailure(), StopFailure()], 4),
+            ("audio only", .audioOnly, [StopFailure(), StopFailure(), StopFailure()], 4),
+        ]
+        for (index, (name, mode, errors, expected)) in cases.enumerated() {
+            let recorder = MeetingRecorder()
+            recorder.stopRetryDelay = .milliseconds(10)
+            recorder.startCapture = { _ in
+                if let output = recorder.recordingOutput { recorder.recordingOutputDidStartRecording(output) }
+            }
+            let calls = OSAllocatedUnfairLock(initialState: 0)
+            let attempted = expectation(description: "\(name): every stop attempt is made")
+            attempted.expectedFulfillmentCount = expected
+            recorder.stopCapture = { _ in
+                let call = calls.withLock { $0 += 1; return $0 }
+                attempted.fulfill()
+                if call <= errors.count { throw errors[call - 1] }
+            }
+            let stream = SCStream(filter: SCContentFilter(), configuration: SCStreamConfiguration(), delegate: nil)
+            try await recorder.begin(stream, to: root.appendingPathComponent("\(index)-\(mode.filename)"), microphone: nil, mode: mode)
+            do {
+                try await recorder.stop().value
+                XCTFail("\(name): the failed stop must be reported")
+            } catch is StopFailure {}
+            await fulfillment(of: [attempted], timeout: 5)
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertEqual(calls.withLock { $0 }, expected, "\(name): no attempt may follow the last one")
+        }
+
+        // macOS can stop the stream from its screen-sharing menu just before the user's stop reaches it.
+        let recorder = MeetingRecorder()
+        recorder.startCapture = { _ in
+            recorder.recordingOutputDidStartRecording(try XCTUnwrap(recorder.recordingOutput))
+        }
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        recorder.stopCapture = { _ in
+            calls.withLock { $0 += 1 }
+            throw SCStreamError(.attemptToStopStreamState)
+        }
+        let stream = SCStream(filter: SCContentFilter(), configuration: SCStreamConfiguration(), delegate: nil)
+        try await recorder.begin(stream, to: root.appendingPathComponent("stopped-by-macos.mp4"), microphone: nil, mode: .screen)
+        let output = try XCTUnwrap(recorder.recordingOutput)
+        let file = try await recorder.stop()
+        recorder.recordingOutputDidFinishRecording(output)
+        try await file.value
+        XCTAssertEqual(calls.withLock { $0 }, 1, "A stream that is already stopped needs no other stop")
+    }
+
+    @MainActor
+    func testStartThatFinishesAfterTheTimedOutStopIsStoppedAgain() async throws {
+        let recorder = MeetingRecorder()
+        recorder.callbackTimeout = .milliseconds(100)
+        let events = OSAllocatedUnfairLock(initialState: [String]())
+        recorder.startCapture = { _ in
+            // Ends after the start timeout and after clean-up stopped waiting for it.
+            try await Task.sleep(for: .seconds(1))
+            events.withLock { $0.append("started") }
+        }
+        let stopped = expectation(description: "the stream is stopped before and after the late start")
+        stopped.expectedFulfillmentCount = 2
+        recorder.stopCapture = { _ in
+            events.withLock { $0.append("stop") }
+            stopped.fulfill()
+        }
+        let stream = SCStream(filter: SCContentFilter(), configuration: SCStreamConfiguration(), delegate: nil)
+        do {
+            try await recorder.begin(stream, to: temporaryRoot().appendingPathComponent("recording.mov"), microphone: nil, mode: .audioOnly)
+            XCTFail("A slow start must time out")
+        } catch RecorderError.startTimedOut {}
+        await fulfillment(of: [stopped], timeout: 5)
+        XCTAssertEqual(events.withLock { $0 }, ["stop", "started", "stop"], "Capture that begins after the stop must be stopped again")
+    }
+
+    @MainActor
     func testLateResultOfATimedOutStartDoesNotSettleTheNextStart() async throws {
         let root = temporaryRoot()
         let recorder = MeetingRecorder()
