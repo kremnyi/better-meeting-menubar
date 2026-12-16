@@ -58,10 +58,13 @@ final class MeetingWhisperKit: WhisperKit {
                 let part = range == audioArray.indices ? audioArray : Array(audioArray[range])
                 let cuts = try await chunker.chunkAll(audioArray: part, maxChunkLength: window, decodeOptions: options)
                 for cut in cuts {
-                    chunks.append(AudioChunk(seekOffsetIndex: range.lowerBound + cut.seekOffsetIndex,
-                                             audioSamples: cut.audioSamples))
+                    let offset = range.lowerBound + cut.seekOffsetIndex
+                    // trim() would drop every line from room tone alone, so don't pay to decode it.
+                    guard speech.hasSound(from: offset, to: offset + cut.audioSamples.count) else { continue }
+                    chunks.append(AudioChunk(seekOffsetIndex: offset, audioSamples: cut.audioSamples))
                 }
             }
+            guard !chunks.isEmpty else { return [] }
         }
         try Task.checkCancellation()
         progress.totalUnitCount = max(progress.totalUnitCount, Int64(chunks.count))

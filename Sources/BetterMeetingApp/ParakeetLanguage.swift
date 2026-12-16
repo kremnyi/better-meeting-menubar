@@ -25,22 +25,33 @@ enum ParakeetLanguage {
         return recognizer.dominantLanguage == .english ? "en" : nil
     }
 
+    /// NaturalLanguage has no Slovenian, Estonian, Latvian, Lithuanian or Maltese. It labels their
+    /// lines as a neighbour, confidently but not always the same one, so a guess of one of these
+    /// counts as one shared language. The list comes from probing meeting sentences in those five.
+    /// shortcut: a switch between two of them (Polish and Czech, say) is found only when `tag`
+    /// or the Greek script also names a language.
+    private static let neighbours: Set<String> = ["cs", "sk", "hr", "pl", "fi", "hu", "nl", "sv"]
+
+    /// Turn-splitting also runs on switches beyond Ukrainian, Russian and English.
     static func containsSwitch(in segments: [TranscriptSegment]) -> Bool {
         let recognizer = NLLanguageRecognizer()
-        var first: String?
+        var seen = Set<String>()
         for segment in segments {
-            guard let language = switchLanguage(of: segment.text, recognizer: recognizer) else { continue }
-            if let first, first != language { return true }
-            first = language
+            let text = segment.text
+            guard let language = tag(text, recognizer: recognizer) ?? greek(text)
+                ?? guess(text, recognizer: recognizer).map({ neighbours.contains($0) ? "neighbour" : $0 }) else { continue }
+            seen.insert(language)
+            if seen.count > 1 { return true }
         }
         return false
     }
 
-    /// Detect any of Parakeet's 25 languages with high confidence so turn-splitting
-    /// runs on language switches beyond Ukrainian, Russian and English too.
-    private static func switchLanguage(of text: String, recognizer: NLLanguageRecognizer) -> String? {
-        if let tagged = tag(text, recognizer: recognizer) { return tagged }
-        if text.unicodeScalars.contains(where: { (0x0370...0x03FF).contains($0.value) }) { return "el" }
+    private static func greek(_ text: String) -> String? {
+        text.unicodeScalars.contains(where: { (0x0370...0x03FF).contains($0.value) }) ? "el" : nil
+    }
+
+    /// Any of Parakeet's 25 languages, when NaturalLanguage is confident.
+    private static func guess(_ text: String, recognizer: NLLanguageRecognizer) -> String? {
         let words = text.lowercased().split { !$0.isLetter && $0 != "'" && $0 != "’" }
         guard words.count >= 4 else { return nil }
         recognizer.reset()

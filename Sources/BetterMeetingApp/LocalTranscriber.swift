@@ -68,7 +68,7 @@ actor LocalTranscriber {
         return hasModelFiles(in: folder) ? folder : nil
     }
 
-    static func cachedParakeetModels(in downloadBase: URL = defaultDownloadBase, model: ParakeetModel = .ultra) -> Bool {
+    static func cachedParakeetModels(in downloadBase: URL = defaultDownloadBase, model: ParakeetModel) -> Bool {
         AsrModels.modelsExist(at: parakeetDirectory(model, in: downloadBase), version: model.asrVersion)
             && (try? Data(contentsOf: parakeetVocabulary(model, in: downloadBase))).map(validParakeetVocabulary) == true
     }
@@ -85,7 +85,7 @@ actor LocalTranscriber {
     }
 
     /// Only a malformed vocabulary is removed (FluidAudio fetches it again); read failures and cancellation keep the cache.
-    func repairParakeetVocabulary(model: ParakeetModel = .ultra) throws {
+    func repairParakeetVocabulary(model: ParakeetModel) throws {
         try Task.checkCancellation()
         let vocabulary = Self.parakeetVocabulary(model, in: downloadBase)
         guard FileManager.default.fileExists(atPath: vocabulary.path) else { return }
@@ -318,7 +318,7 @@ actor LocalTranscriber {
     }
 
     func prepareParakeet(
-        model: ParakeetModel = .ultra,
+        model: ParakeetModel,
         progressHandler: @escaping @Sendable (LocalTranscriptionProgress) -> Void
     ) async throws -> AsrManager {
         if let parakeet, parakeet.model == model { return parakeet.manager }
@@ -365,57 +365,73 @@ actor LocalTranscriber {
         activeTranscriptions += 1
         defer { activeTranscriptions -= 1 }
         let vocabulary = TranscriptVocabulary(hints)
+        let labelSources = settings.speakerLabels == true
         let segments: [TranscriptSegment]
         switch settings.selectedEngine {
         case .parakeet:
-            segments = try await transcribeParakeet(
-                audio: audio, model: settings.selectedParakeetModel, labelSources: settings.speakerLabels == true,
-                progressHandler: progressHandler
-            )
+            let model = settings.selectedParakeetModel
+            segments = try await transcribeCall(audio: audio, labelSources: labelSources, progressHandler: progressHandler) {
+                input, start, part, progress in
+                try await transcribeParakeet(input, model: model, start: start, separateTurns: part.separateTurns,
+                                             progressHandler: progress)
+            }
         case .whisper:
-            segments = try await transcribeWhisperCall(
-                audioURL: audioURL, audio: audio, languages: languages, hints: vocabulary.prompt,
-                settings: settings, audioReady: audioReady, progressHandler: progressHandler
-            )
+            let hints = vocabulary.prompt
+            segments = try await transcribeCall(audio: audio, labelSources: labelSources, progressHandler: progressHandler) {
+                input, start, part, progress in
+                // Each track keeps its own pass cache next to the shared audio file.
+                try await transcribeWhisperSamples(
+                    input, start: start, audioURL: audioURL,
+                    cachePrefix: part == .system ? "system_" : part.isMicrophone ? "mic_" : "",
+                    languages: languages, hints: hints, settings: settings,
+                    audioReady: part.isMicrophone ? nil : audioReady, progressHandler: progress
+                )
+            }
         }
         try Task.checkCancellation()
         return vocabulary.apply(to: segments)
     }
 
-    private func transcribeWhisperCall(
-        audioURL: URL,
-        audio: MeetingAudio,
-        languages: [String],
-        hints: String,
-        settings: SpeechSettings,
-        audioReady: (@Sendable () async throws -> Void)?,
-        progressHandler: @escaping @Sendable (LocalTranscriptionProgress) -> Void
+    /// What one decode of a call covers. The sidecar is the microphone file of a screen
+    /// recording, whose mix already holds the microphone voice.
+    private enum CallPart {
+        case system, microphone, mix, mixWithSidecar, sidecar
+
+        var isMicrophone: Bool { self == .microphone || self == .sidecar }
+        /// A rolling decode of a mix that holds both voices can join the start of one turn to the
+        /// end of another, hiding the microphone words.
+        var separateTurns: Bool { self == .mixWithSidecar || self == .sidecar }
+    }
+
+    /// Both engines decode a call the same way. AudioOnlyRecording writes system audio first, then
+    /// microphone: decode them in turn, so simultaneous voices don't mask each other and at most one
+    /// isolated track is held. A missing, disabled or unreadable source must not prevent use of the mix.
+    private func transcribeCall(
+        audio: MeetingAudio, labelSources: Bool,
+        progressHandler: @escaping @Sendable (LocalTranscriptionProgress) -> Void,
+        decode: (SpeechWindows, _ start: Double, CallPart, _ progress: @escaping @Sendable (LocalTranscriptionProgress) -> Void)
+            async throws -> [TranscriptSegment]
     ) async throws -> [TranscriptSegment] {
         func half(_ index: Int) -> @Sendable (LocalTranscriptionProgress) -> Void {
             { progress in
-                if case .transcribing(let fraction, let language, let pass, let total) = progress {
+                switch progress {
+                case .transcribing(let fraction, let language, let pass, let total):
                     progressHandler(.transcribing((Double(index) + fraction) / 2, language: language, pass: pass, total: total))
-                } else {
+                case .engineTranscribing(let fraction):
+                    progressHandler(.engineTranscribing((Double(index) + (fraction ?? 0)) / 2))
+                default:
                     progressHandler(progress)
                 }
             }
         }
-        let labelSources = settings.speakerLabels == true
-        // AudioOnlyRecording writes system audio first, then microphone. Decode them independently
-        // so simultaneous voices don't mask each other.
         if let tracks = try? await audio.callTracks(), tracks.count == 2 {
             var sources: [(lines: [TranscriptSegment], signal: CallTranscript.Signal)] = []
-            let prefixes = ["system_", "mic_"]
-            for (index, track) in tracks.enumerated() {
+            for (part, track) in zip([CallPart.system, .microphone], tracks) {
                 try Task.checkCancellation()
                 guard let samples = try? await track.samples(), !samples.isEmpty else { break }
-                let raw = SpeechWindows(samples)
-                let lines = try await transcribeWhisperSamples(
-                    raw, start: track.start, audioURL: audioURL, cachePrefix: prefixes[index],
-                    languages: languages, hints: hints, settings: settings,
-                    audioReady: index == 0 ? audioReady : nil, progressHandler: half(index)
-                )
-                sources.append((lines, CallTranscript.Signal(raw, start: track.start)))
+                let input = SpeechWindows(samples)
+                let lines = try await decode(input, track.start, part, half(sources.count))
+                sources.append((lines, CallTranscript.Signal(input, start: track.start)))
             }
             if sources.count == 2 {
                 return CallTranscript.merge(system: sources[0].lines, microphone: sources[1].lines, labelSources: labelSources,
@@ -426,25 +442,13 @@ actor LocalTranscriber {
         let mix = SpeechWindows(try await audio.load())
         if let mic = try? await audio.screenMicrophone(),
            let aligned = CallTranscript.alignedMicrophone(mic, in: mix) {
-            let primary = try await transcribeWhisperSamples(
-                mix, start: 0, audioURL: audioURL, cachePrefix: "",
-                languages: languages, hints: hints, settings: settings,
-                audioReady: audioReady, progressHandler: half(0)
-            )
+            let primary = try await decode(mix, 0, .mixWithSidecar, half(0))
             let extra = try await recoverSpeech(after: primary) {
-                try await transcribeWhisperSamples(
-                    SpeechWindows(aligned.samples), start: aligned.start, audioURL: audioURL, cachePrefix: "mic_",
-                    languages: languages, hints: hints, settings: settings,
-                    audioReady: nil, progressHandler: half(1)
-                )
+                try await decode(SpeechWindows(aligned.samples), aligned.start, .sidecar, half(1))
             }
             return CallTranscript.merge(system: primary, microphone: extra, labelSources: labelSources, alreadyMixed: true)
         }
-        return try await transcribeWhisperSamples(
-            mix, start: 0, audioURL: audioURL, cachePrefix: "",
-            languages: languages, hints: hints, settings: settings,
-            audioReady: audioReady, progressHandler: progressHandler
-        )
+        return try await decode(mix, 0, .mix, progressHandler)
     }
 
     private func transcribeWhisperSamples(
@@ -527,52 +531,6 @@ actor LocalTranscriber {
         }
     }
 
-    private func transcribeParakeet(
-        audio: MeetingAudio, model: ParakeetModel, labelSources: Bool,
-        progressHandler: @escaping @Sendable (LocalTranscriptionProgress) -> Void
-    ) async throws -> [TranscriptSegment] {
-        func half(_ index: Int) -> @Sendable (LocalTranscriptionProgress) -> Void {
-            { progress in
-                if case .engineTranscribing(let fraction) = progress {
-                    progressHandler(.engineTranscribing((Double(index) + (fraction ?? 0)) / 2))
-                } else {
-                    progressHandler(progress)
-                }
-            }
-        }
-        // AudioOnlyRecording writes system audio first, then microphone. Decode them in turn
-        // so we hold at most one isolated track in addition to the mix used for speaker labels.
-        if let tracks = try? await audio.callTracks(), tracks.count == 2 {
-            var sources: [(lines: [TranscriptSegment], signal: CallTranscript.Signal)] = []
-            for (index, track) in tracks.enumerated() {
-                try Task.checkCancellation()
-                guard let samples = try? await track.samples(), !samples.isEmpty else { break }
-                let input = SpeechWindows(samples)
-                let lines = try await transcribeParakeet(input, model: model, start: track.start, progressHandler: half(index))
-                sources.append((lines, CallTranscript.Signal(input, start: track.start)))
-            }
-            if sources.count == 2 {
-                return CallTranscript.merge(system: sources[0].lines, microphone: sources[1].lines, labelSources: labelSources,
-                                            signals: (sources[0].signal, sources[1].signal))
-            }
-        }
-        // A missing, disabled or unreadable source must not prevent use of the normal mix.
-        try Task.checkCancellation()
-        let mix = SpeechWindows(try await audio.load())
-        if let mic = try? await audio.screenMicrophone(),
-           let aligned = CallTranscript.alignedMicrophone(mic, in: mix) {
-            // The mix already contains both voices. A rolling decode can join the
-            // start of one turn to the end of another, hiding the microphone words.
-            let primary = try await transcribeParakeet(mix, model: model, start: 0, separateTurns: true, progressHandler: half(0))
-            let extra = try await recoverSpeech(after: primary) {
-                try await transcribeParakeet(SpeechWindows(aligned.samples), model: model, start: aligned.start, separateTurns: true,
-                                             progressHandler: half(1))
-            }
-            return CallTranscript.merge(system: primary, microphone: extra, labelSources: labelSources, alreadyMixed: true)
-        }
-        return try await transcribeParakeet(mix, model: model, start: 0, progressHandler: progressHandler)
-    }
-
     /// An extra attempt must not lose a completed decode. Cancellation still stops the whole job.
     private func recoverSpeech(
         after primary: [TranscriptSegment], _ attempt: () async throws -> [TranscriptSegment]
@@ -587,7 +545,7 @@ actor LocalTranscriber {
     }
 
     private func transcribeParakeet(
-        _ input: SpeechWindows, model: ParakeetModel, start: Double, separateTurns: Bool = false,
+        _ input: SpeechWindows, model: ParakeetModel, start: Double, separateTurns: Bool,
         progressHandler: @escaping @Sendable (LocalTranscriptionProgress) -> Void
     ) async throws -> [TranscriptSegment] {
         try Task.checkCancellation()

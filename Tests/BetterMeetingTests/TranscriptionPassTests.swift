@@ -107,6 +107,34 @@ final class TranscriptionPassTests: XCTestCase {
         XCTAssertEqual(WhisperKit.languageWindowCount(samples: 0, limit: 12), 0)
     }
 
+    /// Whisper decodes the system and microphone tracks of one recording. Each must read back only its own passes.
+    func testCallTracksKeepSeparatePassCaches() async throws {
+        let root = temporaryRoot()
+        let audio = root.appendingPathComponent("audio.m4a")
+        try Data([1]).write(to: audio)
+        let tracks: [(prefix: String, language: String, start: Double)] = [("system_", "en", 0), ("mic_", "uk", 10)]
+        for track in tracks {
+            _ = try await TranscriptionPasses.run(
+                audioURL: audio, languages: ["en", "uk"], cachePrefix: track.prefix,
+                detectLanguages: { [[track.language: 1]] }, progressHandler: { _ in }
+            ) { options, _ in
+                [self.segment(track.start, track.start + 2, options.language ?? "", -0.2)]
+            }
+        }
+        for track in tracks {
+            let cached = try await TranscriptionPasses.run(
+                audioURL: audio, languages: ["en", "uk"], cachePrefix: track.prefix,
+                detectLanguages: { XCTFail("\(track.prefix) must reuse its language choice"); return [] },
+                progressHandler: { _ in }
+            ) { _, _ in
+                XCTFail("\(track.prefix) must reuse its own passes")
+                return []
+            }
+            XCTAssertEqual(cached.map(\.start), [track.start], track.prefix)
+            XCTAssertEqual(cached.map(\.language), [track.language], track.prefix)
+        }
+    }
+
     func testSinglePassDropsSilenceButKeepsEveryOtherLine() async throws {
         let root = temporaryRoot()
         let audio = root.appendingPathComponent("audio.m4a")
@@ -315,10 +343,16 @@ final class TranscriptionPassTests: XCTestCase {
     func testFailedWhisperChunkFailsThePass() async throws {
         // Without model files every 30 s chunk fails; WhisperKit only logs a failed chunk and returns the others.
         let whisper = try await MeetingWhisperKit(verbose: false, load: false, download: false)
-        let samples = [Float](repeating: 0, count: WhisperKit.sampleRate * 70)
+        let options = SpeechSettings().decodingOptions(language: "en")
+        // Room tone below -50 dBFS can only give lines that trim() drops, so it never reaches the model.
+        var silentChunks: [AudioChunk] = []
+        let silent = (0..<(WhisperKit.sampleRate * 70)).map { Float(0.002 * sin(Double($0) * 0.1)) }
+        let none = try await whisper.transcribePass(SpeechWindows(silent), options: options, chunks: &silentChunks)
+        XCTAssertTrue(none.isEmpty && silentChunks.isEmpty)
+        let samples = (0..<(WhisperKit.sampleRate * 70)).map { Float(0.01 * sin(Double($0) * 0.1)) }
         var chunks: [AudioChunk] = []
         do {
-            let results = try await whisper.transcribePass(SpeechWindows(samples), options: SpeechSettings().decodingOptions(language: "en"), chunks: &chunks)
+            let results = try await whisper.transcribePass(SpeechWindows(samples), options: options, chunks: &chunks)
             XCTFail("A failed chunk must fail the pass, not save a transcript with a gap: \(results.count) results")
         } catch WhisperError.modelsUnavailable {}
         XCTAssertGreaterThan(chunks.count, 1)
@@ -379,6 +413,11 @@ final class TranscriptionPassTests: XCTestCase {
         var corrected = line
         corrected.text = "John і Lee: GitHub, C++, Wi-Fi, Wi-Fi, Ліна."
         XCTAssertEqual(vocabulary.apply(to: [line]), [corrected])
+        let phrase = TranscriptSegment(start: 0, end: 2, text: "Please follow up after the check in.", language: "en")
+        XCTAssertEqual(TranscriptVocabulary("follow-up, check-in").apply(to: [phrase]), [phrase],
+                       "A lowercase term must not rewrite the ordinary phrase")
+        XCTAssertEqual(TranscriptVocabulary("Follow-up, Check-in").apply(to: [phrase]), [phrase],
+                       "A capital that only starts the term does not make it a name")
         let whisperOptions = SpeechSettings(engine: .whisper).decodingOptions(language: "en")
         XCTAssertLessThanOrEqual(whisperOptions.windowClipTime, 0.25, "Whisper must not drop the last second of a chunk")
         XCTAssertFalse(whisperOptions.suppressBlank, "Allow EOT on silent trailing windows to avoid hallucinations")

@@ -145,6 +145,57 @@ final class ParakeetEngineTests: XCTestCase {
             TranscriptSegment(start: 3.5, end: 6, text: "Let us review the numbers now.", language: nil),
         ]
         XCTAssertFalse(ParakeetLanguage.containsSwitch(in: englishOnly))
+        // NaturalLanguage cannot tell Slovenian and labels these lines Czech or Croatian.
+        let slovenian = ["Dobro, potem lahko začnemo sestanek.", "Mislim, da je načrt dober.", "Hvala vsem za udeležbo danes."]
+            .enumerated().map { TranscriptSegment(start: Double($0.offset * 3), end: Double($0.offset * 3 + 2), text: $0.element, language: nil) }
+        XCTAssertFalse(ParakeetLanguage.containsSwitch(in: slovenian), "Czech and Croatian guesses for Slovenian are one language")
+        func segments(_ texts: String...) -> [TranscriptSegment] {
+            texts.enumerated().map { TranscriptSegment(start: Double($0.offset * 3), end: Double($0.offset * 3 + 2), text: $0.element, language: nil) }
+        }
+        let german = "Wir besprechen heute den neuen Zeitplan für das Projekt."
+        XCTAssertTrue(ParakeetLanguage.containsSwitch(in: segments(german, "Aujourd'hui nous parlons du nouveau calendrier du projet.")))
+        XCTAssertTrue(ParakeetLanguage.containsSwitch(in: segments("Dzisiaj omówimy nowy harmonogram projektu.", german)))
+        // Lithuanian reads as Polish and Slovak, Estonian as Finnish, Dutch and Hungarian.
+        XCTAssertFalse(ParakeetLanguage.containsSwitch(in: segments(
+            "Šiandien aptarsime naują projekto grafiką.", "Ačiū visiems, kad šiandien atėjote.", "Rytoj turime išsiųsti ataskaitą klientui.")))
+        XCTAssertFalse(ParakeetLanguage.containsSwitch(in: segments("Täna arutame uue projekti ajakava.", "Meil on tootmises serveriga probleem.",
+                                                                     "Ma arvan, et peame kõigepealt kliendiga andmed üle kontrollima.")))
+    }
+
+    /// The Whisper chunker cuts at the longest pause. Room noise in a pause must stay below the VAD
+    /// threshold, or every long stretch is cut at 30 s, inside a word.
+    func testVADThresholdSitsAboveTheRoomFloor() {
+        let rate = 16_000
+        var state: UInt64 = 7
+        func noise(_ rms: Float) -> Float {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return (Float(state >> 40) / Float(1 << 24) * 2 - 1) * rms * Float(3).squareRoot()
+        }
+        // 40 s of 3 s speech (RMS 0.04) and 1 s pauses over room noise (RMS 0.01).
+        let room = (0..<(rate * 40)).map { i -> Float in
+            let speech = (i / rate) % 4 < 3 ? 0.04 * Float(2).squareRoot() * sin(2 * .pi * 220 * Float(i) / Float(rate)) : 0
+            return speech + noise(0.01)
+        }
+        let threshold = SpeechWindows(room).vadThreshold
+        XCTAssertGreaterThan(threshold, 0.01, "Room noise in a pause must count as silence")
+        XCTAssertLessThan(threshold, 0.04, "Speech must count as voice")
+        XCTAssertEqual(SpeechWindows([Float](repeating: 0, count: rate * 2) + room).vadThreshold, threshold, accuracy: 0.002,
+                       "Digital silence before the call must not hide the room floor")
+        // Leveling lifts short pauses next to speech to RMS 0.006; a long pause keeps the 0.0003 floor.
+        let leveled = (0..<(rate * 40)).map { i -> Float in
+            let second = i / rate, tenth = i * 10 / rate % 10
+            if second % 20 == 0 { return noise(0.0003) }
+            return tenth < 2 ? noise(0.006) : 0.04 * Float(2).squareRoot() * sin(2 * .pi * 220 * Float(i) / Float(rate))
+        }
+        XCTAssertGreaterThan(SpeechWindows(leveled).vadThreshold, 0.006, "A lifted pause between phrases must count as silence")
+        let quietRoom = (0..<(rate * 10)).map { _ in noise(0.0005) }
+        XCTAssertEqual(SpeechWindows(quietRoom).vadThreshold, 0.002, "A quiet room keeps the lowest threshold")
+        XCTAssertEqual(SpeechWindows([Float](repeating: 0, count: rate)).vadThreshold, 0.002)
+
+        let windows = SpeechWindows([Float](repeating: 0, count: rate) + quietRoom)
+        XCTAssertFalse(windows.hasSound(from: 0, to: rate), "Digital silence has no sound")
+        XCTAssertFalse(windows.hasSound(from: rate, to: 2 * rate), "Room tone below -50 dBFS has no sound")
+        XCTAssertTrue(SpeechWindows(room).hasSound(from: 0, to: rate))
     }
 
     func testSpeechWindowsLevelsContinuousQuietSpeechAndFindsPausesInNoise() {

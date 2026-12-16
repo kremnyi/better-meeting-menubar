@@ -36,15 +36,13 @@ struct MeetingManifest: Codable {
 /// A Whisper meeting keeps every setting. A Parakeet meeting keeps the engine, the Parakeet model, and the speaker-label choice:
 /// Parakeet uses no Whisper setting, and a Whisper model in the file would look like the model that made the transcript.
 struct MeetingSpeechSettings: Codable {
-    static let parakeetModel = ParakeetModel.ultra.rawValue
-
     let settings: SpeechSettings
 
     init(_ settings: SpeechSettings) { self.settings = settings }
 
     private struct Parakeet: Codable {
         var engine = TranscriptionEngine.parakeet
-        var model = ParakeetModel.v3.rawValue
+        var model: String
         var speakerLabels: Bool?
     }
 

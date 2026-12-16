@@ -25,3 +25,11 @@ Creative Commons Attribution 4.0 International license, © NVIDIA Corporation.
 No model files are bundled with the app. Source and attribution:
 
 https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3
+
+The Parakeet Ultra model weights, moondream's post-training of Parakeet TDT
+0.6B v3 (© NVIDIA Corporation), are downloaded by FluidAudio under the
+Creative Commons Attribution 4.0 International license. No model files are bundled with the app. Source and
+attribution:
+
+https://huggingface.co/moondream/parakeet-ultra
+https://huggingface.co/FluidInference/parakeet-ultra-coreml

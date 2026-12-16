@@ -884,14 +884,14 @@ are ready for review.</pre>
       </div>
       <div class="engines">
         <article class="engine featured reveal">
-          <div class="engine-top"><h3>Parakeet v3</h3><span class="badge">Default</span></div>
+          <div class="engine-top"><h3>Parakeet</h3><span class="badge">Default</span></div>
           <p>Detects languages automatically and can recover overlapping voices.</p>
           <ul>
             <li><b>Languages</b><span>25 European languages, including Ukrainian, Russian, and English</span></li>
             <li><b>Passes</b><span>Separate microphone and system audio when available</span></li>
-            <li><b>Model</b><span>About 470 MB, downloaded once</span></li>
+            <li><b>Model</b><span>Ultra (default, about 630 MB) or v3 (about 470 MB), downloaded once</span></li>
           </ul>
-          <p class="via">Runs through FluidAudio · Model weights CC-BY-4.0, © NVIDIA</p>
+          <p class="via">Runs through FluidAudio · Model weights CC-BY-4.0, © NVIDIA; Ultra post-training by moondream</p>
         </article>
         <article class="engine reveal">
           <div class="engine-top"><h3>Whisper</h3><span class="badge">Most languages</span></div>
@@ -1022,7 +1022,7 @@ are ready for review.</pre>
           <ul class="req">
             <li><svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2.5"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg>Apple silicon Mac</li>
             <li><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>macOS 15 Sequoia or later</li>
-            <li><svg viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="7.5" ry="2.8"/><path d="M4.5 6v12c0 1.5 3.4 2.8 7.5 2.8s7.5-1.3 7.5-2.8V6M4.5 12c0 1.5 3.4 2.8 7.5 2.8s7.5-1.3 7.5-2.8"/></svg>~470 MB for Parakeet; Whisper models range from ~490 MB to 3.1 GB. Installed models add up.</li>
+            <li><svg viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="7.5" ry="2.8"/><path d="M4.5 6v12c0 1.5 3.4 2.8 7.5 2.8s7.5-1.3 7.5-2.8V6M4.5 12c0 1.5 3.4 2.8 7.5 2.8s7.5-1.3 7.5-2.8"/></svg>~630 MB for Parakeet Ultra (~470 MB for v3); Whisper models range from ~490 MB to 3.1 GB. Installed models add up.</li>
           </ul>
           <div class="gate">
             <p>The app is self-signed and not notarized by Apple. If macOS blocks the first launch, open <strong>System Settings → Privacy &amp; Security</strong> and click <strong>Open Anyway</strong>. Managed Macs may not allow this.</p>
@@ -1062,7 +1062,7 @@ are ready for review.</pre>
   <div class="wrap foot">
     <div>
       <p>Made by <a href="https://kremnyi.com">Bohdan Kremnyi</a>. Better Meeting is licensed under the <a href="https://github.com/kremnyi/better-meeting-menubar/blob/main/LICENSE">Apache License 2.0</a>. The macOS app is based on <a href="https://github.com/GivenFLY/better-meeting">GivenFLY/better-meeting</a> by Oleksii Moshura.</p>
-      <p>Uses <a href="https://github.com/argmaxinc/argmax-oss-swift">WhisperKit and SpeakerKit</a> by Argmax, <a href="https://github.com/FluidInference/FluidAudio">FluidAudio</a>, and <a href="https://github.com/sparkle-project/Sparkle">Sparkle</a>. <a href="https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3">Parakeet TDT 0.6B v3</a> weights © NVIDIA Corporation, CC-BY-4.0.</p>
+      <p>Uses <a href="https://github.com/argmaxinc/argmax-oss-swift">WhisperKit and SpeakerKit</a> by Argmax, <a href="https://github.com/FluidInference/FluidAudio">FluidAudio</a>, and <a href="https://github.com/sparkle-project/Sparkle">Sparkle</a>. <a href="https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3">Parakeet TDT 0.6B v3</a> weights © NVIDIA Corporation, CC-BY-4.0. <a href="https://huggingface.co/moondream/parakeet-ultra">Parakeet Ultra</a> weights by moondream, CC-BY-4.0.</p>
     </div>
     <nav class="foot-links" aria-label="Footer">
       <a href="https://github.com/kremnyi/better-meeting-menubar">Source</a>

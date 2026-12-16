@@ -28,9 +28,10 @@ The app's menu, shown with fictional calendar events and meetings.
 ## Requirements
 
 - A Mac with Apple Silicon and macOS 15 or later.
-- Disk space for one speech model. The default Parakeet v3 model is about
-  470 MB. Whisper models are about 490 MB (Small), 1.6 GB (Large v3 Turbo,
-  the Whisper default), or 3.1 GB (Large v3). Speaker labels add about 11 MB.
+- Disk space for one speech model. The default Parakeet Ultra model is about
+  630 MB, and Parakeet v3 is about 470 MB. Whisper models are about 490 MB
+  (Small), 1.6 GB (Large v3 Turbo, the Whisper default), or 3.1 GB (Large v3).
+  Speaker labels add about 11 MB.
 - Free space for recordings. The app does not start a recording with less than
   250 MB free and warns below 2 GB. If free space falls below 250 MB plus
   2 MB for each recorded minute during a recording, the app stops and saves it,
@@ -139,7 +140,7 @@ recording runs, the Mac does not sleep from inactivity.
   silence**: after 10 seconds when it has sent no sound since the recording
   started, or after 5 minutes when it sent sound before, because noise gates and
   virtual microphones send zeros while you only listen.
-- Local transcription with Parakeet v3 (25 European languages, automatic
+- Local transcription with Parakeet Ultra or v3 (25 European languages, automatic
   language detection) or Whisper (more languages, one pass per language
   detected from your list).
 - Optional speaker labels (**Speaker 1**, **Speaker 2**) from SpeakerKit. They
@@ -196,7 +197,7 @@ Open **Options** in the bottom-left corner of the menu.
 
 ### Improving a transcript
 
-- **People talk over each other.** Choose **Parakeet v3** and record audio only.
+- **People talk over each other.** Choose **Parakeet** and record audio only.
   Parakeet can read the microphone and system audio separately. When speaker
   labels are on, simultaneous lines can show **Microphone** and **System audio**.
   With a screen recording, the app can recover some missing phrases if it can
@@ -333,7 +334,7 @@ Uninstalling never deletes saved meetings.
   recovered. To quit while the app is working, choose **Finish and quit** or
   **Wait and quit**.
 - Whisper can produce text during silence.
-- Parakeet v3 supports 25 European languages. Choose Whisper for other languages.
+- Parakeet supports 25 European languages. Choose Whisper for other languages.
 - File import, live captions, and meeting summaries are not included.
 - The selected microphone, and for video the selected display, must be
   connected when recording starts.
@@ -355,5 +356,7 @@ Third-party credits: [WhisperKit and SpeakerKit](https://github.com/argmaxinc/ar
 by Argmax (MIT), [FluidAudio](https://github.com/FluidInference/FluidAudio)
 (Apache-2.0), and [Sparkle](https://github.com/sparkle-project/Sparkle) (MIT).
 [Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) model
-weights are © NVIDIA Corporation, CC-BY-4.0. See
+weights are © NVIDIA Corporation, CC-BY-4.0, and the
+[Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) weights, a
+post-training of v3 by moondream, are CC-BY-4.0. See
 [ThirdPartyNotices.md](ThirdPartyNotices.md) for full license details.

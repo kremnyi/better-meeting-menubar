@@ -82,9 +82,8 @@ enum CallTranscript {
                     if simultaneous.contains(where: { overlaps($0, line) && sameLine($0.text, line.text) }) { continue }
                     // A reply such as "No" can also appear inside the other speaker's sentence.
                     // Only remove a partial or slightly misheard echo when the audio also matches playback.
-                    if heard.count >= 2, let signals,
-                       signals.microphone.echoes(signals.system, during: line),
-                       isEcho(heard, of: simultaneous) { continue }
+                    if let signals, isEcho(heard, of: simultaneous.flatMap { words($0.text) }),
+                       signals.microphone.echoes(signals.system, during: line) { continue }
                 }
                 if labelSources {
                     for i in first..<last where overlaps(system[i], line) {
@@ -125,30 +124,46 @@ enum CallTranscript {
         return overlap > min(0.2, (a.end - a.start) / 2, (b.end - b.start) / 2)
     }
 
-    /// Acoustic echo can slightly distort one or two words compared to the clean system track.
+    /// Acoustic echo can slightly distort a word compared to the clean system track.
     /// Called only after audio-envelope correlation already confirmed playback bleed.
-    private static func isEcho(_ heard: [Substring], of simultaneous: ArraySlice<TranscriptSegment>) -> Bool {
-        if heard.count >= 3, simultaneous.contains(where: { words($0.text).contains(heard) }) { return true }
-        let systemWords = simultaneous.flatMap { words($0.text) }
-        guard !systemWords.isEmpty else { return false }
-        let systemSet = Set(systemWords)
-        var matched = 0
-        var index = 0
-        while index < heard.count {
-            let word = heard[index]
-            if systemSet.contains(word) || (word.count >= 4 && systemWords.contains { withinOneEdit(word, $0) }) {
-                matched += 1
-                index += 1
-            } else if index + 1 < heard.count, systemSet.contains(Substring(word + heard[index + 1])) {
-                // Echo often splits a compound word ("deadline" -> "dead line").
-                matched += 2
-                index += 2
-            } else {
-                index += 1
-            }
-        }
-        return matched * 10 >= heard.count * 6
+    /// The words must still run in order through the simultaneous system lines: a reply that reuses
+    /// some of their words ("No, I can't make it" to "I can make it on Friday") is speech, not echo.
+    private static func isEcho(_ heard: [Substring], of played: [Substring]) -> Bool {
+        guard heard.count >= 3 else { return false }
+        return played.indices.contains { follows(heard, played[$0...]) }
     }
+
+    /// Each heard word matches the next played word: exactly, as the two halves of a compound
+    /// that echo split ("dead line" for "deadline"), or, for one word in three, within one edit.
+    /// Echo can also lose a quiet word ("send report" for "send the report"), so one played word
+    /// in four heard words may go unheard after the first match. A negation never goes unheard:
+    /// "I can make it" to "I can't make it" is a reply.
+    private static func follows(_ heard: [Substring], _ played: ArraySlice<Substring>) -> Bool {
+        var i = 0, j = played.startIndex, fuzzy = 0, lost = 0
+        while i < heard.count {
+            guard j < played.endIndex else { return false }
+            if heard[i] == played[j] {
+                i += 1
+            } else if i + 1 < heard.count, heard[i] + heard[i + 1] == played[j] {
+                i += 2
+            } else if heard[i].count >= 4, (fuzzy + 1) * 3 <= heard.count, withinOneEdit(heard[i], played[j]) {
+                fuzzy += 1
+                i += 1
+            } else if i > 0, (lost + 1) * 4 <= heard.count, !negations.contains(played[j]) {
+                lost += 1
+            } else {
+                return false
+            }
+            j += 1
+        }
+        return true
+    }
+
+    /// "t" is what remains of "can't" or "don't" after `words` splits at the apostrophe.
+    /// shortcut: English, Ukrainian, Russian and a few common European negations only.
+    private static let negations: Set<Substring> = [
+        "t", "not", "no", "never", "nor", "не", "ні", "нет", "ни", "nie", "nicht", "kein", "keine", "pas", "ne",
+    ]
 
     private static func withinOneEdit(_ lhs: Substring, _ rhs: Substring) -> Bool {
         if lhs == rhs { return true }

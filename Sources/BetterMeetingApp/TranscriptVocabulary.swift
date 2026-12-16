@@ -17,19 +17,15 @@ struct TranscriptVocabulary {
                   let name = pair.last, !name.isEmpty else { continue }
             names.append(name)
             if pair.count == 2 { terms[heard.lowercased()] = name }
-            let hasUpper = name.contains(where: \.isUppercase)
-            let hasHyphen = name.contains("-")
-            guard hasUpper || hasHyphen else { continue }
-            var variants: [String] = []
-            if hasUpper {
-                // A model may write a product name such as "GitHub" as two words.
-                let spaced = name.replacingOccurrences(of: #"(\p{Ll})(\p{Lu})"#, with: "$1 $2", options: .regularExpression)
-                variants += [name.lowercased(), spaced.lowercased()]
-            }
-            if hasHyphen {
-                let spaced = name.replacingOccurrences(of: "-", with: " ").lowercased()
+            // A model may write a product name such as "GitHub" or "Wi-Fi" as two words or one.
+            // Only a capital after the first letter marks a name: "follow-up" and "Follow-up"
+            // must not rewrite "follow up".
+            guard name.contains(where: \.isUppercase) else { continue }
+            let spaced = name.replacingOccurrences(of: #"(\p{Ll})(\p{Lu})"#, with: "$1 $2", options: .regularExpression)
+            var variants = [name.lowercased(), spaced.lowercased()]
+            if name.contains("-"), name.dropFirst().contains(where: \.isUppercase) {
+                variants.append(name.replacingOccurrences(of: "-", with: " ").lowercased())
                 let joined = name.replacingOccurrences(of: "-", with: "").lowercased()
-                variants.append(spaced)
                 if joined.count >= 4 { variants.append(joined) }
             }
             // Generated spellings must never override an explicit correction.

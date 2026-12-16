@@ -1,12 +1,12 @@
 # Local transcription accuracy
 
-The default Parakeet engine made **4.1% fewer word errors** on four English
-meetings held back for the final check. On two sets of shuffled Ukrainian,
-Russian and English speech, it made **111 errors instead of 313** over 1,575
-reference words, a 64.5% reduction. The results do not establish a 100-fold
-reduction in errors.
+Parakeet v3 made **4.1% fewer word errors** on four English meetings held back
+for the final check. On two sets of shuffled Ukrainian, Russian and English
+speech, it made **111 errors instead of 313** over 1,575 reference words, a
+64.5% reduction. The results do not establish a 100-fold reduction in errors.
+These checks predate Parakeet Ultra, the default model now, and do not measure it.
 
-For calls, choose **Parakeet v3** and **Record audio-only**. This gives
+For calls, choose **Parakeet** and **Record audio-only**. This gives
 the app separate system and microphone tracks. To fix a recurring name,
 use **Transcription → Vocabulary**. See [the examples](../README.md#improving-a-transcript).
 

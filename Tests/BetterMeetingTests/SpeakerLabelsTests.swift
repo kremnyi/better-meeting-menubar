@@ -122,6 +122,32 @@ final class SpeakerLabelsTests: XCTestCase {
         XCTAssertEqual(CallTranscript.merge(system: [line], microphone: [doubleTalk], labelSources: false,
                                              signals: (playback, echoingMic)), [line, doubleTalk],
                        "Different near-end words during playback must be preserved")
+        let misheardEcho = TranscriptSegment(start: 1, end: 3, text: "Do not change the dedline.", language: "en")
+        XCTAssertEqual(CallTranscript.merge(system: [line], microphone: [misheardEcho], labelSources: false,
+                                             signals: (playback, echoingMic)), [line], "One misheard word is still echo")
+        let report = TranscriptSegment(start: 0, end: 4, text: "We will send the report on Monday morning.", language: "en")
+        let lostWord = TranscriptSegment(start: 1, end: 3, text: "We will send report on Monday morning.", language: "en")
+        XCTAssertEqual(CallTranscript.merge(system: [report], microphone: [lostWord], labelSources: false,
+                                             signals: (playback, echoingMic)), [report], "Echo that lost a quiet word is still echo")
+        let lines = [TranscriptSegment(start: 0, end: 2, text: "Please send the report", language: "en"),
+                     TranscriptSegment(start: 2, end: 4, text: "before Friday noon.", language: "en")]
+        let across = TranscriptSegment(start: 1, end: 3, text: "Send the report before Friday.", language: "en")
+        XCTAssertEqual(CallTranscript.merge(system: lines, microphone: [across], labelSources: false,
+                                             signals: (playback, echoingMic)), lines, "Echo across two system lines is still echo")
+        let offer = TranscriptSegment(start: 0, end: 4, text: "I can make it on Friday.", language: "en")
+        let refusal = TranscriptSegment(start: 1, end: 3, text: "I can't make it.", language: "en")
+        XCTAssertEqual(CallTranscript.merge(system: [offer], microphone: [refusal], labelSources: false,
+                                             signals: (playback, echoingMic)), [offer, refusal], "An added word is a reply")
+        let decline = TranscriptSegment(start: 0, end: 4, text: "I can't make it on Friday.", language: "en")
+        let accept = TranscriptSegment(start: 1, end: 3, text: "I can make it on Friday.", language: "en")
+        XCTAssertEqual(CallTranscript.merge(system: [decline], microphone: [accept], labelSources: false,
+                                             signals: (playback, echoingMic)), [decline, accept], "A dropped negation is a reply")
+        // A reply that reuses some played words, or reorders them, is speech.
+        for text in ["Yes, change the deadline.", "The deadline.", "Deadline, then change."] {
+            let answer = TranscriptSegment(start: 1, end: 3, text: text, language: "en")
+            XCTAssertEqual(CallTranscript.merge(system: [line], microphone: [answer], labelSources: false,
+                                                 signals: (playback, echoingMic)), [line, answer], text)
+        }
         XCTAssertEqual(CallTranscript.merge(system: [line], microphone: [reply], labelSources: false,
                                              signals: (playback, isolatedMic)), [line, reply])
     }

@@ -20,7 +20,7 @@ body:
     id: engine
     attributes:
       label: Transcription engine
-      options: [Parakeet v3, Whisper, Not related to transcription]
+      options: [Parakeet Ultra, Parakeet v3, Whisper, Not related to transcription]
     validations:
       required: true
   - type: textarea

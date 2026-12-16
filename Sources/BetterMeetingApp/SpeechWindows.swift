@@ -28,9 +28,23 @@ struct SpeechWindows {
         return max(base, min(floor * 3, peak * 0.01))
     }
 
-    /// RMS threshold for WhisperKit's EnergyVAD, adapted to the recording's floor.
+    /// RMS threshold for WhisperKit's EnergyVAD. It sits above the room floor, so a pause in room
+    /// noise counts as silence, and no lower than 12 dB under the median frame: leveling lifts the
+    /// short pauses between phrases far above the floor of long pauses, and the chunker must still
+    /// find them. Digital silence must not hide the floor. WhisperKit's default of 0.02 is the cap.
     var vadThreshold: Float {
-        min(0.02, max(0.002, pauseThreshold.squareRoot()))
+        let sounding = energy.filter { $0 > 1e-9 }.sorted()
+        guard !sounding.isEmpty else { return 0.002 }
+        let floor = sounding[sounding.count / 50], typical = sounding[sounding.count / 2]
+        return min(0.02, max(0.002, (3 * floor).squareRoot(), 0.25 * typical.squareRoot()))
+    }
+
+    /// Any 20 ms frame above -50 dBFS. Whisper text over a stretch without one never passes
+    /// `hasSpeech`, so the stretch need not be decoded.
+    func hasSound(from start: Int, to end: Int) -> Bool {
+        let first = max(0, start / OwnVoice.frameSamples)
+        let last = min(energy.count, (end + OwnVoice.frameSamples - 1) / OwnVoice.frameSamples)
+        return first < last && energy[first..<last].contains { $0 > 0.00001 }
     }
 
     /// Whisper can supply confident text over padding or a steady, quiet noise floor.
@@ -64,16 +78,10 @@ struct SpeechWindows {
             guard let peak = region.max(), peak >= 4e-8, peak < targetEnergy else { return 1 }
             let wide = energy[max(0, frame - floorRadius)..<min(energy.count, frame + floorRadius + step)]
             guard let floor = wide.min(), peak > floor * 16 else { return 1 }
-            let desired = min(56, targetRMS / peak.squareRoot())
-            // Keep transient peaks below clipping inside the affected block.
-            let sampleStart = max(0, (frame - step) * OwnVoice.frameSamples)
-            let sampleEnd = min(samples.count, (frame + 2 * step) * OwnVoice.frameSamples)
-            guard sampleStart < sampleEnd else { return desired }
-            var maxAbs: Float = 0
-            samples.withUnsafeBufferPointer { buffer in
-                vDSP_maxmgv(buffer.baseAddress! + sampleStart, 1, &maxAbs, vDSP_Length(sampleEnd - sampleStart))
-            }
-            return maxAbs > 0 ? min(desired, 0.9 / maxAbs) : desired
+            // No sample in a frame of mean square `peak` exceeds sqrt(320 * peak), and the ramps
+            // into and out of this block stay inside `region`, so the result stays below 0.72.
+            // Only a final part frame (under 20 ms) has no energy to bound it.
+            return min(56, targetRMS / peak.squareRoot())
         }
         guard gains.contains(where: { $0 > 1.05 }) else { return (self, []) }
         var quiet: [Range<Int>] = []
@@ -99,17 +107,12 @@ struct SpeechWindows {
         return (Self(result), quiet)
     }
 
-    /// Normalize a short recovered gap slice when its speech is still quiet, avoiding clipping.
+    /// Normalize a short recovered gap slice when its speech is still quiet. The slice is
+    /// frame-aligned, so the bound in `leveled` also keeps this gain below clipping.
     func normalizedForRecovery() -> [Float] {
         guard let peak = energy.max(), let floor = energy.min(),
               peak >= 4e-8, peak < 0.0016, peak > floor * 16 else { return samples }
-        var maxAbs: Float = 0
-        samples.withUnsafeBufferPointer { buffer in
-            guard let base = buffer.baseAddress, !buffer.isEmpty else { return }
-            vDSP_maxmgv(base, 1, &maxAbs, vDSP_Length(buffer.count))
-        }
-        guard maxAbs > 0 else { return samples }
-        var gain = min(56, 0.04 / peak.squareRoot(), 0.9 / maxAbs)
+        var gain = min(56, 0.04 / peak.squareRoot())
         guard gain > 1.2 else { return samples }
         var output = [Float](repeating: 0, count: samples.count)
         vDSP_vsmul(samples, 1, &gain, &output, 1, vDSP_Length(samples.count))
