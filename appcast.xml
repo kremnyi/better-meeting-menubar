@@ -3,15 +3,15 @@
     <channel>
         <title>Better Meeting</title>
         <item>
-            <title>0.4.12b10</title>
-            <pubDate>Mon, 14 Dec 2026 20:28:49 +0100</pubDate>
-            <link>https://github.com/kremnyi/better-meeting-menubar/releases/tag/v0.4.12b10</link>
+            <title>0.4.12b11</title>
+            <pubDate>Wed, 16 Dec 2026 13:36:49 +0100</pubDate>
+            <link>https://github.com/kremnyi/better-meeting-menubar/releases/tag/v0.4.12b11</link>
             <sparkle:channel>beta</sparkle:channel>
-            <sparkle:version>164</sparkle:version>
-            <sparkle:shortVersionString>0.4.12b10</sparkle:shortVersionString>
+            <sparkle:version>165</sparkle:version>
+            <sparkle:shortVersionString>0.4.12b11</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://github.com/kremnyi/better-meeting-menubar/releases/download/v0.4.12b10/Better-Meeting-0.4.12b10-arm64.zip" length="5098679" type="application/octet-stream" sparkle:edSignature="eWKyoS4CqvpjRNONDWCT0TVuZ0iPOKb2URgXZAs+ZDGgEJtD/ifkYbQZYhwyFtqaWOz/g2ugoY+dAfpwSUpSDA==" />
+            <enclosure url="https://github.com/kremnyi/better-meeting-menubar/releases/download/v0.4.12b11/Better-Meeting-0.4.12b11-arm64.zip" length="5101296" type="application/octet-stream" sparkle:edSignature="twldfinnUv9wPURW7FLOneZHon60jVZlhgkpS/GeHQ6hbqbfI2l/VBhHMgwkCeCHvTYwo3TxtQmMp5+29KW2Ag==" />
         </item>
         <item>
             <title>0.4.11</title>
