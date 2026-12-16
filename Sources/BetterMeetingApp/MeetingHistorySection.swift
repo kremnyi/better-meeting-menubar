@@ -3,8 +3,10 @@ import SwiftUI
 
 struct MeetingHistorySection: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var retranscribingMeeting: MeetingHistoryItem?
     @State private var searchFocusRequest = 0
+    @State private var copiedMeetingID: URL?
 
     /// Every row is this tall, divider included, so view-aligned snapping never leaves a gap or a cut-off row.
     static let rowHeight: CGFloat = 43
@@ -66,9 +68,10 @@ struct MeetingHistorySection: View {
                         .accessibilityLabel("Searching meetings")
                 }
                 Button(action: model.openMeetingsFolder) {
-                    Image(systemName: "folder").frame(width: 28, height: 24)
+                    Image(systemName: "folder").frame(width: 28, height: 24).contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
+                .hoverHighlight(cornerRadius: 6)
                 .accessibilityLabel("Open meetings folder")
                 .help("Open meetings folder in Finder")
             }
@@ -120,7 +123,7 @@ struct MeetingHistorySection: View {
                         .scrollTargetLayout()
                     }
                     .scrollTargetBehavior(.viewAligned)
-                    .scrollIndicators(.hidden)
+                    .scrollIndicators(.automatic)
                     // Gives back the rows' hover inset so titles align with the heading and search field above.
                     .padding(.horizontal, -Self.hoverInset)
                 }
@@ -128,6 +131,12 @@ struct MeetingHistorySection: View {
             .font(.callout)
             .frame(maxWidth: .infinity, alignment: .topLeading)
             .frame(height: historyViewportHeight, alignment: .top)
+        }
+        .task(id: copiedMeetingID) {
+            guard copiedMeetingID != nil else { return }
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { copiedMeetingID = nil }
         }
     }
 
@@ -171,19 +180,20 @@ struct MeetingHistorySection: View {
     private struct OpenMeetingButton: View, Equatable {
         let item: MeetingHistoryItem
         let isNew: Bool
-        let showsRetry: Bool
+        let hidesBadge: Bool
         let badge: MeetingRowStatus?
         let heldStops: Int?
         let today: Date
 
         var body: some View {
+            let visibleBadge = hidesBadge ? nil : badge
             Button { MeetingHistorySection.open(item) } label: {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(item.title)
                             .lineLimit(1)
-                        if isNew { MeetingRowStatus.new.help("Just saved") }
-                        if let badge, !showsRetry { badge }
+                        if isNew, visibleBadge == nil { MeetingRowStatus.new.help("Just saved") }
+                        if let visibleBadge { visibleBadge }
                     }
                     .font(.callout)
 
@@ -218,20 +228,24 @@ struct MeetingHistorySection: View {
 
     func historyRow(_ item: MeetingHistoryItem, isNew: Bool, canEdit: Bool, status: MeetingRowStatus? = nil,
                     stops: Int = 0, today: Date = Date()) -> some View {
-        let badge: MeetingRowStatus? = item.recoveryFolder != nil ? .recoveryRequired
+        let isCopied = copiedMeetingID == item.id
+        let badge: MeetingRowStatus? = isCopied ? .copied
+            : item.recoveryFolder != nil ? .recoveryRequired
             : status ?? (item.needsTranscription ? .notTranscribed : nil)
         // A running, queued or failed job takes precedence over a previous stop.
         let held = stops >= MeetingArtifacts.deathLimit && (status == nil || status == .notTranscribed)
+        let showsRecovery = item.recoveryFolder != nil && canEdit
         let showsRetry = badge == .failed && canEdit
         return HStack(spacing: 10) {
-            OpenMeetingButton(item: item, isNew: isNew, showsRetry: showsRetry, badge: badge,
-                              heldStops: held ? stops : nil, today: today).equatable()
+            OpenMeetingButton(item: item, isNew: isNew, hidesBadge: (showsRecovery && !isCopied) || showsRetry,
+                              badge: badge, heldStops: held ? stops : nil, today: today).equatable()
 
             // Beside the row button, not inside its label, so it stays its own control for VoiceOver.
-            if item.recoveryFolder != nil, canEdit {
+            if showsRecovery {
                 Button("Retry recovery") { model.retryTranscriptRecovery(item) }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .fixedSize()
                     .help(item.recoveryError ?? "Restore the previous transcript before transcribing")
                     .accessibilityLabel("Retry transcript recovery for \(item.title)")
             } else if showsRetry {
@@ -249,12 +263,14 @@ struct MeetingHistorySection: View {
                 Image(systemName: "ellipsis.circle")
                     .font(.body)
                     .foregroundStyle(.secondary)
+                    .opacity(0.65)
                     .frame(width: 28, height: 28)
                     .contentShape(Rectangle())
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
+            .hoverHighlight(cornerRadius: 6)
             .accessibilityLabel("More actions for \(item.title)")
             .help("Open, copy, open in an AI app, rename, re-transcribe, export, or move to Trash")
         }
@@ -284,7 +300,10 @@ struct MeetingHistorySection: View {
         }
         Divider()
         Button("Copy Transcript") {
-            AppModel.copyTranscriptOrAlert(in: item.folderURL)
+            if AppModel.copyTranscriptOrAlert(in: item.folderURL) {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { copiedMeetingID = item.id }
+                model.accessibilityAnnouncement("Transcript copied.")
+            }
         }
         .disabled(item.recoveryFolder != nil || !item.hasTranscript)
         Menu("Open in") {
@@ -300,7 +319,7 @@ struct MeetingHistorySection: View {
         Button("Export bundle…") { model.exportBundle(item) }
             .disabled(!canEdit || item.needsTranscription || item.recoveryFolder != nil)
         Divider()
-        Button("Move to Trash") { model.moveMeetingToTrash(item) }
+        Button("Move to Trash", role: .destructive) { model.moveMeetingToTrash(item) }
             .disabled(!canEdit)
     }
 }
@@ -310,6 +329,7 @@ struct MeetingRowStatus: View, Equatable {
     let tinted: Bool
 
     static let new = Self(text: "New", tinted: true)
+    static let copied = Self(text: "Copied", tinted: true)
     static let queued = Self(text: "Queued", tinted: false)
     static let notTranscribed = Self(text: "Not transcribed", tinted: false)
     static let recoveryRequired = Self(text: "Recovery required", tinted: false)

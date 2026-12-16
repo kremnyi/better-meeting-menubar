@@ -52,11 +52,21 @@ struct ModelStorageView: View {
         } else if let download = model.modelDownload, download.id == item.id {
             ProgressView(value: download.fraction)
                 .progressViewStyle(.linear)
-                .frame(width: 70)
+                .frame(width: 64)
                 .accessibilityLabel("Downloading \(item.title)")
             Text(download.fraction.formatted(.percent.precision(.fractionLength(0))))
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 .accessibilityHidden(true)
+            Button { model.cancelModelDownload() } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .hoverHighlight(cornerRadius: 4)
+            .accessibilityLabel("Cancel \(item.title) download")
+            .help("Cancel download")
         } else {
             if item.existsOnDisk {
                 Button("Delete…") { pendingDelete = item }

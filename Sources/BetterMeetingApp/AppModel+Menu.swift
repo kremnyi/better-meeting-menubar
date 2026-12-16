@@ -25,6 +25,11 @@ extension AppModel {
         }
     }
 
+    var activeMicrophoneName: String? {
+        guard !selectedMicrophoneID.isEmpty else { return nil }
+        return microphones.first { $0.id == selectedMicrophoneID }?.name
+    }
+
     var fileSettingsLocked: Bool { isBusy }
     var settingsLockNotice: String? {
         switch (isCapturing, processing.isProcessing) {

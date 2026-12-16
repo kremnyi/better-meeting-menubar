@@ -23,10 +23,15 @@ struct MenuBarControlView: View {
 
             HStack(spacing: 8) {
                 Button { optionsPage = optionsPage == nil ? .options : nil } label: {
-                    Label("Options", systemImage: "slider.horizontal.3").contentShape(Rectangle())
+                    Label("Options", systemImage: "slider.horizontal.3")
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .font(.callout)
+                .hoverHighlight(cornerRadius: 6)
+                .padding(.horizontal, -6)
+                .padding(.vertical, -2)
                 .keyboardShortcut(",")
                 .help("Recording and app options (⌘,)")
                 .accessibilityLabel("Options")
@@ -39,11 +44,22 @@ struct MenuBarControlView: View {
 
                 Spacer()
 
-                Button("Quit") { NSApp.terminate(nil) }
-                    .buttonStyle(.plain)
-                    .keyboardShortcut("q")
-                    .help("Quit Better Meeting (⌘Q)")
+                Button { NSApp.terminate(nil) } label: {
+                    Text("Quit")
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .hoverHighlight(cornerRadius: 6)
+                .padding(.horizontal, -6)
+                .padding(.vertical, -2)
+                .keyboardShortcut("q")
+                .help("Quit Better Meeting (⌘Q)")
             }
+            .font(.callout)
+            // Holds height steady when the small update spinner appears beside callout text.
+            .frame(minHeight: 16)
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
         }
@@ -64,6 +80,12 @@ struct MenuBarControlView: View {
             model.refreshCaptureAccess()
         }
         .onChange(of: model.completionMessage) { copiedTranscript = false }
+        .task(id: copiedTranscript) {
+            guard copiedTranscript else { return }
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { copiedTranscript = false }
+        }
         .onDisappear {
             // The idle menu showed the message while it was open; don't repeat it next time.
             if model.state == .idle, !model.processing.isProcessing {
@@ -219,6 +241,7 @@ struct MenuBarControlView: View {
             Button {
                 if AppModel.copyTranscriptOrAlert(in: folder) {
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { copiedTranscript = true }
+                    model.accessibilityAnnouncement("Transcript copied.")
                 }
             } label: {
                 Text(copiedTranscript ? "Copied" : "Copy Transcript")
@@ -260,7 +283,8 @@ struct MenuBarControlView: View {
             Text(model.recording.statusText)
                 .font(.callout)
                 .foregroundStyle(.secondary)
-            processingIndicator
+            ProgressView()
+                .progressViewStyle(.linear)
                 .accessibilityLabel(model.recording.statusText)
             diskSpaceWarning
         }
@@ -269,7 +293,13 @@ struct MenuBarControlView: View {
 
     private var recordingContent: some View {
         VStack(alignment: .leading, spacing: 12) {
-            RecordingElapsed(clock: model.recordingClock)
+            HStack(alignment: .center, spacing: 8) {
+                RecordingElapsed(clock: model.recordingClock)
+                Spacer(minLength: 0)
+                if model.recording.captureMode == .audioOnly {
+                    MeetingRowStatus(text: "Audio only", tinted: false)
+                }
+            }
 
             TextField("Meeting name (optional)", text: $model.meetingTitle)
                 .textFieldStyle(.roundedBorder)
@@ -300,11 +330,18 @@ struct MenuBarControlView: View {
 
             primaryActionButton
 
-            Button("Cancel recording") { model.cancelRecording() }
-                .buttonStyle(.link)
-                .font(.callout)
-                .frame(maxWidth: .infinity)
-                .help("Stop and discard this recording without transcribing it")
+            Button { model.cancelRecording() } label: {
+                Text("Cancel recording")
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .hoverHighlight(cornerRadius: 6)
+            .frame(maxWidth: .infinity)
+            .help("Stop and discard this recording without transcribing it")
 
             modelSetupStatus
 
@@ -498,6 +535,7 @@ private struct StartRecordingButton: View {
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
+    @State private var menuHovering = false
 
     // Native menus retint template SF Symbols black in light appearance; use a non-template white image.
     private static let menuChevron: NSImage = {
@@ -536,10 +574,13 @@ private struct StartRecordingButton: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
-            .tint(hovering && isEnabled ? .signalCoralHover : .signalCoral)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering && isEnabled)
+            .tint(hovering && !menuHovering && isEnabled ? .signalCoralHover : .signalCoral)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering && !menuHovering && isEnabled)
             .onHover { hovering = $0 }
-            .onDisappear { hovering = false }
+            .onDisappear {
+                hovering = false
+                menuHovering = false
+            }
             .help(event == nil ? "Record screen and audio. Use the arrow for audio-only."
                 : "Records with this meeting’s calendar details. Use the arrow for audio-only, or type a name above to record something else.")
             .accessibilityLabel(event.map { "Record \($0.title)" } ?? "Start recording")
@@ -551,12 +592,18 @@ private struct StartRecordingButton: View {
                 } label: {
                     Image(nsImage: Self.menuChevron)
                         .renderingMode(.original)
-                        .frame(width: 32, height: 28)
+                        .frame(width: 32)
+                        .frame(maxHeight: .infinity)
+                        .background(menuHovering && isEnabled ? Color.black.opacity(0.12) : .clear)
                         .contentShape(Rectangle())
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
-                .frame(width: 32, height: 28)
+                .frame(width: 32)
+                .frame(maxHeight: .infinity)
+                .clipShape(UnevenRoundedRectangle(bottomTrailingRadius: 6, topTrailingRadius: 6))
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: menuHovering && isEnabled)
+                .onHover { menuHovering = $0 }
                 .help("Recording options")
                 .accessibilityLabel("Recording options")
             }

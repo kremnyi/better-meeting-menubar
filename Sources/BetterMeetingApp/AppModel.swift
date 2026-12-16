@@ -374,6 +374,10 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func cancelModelDownload() {
+        modelDownloadTask?.cancel()
+    }
+
     func downloadStoredModel(
         _ item: StoredModelInfo, _ download: @escaping (@escaping @Sendable (Double) -> Void) async throws -> Void
     ) {
@@ -397,8 +401,16 @@ final class AppModel: ObservableObject {
                 modelDownload = nil
                 modelReady = Self.modelIsCached(speechSettings)
                 await refreshStoredModels()
+            } catch is CancellationError {
+                modelDownload = nil
+                await refreshStoredModels()
             } catch {
-                modelDownloadError = "Couldn’t download \(item.title): \(error.localizedDescription)"
+                if Task.isCancelled {
+                    modelDownload = nil
+                    await refreshStoredModels()
+                } else {
+                    modelDownloadError = "Couldn’t download \(item.title): \(error.localizedDescription)"
+                }
             }
         }
     }

@@ -107,6 +107,7 @@ struct MenuBarStatusLabel: View {
                 .foregroundStyle(Color.attention(colorScheme))
         case .failed:
             icon(Image(systemName: "exclamationmark.triangle.fill"), "Better Meeting, needs attention")
+                .foregroundStyle(Color.attention(colorScheme))
         case .recording:
             let breath = Self.recordingBreath(elapsed: clock.elapsed, reduceMotion: reduceMotion)
             icon(Image(nsImage: BrandAssets.recordingMenuBarIcon(for: colorScheme)), "Better Meeting, recording")

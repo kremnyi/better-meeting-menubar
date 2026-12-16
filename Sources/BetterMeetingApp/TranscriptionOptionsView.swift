@@ -255,28 +255,49 @@ struct CaptureOptionsView: View {
 struct TranscriptionLanguagePicker: View {
     @Binding var languages: [String]
     @State private var query = ""
+    // Snapshot initial grouping so toggling checkboxes never jumps rows out from under the pointer.
+    @State private var initialSelection: [String]
 
     private static let commonCodes = ["uk", "ru", "en", "de", "fr", "es", "pt"]
+
+    init(languages: Binding<[String]>) {
+        _languages = languages
+        _initialSelection = State(initialValue: languages.wrappedValue)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Spoken languages")
                 .font(.headline)
-            TextField("Search languages", text: $query)
-                .textFieldStyle(.roundedBorder)
-                .accessibilityLabel("Search languages")
+            HStack(spacing: 4) {
+                TextField("Search languages", text: $query)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("Search languages")
+                if !query.isEmpty {
+                    Button { query = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .hoverHighlight(cornerRadius: 4)
+                    .accessibilityLabel("Clear language search")
+                    .help("Clear search")
+                }
+            }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        let excluded = Set(languages + Self.commonCodes)
-                        let selected = languages.compactMap(TranscriptionLanguage.init(rawValue:))
+                        let excluded = Set(initialSelection + Self.commonCodes)
+                        let selected = initialSelection.compactMap(TranscriptionLanguage.init(rawValue:))
                         let common = Self.commonCodes.compactMap(TranscriptionLanguage.init(rawValue:))
-                            .filter { !languages.contains($0.rawValue) }
+                            .filter { !initialSelection.contains($0.rawValue) }
                         if !selected.isEmpty { section("Selected", selected) }
                         if !common.isEmpty { section("Common", common) }
                         section("All languages", TranscriptionLanguage.allCases.filter { !excluded.contains($0.rawValue) })
                     } else {
-                        let results = Self.orderedLanguages(query: query, selected: languages)
+                        let results = Self.orderedLanguages(query: query, selected: initialSelection)
                         if results.isEmpty {
                             Text("No matching languages")
                                 .foregroundStyle(.secondary)
@@ -352,7 +373,8 @@ struct RetranscriptionView: View {
             if advancedPresented {
                 OptionsPageHeader(title: CaptureOptionsView.Page.advanced.rawValue, backTo: heading) { advancedPresented = false }
                 AdvancedTranscriptionView(
-                    settings: $settings, languages: $languages, hints: $hints, caption: "Applies to this transcription only."
+                    settings: $settings, languages: $languages, hints: $hints,
+                    caption: "Applies to this transcription only.", showsModelStorage: false
                 )
             } else {
                 HStack {
@@ -399,16 +421,28 @@ struct AdvancedTranscriptionView: View {
     @Binding var hints: String
     var modelSelectionDisabled = false
     var caption = "Applies to future transcriptions."
+    var showsModelStorage = true
     @State var decodingExpanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 6) {
-                Text(caption)
-                    .wrappingCaption()
-                HelpPopover(text: "Vocabulary sets preferred spellings for both engines. Whisper also uses the names as hints while listening.")
-                Spacer(minLength: 0)
+        Group {
+            if decodingExpanded {
+                // Cap height when Decoding expands so the popover/sheet never clips off-screen on laptop displays.
+                ScrollView {
+                    advancedContent
+                }
+                .frame(height: showsModelStorage ? 540 : 420)
+            } else {
+                advancedContent
             }
+        }
+        .controlSize(.small)
+    }
+
+    private var advancedContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(caption)
+                .wrappingCaption()
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
                 GridRow {
                     Text("Engine")
@@ -438,7 +472,13 @@ struct AdvancedTranscriptionView: View {
                     }
                 }
                 GridRow {
-                    Text("Vocabulary")
+                    HStack(spacing: 2) {
+                        Text("Vocabulary")
+                        HelpPopover(
+                            text: "Vocabulary sets preferred spellings for both engines. Whisper also uses the names as hints while listening.",
+                            label: "About vocabulary"
+                        )
+                    }
                     TextField("GitHub, Jon -> John", text: $hints)
                         .textFieldStyle(.roundedBorder)
                         .help("Separate names with commas. Use Jon -> John to correct every occurrence of Jon.")
@@ -497,11 +537,12 @@ struct AdvancedTranscriptionView: View {
                 Text("Parakeet detects languages automatically. Only Whisper uses the language list and decoding options.")
                     .wrappingCaption()
             }
-            Divider()
-            Text("Models").font(.headline)
-            ModelStorageView()
+            if showsModelStorage {
+                Divider()
+                Text("Models").font(.headline)
+                ModelStorageView()
+            }
         }
-        .controlSize(.small)
     }
 
     private func option(_ title: String, value: Binding<Float>, range: ClosedRange<Float>, help: String) -> some View {
@@ -562,18 +603,20 @@ private struct LanguagesRow: View {
 /// A visible ? beside advanced controls; `.help()` tooltips alone stay hidden until hover.
 private struct HelpPopover: View {
     let text: String
+    var label: String = "About these options"
     @State private var showing = false
 
     var body: some View {
         Button { showing = true } label: {
             Image(systemName: "questionmark.circle")
                 .foregroundStyle(.secondary)
-                .frame(width: 24, height: 24)
+                .frame(width: 20, height: 20)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("About these options")
-        .help("About these options")
+        .hoverHighlight(cornerRadius: 4)
+        .accessibilityLabel(label)
+        .help(label)
         .popover(isPresented: $showing) {
             Text(text)
                 .font(.callout)
@@ -599,6 +642,7 @@ private struct OptionsPageHeader: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(.tint)
+            .hoverHighlight(cornerRadius: 6)
             .accessibilityLabel("Back to \(backTo)")
             .help("Back to \(backTo)")
             Text(title)

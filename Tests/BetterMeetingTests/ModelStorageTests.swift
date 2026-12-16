@@ -101,6 +101,25 @@ final class ModelStorageTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path), "A damaged model must download again")
     }
 
+    @MainActor
+    func testCancelModelDownloadClearsProgressWithoutError() async throws {
+        let (defaults, root) = try temporaryDefaults("BetterMeetingCancelModelDownload")
+        let model = makeModel(defaults)
+        let item = StoredModelInfo(
+            title: "Whisper Small", kind: .whisper(.small),
+            url: root.appendingPathComponent("model"), installed: false, sizeBytes: 0, downloadBytes: 1024
+        )
+        model.downloadStoredModel(item) { report in
+            report(0.25)
+            try await Task.sleep(for: .seconds(10))
+        }
+        XCTAssertEqual(model.modelDownload?.id, item.id)
+        model.cancelModelDownload()
+        await model.modelDownloadTask?.value
+        XCTAssertNil(model.modelDownload)
+        XCTAssertNil(model.modelDownloadError, "Cancelling a model download must not show an error")
+    }
+
     private func write(_ contents: String, to url: URL) throws {
         try write(Data(contents.utf8), to: url)
     }

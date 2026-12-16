@@ -611,21 +611,49 @@ final class RecoveryTests: XCTestCase {
     @MainActor
     func testSavedMeetingKeepsTheSameRowHeight() {
         _ = NSApplication.shared
-        let cases: [(Bool, Bool, MeetingRowStatus?)] = [
-            (false, false, nil), (true, false, nil), (false, true, nil),
-            (false, true, .queued), (false, true, .working("Transcribing · 100%"))
+        let cases: [(Bool, Bool, MeetingRowStatus?, URL?)] = [
+            (false, false, nil, nil), (true, false, nil, nil), (false, true, nil, nil),
+            (false, true, .queued, nil), (false, true, .working("Transcribing · 100%"), nil),
+            (false, false, .copied, nil), (false, true, nil, URL(fileURLWithPath: "/tmp/layout-preview/.recovery"))
         ]
-        for (saved, unfinished, status) in cases {
+        for (saved, unfinished, status, recovery) in cases {
             let item = MeetingHistoryItem(
                 title: "2026-09-05 14.39.08", recordedAt: Date(timeIntervalSince1970: 1_788_611_948),
                 duration: 3_934, folderURL: URL(fileURLWithPath: "/tmp/layout-preview"),
-                needsTranscription: unfinished, titleWasProvided: false
+                needsTranscription: unfinished, titleWasProvided: false, recoveryFolder: recovery
             )
             let row = NSHostingView(rootView: MeetingHistorySection(retranscribingMeeting: .constant(nil)).historyRow(item, isNew: saved, canEdit: true, status: status)
                 .environment(\.locale, Locale(identifier: "en_US"))
                 .frame(width: 264))
             XCTAssertEqual(row.fittingSize.height, 42, "The status indicators must not wrap meeting details")
         }
+    }
+
+    @MainActor
+    func testAdvancedDecodingCapsHeightAndRetranscriptionHidesModelStorage() throws {
+        _ = NSApplication.shared
+        let (defaults, root) = try temporaryDefaults("BetterMeetingAdvancedHeight")
+        let model = makeModel(defaults)
+        model.speechSettings.engine = .whisper
+        let expanded = AdvancedTranscriptionView(
+            settings: .constant(SpeechSettings(engine: .whisper)), languages: .constant(["en"]), hints: .constant(""),
+            decodingExpanded: true
+        )
+        let expandedHeight = hostingView(expanded.frame(width: 328), model: model).fittingSize.height
+        XCTAssertLessThanOrEqual(expandedHeight, 560, "Expanded Decoding must scroll instead of clipping off laptop screens")
+
+        let meeting = MeetingHistoryItem(
+            title: "Design review", recordedAt: Date(), duration: 60, folderURL: root,
+            needsTranscription: false, titleWasProvided: true
+        )
+        let optionsAdvancedHeight = hostingView(CaptureOptionsView(page: .advanced), model: model).fittingSize.height
+        let retranscribeAdvanced = RetranscriptionView(
+            meeting: meeting, languages: ["en"], hints: "", settings: SpeechSettings(engine: .whisper),
+            advancedPresented: true, dismiss: {}, start: { _, _, _ in }
+        )
+        let retranscribeHeight = hostingView(retranscribeAdvanced, model: model).fittingSize.height
+        XCTAssertLessThan(retranscribeHeight, optionsAdvancedHeight,
+                          "Per-meeting retranscription must omit global model storage")
     }
 
     @MainActor

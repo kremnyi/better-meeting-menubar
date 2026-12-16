@@ -231,9 +231,10 @@ final class RecordingSession: ObservableObject {
             model.meetingDetector.ownRecordingStarted(onWatchedMicrophone: onDefault)
             model.meetingDetector.watchCallEnd(recordingID: recordingID)
         }
+        let mic = model.activeMicrophoneName ?? "microphone"
         statusText = captureMode == .audioOnly
-            ? "Recording system audio and microphone. No screen video is saved."
-            : "Recording the selected display, system audio, and microphone."
+            ? "Recording system audio and \(mic). No screen video is saved."
+            : "Recording the selected display, system audio, and \(mic)."
         model.accessibilityAnnouncement("Recording started.")
         refreshDiskSpace()
         // Added to the main run loop below, so each tick already runs on the main actor.

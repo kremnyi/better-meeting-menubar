@@ -181,9 +181,12 @@ struct UpcomingMeetingView: View {
                         Text("Upcoming meetings").font(.callout.weight(.medium))
                         Spacer()
                         Button(action: configure) {
-                            Image(systemName: "slider.horizontal.3").frame(width: 28, height: 24)
+                            Image(systemName: "calendar.badge.clock")
+                                .frame(width: 28, height: 24)
+                                .contentShape(Rectangle())
                         }
                             .buttonStyle(.borderless)
+                            .hoverHighlight(cornerRadius: 6)
                             .accessibilityLabel("Meeting options")
                             .help("Calendars and meeting suggestions")
                     }
@@ -205,72 +208,71 @@ struct UpcomingMeetingView: View {
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel("Loading upcoming meetings")
                     } else {
-                        let layout = UpcomingMeetingLayout.make(events: calendar.events, now: Date())
-                        if let event = layout.primary {
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(alignment: .top, spacing: 8) {
-                                    let range = event.timeRange
-                                    openButton(event, accessibilityLabel: "\(event.title), \(event.relativeStart(at: Date())), \(range)") { service in
-                                        let details = " · " + range + (service.map { " · " + $0 } ?? "")
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            Text(event.title).lineLimit(2)
-                                            TimelineView(.periodic(from: .now, by: 60)) { context in
-                                                Text(event.relativeStart(at: context.date) + details).wrappingCaption()
+                        TimelineView(.periodic(from: .now, by: 30)) { context in
+                            let now = context.date
+                            let layout = UpcomingMeetingLayout.make(events: calendar.events, now: now)
+                            if let event = layout.primary {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(alignment: .top, spacing: 8) {
+                                        let range = event.timeRange
+                                        let relative = event.relativeStart(at: now)
+                                        openButton(event, accessibilityLabel: "\(event.title), \(relative), \(range)") { service in
+                                            let details = " · " + range + (service.map { " · " + $0 } ?? "")
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text(event.title).lineLimit(2)
+                                                Text(relative + details).wrappingCaption()
                                             }
                                         }
+                                        UpcomingRecordButton(title: event.title) { record(event) }
                                     }
-                                    Button { record(event) } label: {
-                                        Image(systemName: "record.circle")
-                                            .font(.system(size: 16))
-                                            .frame(width: 28, height: 28)
-                                            .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .accessibilityLabel("Record this meeting: \(event.title)")
-                                    .help("Record this meeting")
-                                }
-                                if !layout.compact.isEmpty {
-                                    Divider().padding(.vertical, 2)
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text("Later today")
-                                            .font(.caption).foregroundStyle(.secondary)
-                                        ForEach(layout.compact) { meeting in
-                                            let range = meeting.timeRange
-                                            openButton(meeting, accessibilityLabel: "\(meeting.title), \(range)") { _ in
-                                                HStack(spacing: 8) {
-                                                    Text(range)
-                                                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
-                                                    Text(meeting.title).font(.caption).lineLimit(1)
-                                                    Spacer(minLength: 0)
+                                    if !layout.compact.isEmpty {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text("Later today")
+                                                .font(.caption).foregroundStyle(.secondary)
+                                            ForEach(layout.compact) { meeting in
+                                                let range = meeting.timeRange
+                                                openButton(meeting, accessibilityLabel: "\(meeting.title), \(range)") { _ in
+                                                    HStack(spacing: 8) {
+                                                        Text(range)
+                                                            .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                                                        Text(meeting.title).font(.caption).lineLimit(1)
+                                                        Spacer(minLength: 0)
+                                                    }
                                                 }
                                             }
                                         }
+                                        .padding(.top, 4)
+                                    }
+                                    if layout.extraTodayCount > 0 {
+                                        Button { NSWorkspace.shared.open(Self.calendarURL) } label: {
+                                            Text(Self.moreToday(layout.extraTodayCount))
+                                                .font(.caption).foregroundStyle(.secondary)
+                                        }
+                                        .buttonStyle(MeetingRowButtonStyle())
+                                        .help("Open Calendar")
+                                        .accessibilityLabel(Self.moreToday(layout.extraTodayCount, spoken: true))
+                                        .accessibilityHint("Opens Calendar")
                                     }
                                 }
-                                if layout.extraTodayCount > 0 {
-                                    Button { NSWorkspace.shared.open(Self.calendarURL) } label: {
-                                        Text(Self.moreToday(layout.extraTodayCount))
-                                            .font(.caption).foregroundStyle(.secondary)
-                                    }
-                                    .buttonStyle(MeetingRowButtonStyle())
-                                    .help("Open Calendar")
-                                    .accessibilityLabel(Self.moreToday(layout.extraTodayCount, spoken: true))
-                                    .accessibilityHint("Opens Calendar")
+                            } else if !calendar.calendars.contains(where: { calendar.selectedIDs.contains($0.id) }) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("No calendars selected.").wrappingCaption()
+                                    Button("Choose calendars…", action: configure)
+                                        .buttonStyle(.link)
+                                        .controlSize(.small)
                                 }
+                            } else {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("No more meetings today.")
+                                    if let tomorrow = layout.tomorrowFirst {
+                                        openButton(tomorrow, accessibilityLabel: "\(tomorrow.title), tomorrow \(tomorrow.timeRange)") { _ in
+                                            Text("Tomorrow " + tomorrow.scheduledStart.formatted(date: .omitted, time: .shortened) + " · " + tomorrow.title)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                }
+                                .wrappingCaption()
                             }
-                        } else if !calendar.calendars.contains(where: { calendar.selectedIDs.contains($0.id) }) {
-                            Text("Choose calendars in Options → Meetings to see them here.").wrappingCaption()
-                        } else {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("No more meetings today.")
-                                if let tomorrow = layout.tomorrowFirst {
-                                    openButton(tomorrow, accessibilityLabel: "\(tomorrow.title), tomorrow \(tomorrow.timeRange)") { _ in
-                                        Text("Tomorrow " + tomorrow.scheduledStart.formatted(date: .omitted, time: .shortened) + " · " + tomorrow.title)
-                                            .lineLimit(1)
-                                    }
-                                }
-                            }
-                            .wrappingCaption()
                         }
                     }
                 }
@@ -292,6 +294,33 @@ struct UpcomingMeetingView: View {
 
     private static func moreToday(_ count: Int, spoken: Bool = false) -> String {
         "\(count) more" + (spoken ? (count == 1 ? " meeting" : " meetings") : "") + " today"
+    }
+}
+
+private struct UpcomingRecordButton: View {
+    let title: String
+    let action: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "record.circle")
+                .font(.system(size: 16))
+                .foregroundStyle(hovering
+                    ? AnyShapeStyle(colorScheme == .dark ? Color.signalCoralBright : Color.signalCoral)
+                    : AnyShapeStyle(.primary))
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .hoverHighlight(cornerRadius: 6)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
+        .onHover { hovering = $0 }
+        .onDisappear { hovering = false }
+        .accessibilityLabel("Record this meeting: \(title)")
+        .help("Record this meeting")
     }
 }
 
