@@ -36,7 +36,7 @@ struct MeetingManifest: Codable {
 /// A Whisper meeting keeps every setting. A Parakeet meeting keeps the engine, the Parakeet model, and the speaker-label choice:
 /// Parakeet uses no Whisper setting, and a Whisper model in the file would look like the model that made the transcript.
 struct MeetingSpeechSettings: Codable {
-    static let parakeetModel = "parakeet-tdt-0.6b-v3"
+    static let parakeetModel = ParakeetModel.ultra.rawValue
 
     let settings: SpeechSettings
 
@@ -44,7 +44,7 @@ struct MeetingSpeechSettings: Codable {
 
     private struct Parakeet: Codable {
         var engine = TranscriptionEngine.parakeet
-        var model = MeetingSpeechSettings.parakeetModel
+        var model = ParakeetModel.v3.rawValue
         var speakerLabels: Bool?
     }
 
@@ -58,12 +58,13 @@ struct MeetingSpeechSettings: Codable {
         guard saved.engine == .parakeet else {
             throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Whisper settings are incomplete."))
         }
-        settings = SpeechSettings(engine: .parakeet, speakerLabels: saved.speakerLabels)
+        let parakeetModel = ParakeetModel(rawValue: saved.model) ?? .v3
+        settings = SpeechSettings(engine: .parakeet, parakeetModel: parakeetModel, speakerLabels: saved.speakerLabels)
     }
 
     func encode(to encoder: Encoder) throws {
         if settings.engine == .parakeet {
-            try Parakeet(speakerLabels: settings.speakerLabels).encode(to: encoder)
+            try Parakeet(model: settings.selectedParakeetModel.rawValue, speakerLabels: settings.speakerLabels).encode(to: encoder)
         } else {
             try settings.encode(to: encoder)
         }
@@ -338,6 +339,7 @@ enum MeetingArtifacts {
         guard settings.engine == .parakeet else { return settings }
         var merged = preferences
         merged.engine = .parakeet
+        merged.parakeetModel = settings.parakeetModel
         merged.speakerLabels = settings.speakerLabels
         return merged
     }

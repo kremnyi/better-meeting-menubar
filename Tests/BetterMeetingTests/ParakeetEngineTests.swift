@@ -5,41 +5,45 @@ import XCTest
 final class ParakeetEngineTests: XCTestCase {
     func testMalformedVocabularyIsNotReadyAndRepairKeepsModels() async throws {
         let root = temporaryRoot("ParakeetVocabulary")
-        let folder = root.appendingPathComponent("models/parakeet-tdt-0.6b-v3")
-        let fm = FileManager.default
-        for name in ["Preprocessor.mlmodelc", "Encoder.mlmodelc", "Decoder.mlmodelc", "JointDecisionv3.mlmodelc"] {
-            try fm.createDirectory(at: folder.appendingPathComponent(name), withIntermediateDirectories: true)
-        }
-        let vocabulary = folder.appendingPathComponent("parakeet_vocab.json")
-        let valid = Data("{\"0\":\"<blank>\",\"1\":\"hello\"}".utf8)
-        try valid.write(to: vocabulary)
-        XCTAssertTrue(AsrModels.modelsExist(at: folder, version: .v3), "Fixture must reach the vocabulary check")
-        XCTAssertTrue(LocalTranscriber.cachedParakeetModels(in: root))
-        let transcriber = LocalTranscriber(downloadBase: root)
-        try await transcriber.repairParakeetVocabulary()
-        XCTAssertEqual(try Data(contentsOf: vocabulary), valid)
-        for invalid in ["{broken", "{}", "{\"word\":\"hello\"}"] {
-            try Data(invalid.utf8).write(to: vocabulary)
-            XCTAssertFalse(LocalTranscriber.cachedParakeetModels(in: root))
-            let cancelled = Task {
-                withUnsafeCurrentTask { $0?.cancel() }
-                try await transcriber.repairParakeetVocabulary()
+        for model in ParakeetModel.allCases {
+            let folder = root.appendingPathComponent("models/\(model.rawValue)")
+            let fm = FileManager.default
+            for name in ["Preprocessor.mlmodelc", "Encoder.mlmodelc", "Decoder.mlmodelc", "JointDecisionv3.mlmodelc"] {
+                try fm.createDirectory(at: folder.appendingPathComponent(name), withIntermediateDirectories: true)
             }
-            if case .success = await cancelled.result { XCTFail("Cancellation must stop repair") }
-            XCTAssertTrue(fm.fileExists(atPath: vocabulary.path), "Cancellation must preserve every cached file")
-            try await transcriber.repairParakeetVocabulary()
-            XCTAssertFalse(fm.fileExists(atPath: vocabulary.path), "The next download must fetch a fresh vocabulary")
-            XCTAssertTrue(fm.fileExists(atPath: folder.appendingPathComponent("Encoder.mlmodelc").path),
-                          "Repair must keep the large model files")
+            let vocabulary = folder.appendingPathComponent("parakeet_vocab.json")
+            let valid = Data("{\"0\":\"<blank>\",\"1\":\"hello\"}".utf8)
+            try valid.write(to: vocabulary)
+            XCTAssertTrue(AsrModels.modelsExist(at: folder, version: model.asrVersion), "Fixture must reach the vocabulary check")
+            XCTAssertTrue(LocalTranscriber.cachedParakeetModels(in: root, model: model))
+            let transcriber = LocalTranscriber(downloadBase: root)
+            try await transcriber.repairParakeetVocabulary(model: model)
+            XCTAssertEqual(try Data(contentsOf: vocabulary), valid)
+            for invalid in ["{broken", "{}", "{\"word\":\"hello\"}"] {
+                try Data(invalid.utf8).write(to: vocabulary)
+                XCTAssertFalse(LocalTranscriber.cachedParakeetModels(in: root, model: model))
+                let cancelled = Task {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    try await transcriber.repairParakeetVocabulary(model: model)
+                }
+                if case .success = await cancelled.result { XCTFail("Cancellation must stop repair") }
+                XCTAssertTrue(fm.fileExists(atPath: vocabulary.path), "Cancellation must preserve every cached file")
+                try await transcriber.repairParakeetVocabulary(model: model)
+                XCTAssertFalse(fm.fileExists(atPath: vocabulary.path), "The next download must fetch a fresh vocabulary")
+                XCTAssertTrue(fm.fileExists(atPath: folder.appendingPathComponent("Encoder.mlmodelc").path),
+                              "Repair must keep the large model files")
+            }
         }
     }
 
     func testTooShortAudioGivesAnEmptyTranscriptWithoutTheModel() async throws {
         let root = temporaryRoot("ParakeetShortAudio")
         // A folder where the vocabulary belongs makes any model access fail at once instead of downloading.
-        try FileManager.default.createDirectory(
-            at: root.appendingPathComponent("models/parakeet-tdt-0.6b-v3/parakeet_vocab.json"), withIntermediateDirectories: true
-        )
+        for model in ParakeetModel.allCases {
+            try FileManager.default.createDirectory(
+                at: root.appendingPathComponent("models/\(model.rawValue)/parakeet_vocab.json"), withIntermediateDirectories: true
+            )
+        }
         let transcriber = LocalTranscriber(downloadBase: root)
         // A recording stopped at once: no samples, or 0.1 s, which FluidAudio rejects as invalid audio.
         for samples in [[Float](), [Float](repeating: 0, count: 1_600)] {
@@ -116,5 +120,65 @@ final class ParakeetEngineTests: XCTestCase {
         XCTAssertEqual(LocalTranscriber.segments(from: result).map(\.text), ["One line"])
         let empty = ASRResult(text: " ", confidence: 1, duration: 0, processingTime: 0)
         XCTAssertTrue(LocalTranscriber.segments(from: empty).isEmpty)
+        let spaced = ASRResult(text: "Ready ?", confidence: 1, duration: 2, processingTime: 0.1, tokenTimings: [
+            TokenTiming(token: "Ready", tokenId: 1, startTime: 0, endTime: 0.5, confidence: 1),
+            TokenTiming(token: " ?", tokenId: 2, startTime: 0.5, endTime: 0.6, confidence: 1),
+            TokenTiming(token: " Yes", tokenId: 3, startTime: 0.7, endTime: 1.0, confidence: 1),
+            TokenTiming(token: " !", tokenId: 4, startTime: 1.0, endTime: 1.1, confidence: 1),
+        ])
+        XCTAssertEqual(LocalTranscriber.segments(from: spaced).map(\.text), ["Ready?", "Yes!"])
+    }
+
+    func testParakeetLanguageSwitchDetectsEuropeanLanguages() {
+        let germanEnglish = [
+            TranscriptSegment(start: 0, end: 3, text: "Wir besprechen heute den neuen Zeitplan für das Projekt.", language: nil),
+            TranscriptSegment(start: 3.5, end: 6, text: "We should ship the release candidate before Friday.", language: nil),
+        ]
+        XCTAssertTrue(ParakeetLanguage.containsSwitch(in: germanEnglish))
+        let greekEnglish = [
+            TranscriptSegment(start: 0, end: 3, text: "Καλημέρα, ας ξεκινήσουμε τη συνάντηση.", language: nil),
+            TranscriptSegment(start: 3.5, end: 6, text: "Let us review the numbers now.", language: nil),
+        ]
+        XCTAssertTrue(ParakeetLanguage.containsSwitch(in: greekEnglish))
+        let englishOnly = [
+            TranscriptSegment(start: 0, end: 3, text: "We should ship the release candidate before Friday.", language: nil),
+            TranscriptSegment(start: 3.5, end: 6, text: "Let us review the numbers now.", language: nil),
+        ]
+        XCTAssertFalse(ParakeetLanguage.containsSwitch(in: englishOnly))
+    }
+
+    func testSpeechWindowsLevelsContinuousQuietSpeechAndFindsPausesInNoise() {
+        let rate = 16_000
+        // 1 s silence + 4 s continuous quiet 440 Hz tone (RMS ~0.002) + 1 s silence.
+        var quietSpeech = [Float](repeating: 0, count: rate * 6)
+        for i in rate..<(rate * 5) {
+            quietSpeech[i] = 0.003 * sin(2 * .pi * 440 * Float(i) / Float(rate))
+        }
+        let (leveled, quiet) = SpeechWindows(quietSpeech).leveled(window: 3 * rate)
+        XCTAssertFalse(quiet.isEmpty, "A 4-second quiet turn must be marked for boosting")
+        // Verify the middle of continuous quiet speech (t = 3.0s) stayed boosted, not ducked back to 1.0.
+        let middleEnergy = leveled.energy[145..<155].reduce(0, +) / 10
+        XCTAssertGreaterThan(middleEnergy.squareRoot(), 0.025, "Continuous quiet speech must keep its gain in the middle")
+        XCTAssertLessThanOrEqual(leveled.samples.map(abs).max() ?? 0, 0.95, "Leveling must never clip")
+
+        // Steady noise must never be boosted.
+        var state: UInt64 = 123
+        let steadyNoise = (0..<(rate * 6)).map { _ -> Float in
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return (Float(state >> 40) / Float(1 << 24) * 2 - 1) * 0.002
+        }
+        let (noiseResult, noiseQuiet) = SpeechWindows(steadyNoise).leveled(window: 3 * rate)
+        XCTAssertTrue(noiseQuiet.isEmpty)
+        XCTAssertEqual(noiseResult.samples, steadyNoise, "Steady background noise must remain untouched")
+
+        // Elevated room noise floor (-44 dBFS, amp ~0.009) with loud speech (amp 0.3) and a 1 s pause at t = 6..7 s.
+        var noisyRoom = (0..<(rate * 13)).map { i -> Float in
+            let hum = 0.006 * sin(2 * .pi * 120 * Float(i) / Float(rate))
+            let inPause = i >= rate * 6 && i < rate * 7
+            return inPause ? hum : hum + 0.3 * sin(2 * .pi * 440 * Float(i) / Float(rate))
+        }
+        let ranges = SpeechWindows(noisyRoom).ranges(minimumSeconds: 5, pauseFrames: 25)
+        XCTAssertEqual(ranges.count, 2, "Adaptive pause detection must find pauses above -50 dBFS room tone")
+        noisyRoom.removeAll()
     }
 }

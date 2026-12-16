@@ -17,11 +17,23 @@ struct TranscriptVocabulary {
                   let name = pair.last, !name.isEmpty else { continue }
             names.append(name)
             if pair.count == 2 { terms[heard.lowercased()] = name }
-            guard name.contains(where: \.isUppercase) else { continue }
-            // A model may write a product name such as "GitHub" as two words.
-            let spaced = name.replacingOccurrences(of: #"(\p{Ll})(\p{Lu})"#, with: "$1 $2", options: .regularExpression)
+            let hasUpper = name.contains(where: \.isUppercase)
+            let hasHyphen = name.contains("-")
+            guard hasUpper || hasHyphen else { continue }
+            var variants: [String] = []
+            if hasUpper {
+                // A model may write a product name such as "GitHub" as two words.
+                let spaced = name.replacingOccurrences(of: #"(\p{Ll})(\p{Lu})"#, with: "$1 $2", options: .regularExpression)
+                variants += [name.lowercased(), spaced.lowercased()]
+            }
+            if hasHyphen {
+                let spaced = name.replacingOccurrences(of: "-", with: " ").lowercased()
+                let joined = name.replacingOccurrences(of: "-", with: "").lowercased()
+                variants.append(spaced)
+                if joined.count >= 4 { variants.append(joined) }
+            }
             // Generated spellings must never override an explicit correction.
-            for key in [name.lowercased(), spaced.lowercased()] where terms[key] == nil { terms[key] = name }
+            for key in variants where terms[key] == nil { terms[key] = name }
         }
         prompt = hints.contains("->") ? names.joined(separator: ", ") : hints.trimmingCharacters(in: .whitespacesAndNewlines)
         spellings = terms

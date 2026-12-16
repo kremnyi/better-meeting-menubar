@@ -20,17 +20,19 @@ extension Double {
 struct StoredModelInfo: Identifiable, Sendable {
     enum Kind: Sendable {
         case whisper(SpeechModel)
-        case parakeet
+        case parakeet(ParakeetModel)
         case speakerLabels
 
         init(_ settings: SpeechSettings) {
-            self = settings.selectedEngine == .whisper ? .whisper(settings.model) : .parakeet
+            self = settings.selectedEngine == .whisper
+                ? .whisper(settings.model)
+                : .parakeet(settings.selectedParakeetModel)
         }
 
         func isUsed(by settings: SpeechSettings) -> Bool {
             switch self {
             case .whisper(let model): settings.selectedEngine == .whisper && settings.model == model
-            case .parakeet: settings.selectedEngine == .parakeet
+            case .parakeet(let model): settings.selectedEngine == .parakeet && settings.selectedParakeetModel == model
             case .speakerLabels: settings.speakerLabels == true
             }
         }
@@ -49,7 +51,7 @@ struct StoredModelInfo: Identifiable, Sendable {
 
 actor LocalTranscriber {
     private var whisper: (model: SpeechModel, kit: MeetingWhisperKit)?
-    private var parakeet: AsrManager?
+    private var parakeet: (model: ParakeetModel, manager: AsrManager)?
     private var speakerKit: SpeakerKit?
     private var activeTranscriptions = 0
     private let downloadBase: URL
@@ -66,13 +68,13 @@ actor LocalTranscriber {
         return hasModelFiles(in: folder) ? folder : nil
     }
 
-    static func cachedParakeetModels(in downloadBase: URL = defaultDownloadBase) -> Bool {
-        AsrModels.modelsExist(at: parakeetDirectory(in: downloadBase), version: parakeetVersion)
-            && (try? Data(contentsOf: parakeetVocabulary(in: downloadBase))).map(validParakeetVocabulary) == true
+    static func cachedParakeetModels(in downloadBase: URL = defaultDownloadBase, model: ParakeetModel = .ultra) -> Bool {
+        AsrModels.modelsExist(at: parakeetDirectory(model, in: downloadBase), version: model.asrVersion)
+            && (try? Data(contentsOf: parakeetVocabulary(model, in: downloadBase))).map(validParakeetVocabulary) == true
     }
 
-    private static func parakeetVocabulary(in downloadBase: URL) -> URL {
-        parakeetDirectory(in: downloadBase).appendingPathComponent(ModelNames.ASR.vocabularyFile)
+    private static func parakeetVocabulary(_ model: ParakeetModel, in downloadBase: URL) -> URL {
+        parakeetDirectory(model, in: downloadBase).appendingPathComponent(ModelNames.ASR.vocabularyFile)
     }
 
     private static func validParakeetVocabulary(_ data: Data) -> Bool {
@@ -83,9 +85,9 @@ actor LocalTranscriber {
     }
 
     /// Only a malformed vocabulary is removed (FluidAudio fetches it again); read failures and cancellation keep the cache.
-    func repairParakeetVocabulary() throws {
+    func repairParakeetVocabulary(model: ParakeetModel = .ultra) throws {
         try Task.checkCancellation()
-        let vocabulary = Self.parakeetVocabulary(in: downloadBase)
+        let vocabulary = Self.parakeetVocabulary(model, in: downloadBase)
         guard FileManager.default.fileExists(atPath: vocabulary.path) else { return }
         let data = try Data(contentsOf: vocabulary)
         guard !Self.validParakeetVocabulary(data) else { return }
@@ -97,11 +99,9 @@ actor LocalTranscriber {
         downloadBase.appendingPathComponent("models/argmaxinc/whisperkit-coreml/\(model.rawValue)")
     }
 
-    private static func parakeetDirectory(in downloadBase: URL) -> URL {
-        downloadBase.appendingPathComponent("models/parakeet-tdt-0.6b-v3", isDirectory: true)
+    private static func parakeetDirectory(_ model: ParakeetModel, in downloadBase: URL) -> URL {
+        downloadBase.appendingPathComponent("models/\(model.rawValue)", isDirectory: true)
     }
-
-    private static let parakeetVersion = AsrModelVersion.v3
 
     private static func hasManifest(_ url: URL) -> Bool {
         let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
@@ -149,15 +149,16 @@ actor LocalTranscriber {
                 existsOnDisk: [url, partialDownloads(of: url)].contains { FileManager.default.fileExists(atPath: $0.path) }
             )
         }
-        let parakeet = parakeetDirectory(in: downloadBase)
         let speakers = speakerKitDirectory(in: downloadBase)
         return SpeechModel.allCases.map { model in
             let url = whisperDirectory(model, in: downloadBase)
             return info("Whisper \(model.label)", kind: .whisper(model), url: url,
                         installed: hasModelFiles(in: url), downloadBytes: model.downloadBytes)
+        } + ParakeetModel.allCases.map { model in
+            let url = parakeetDirectory(model, in: downloadBase)
+            return info("Parakeet \(model.label)", kind: .parakeet(model), url: url,
+                        installed: cachedParakeetModels(in: downloadBase, model: model), downloadBytes: model.downloadBytes)
         } + [
-            info("Parakeet v3", kind: .parakeet, url: parakeet,
-                 installed: cachedParakeetModels(in: downloadBase), downloadBytes: 470_000_000),
             info("Speaker labels", kind: .speakerLabels, url: speakers,
                  installed: hasSpeakerModels(in: speakers), downloadBytes: 11_000_000),
         ]
@@ -231,7 +232,7 @@ actor LocalTranscriber {
         guard !onlyIfIdle || activeTranscriptions == 0 else { return }
         await whisper.take()?.kit.unloadModels()
         guard !onlyIfIdle || activeTranscriptions == 0 else { return }
-        await parakeet.take()?.cleanup()
+        await parakeet.take()?.manager.cleanup()
         guard !onlyIfIdle || activeTranscriptions == 0 else { return }
         await speakerKit.take()?.unloadModels()
     }
@@ -242,7 +243,9 @@ actor LocalTranscriber {
         if let model = whisper?.model, holds(Self.whisperDirectory(model, in: downloadBase)) {
             await whisper.take()?.kit.unloadModels()
         }
-        if parakeet != nil, holds(Self.parakeetDirectory(in: downloadBase)) { await parakeet.take()?.cleanup() }
+        if let model = parakeet?.model, holds(Self.parakeetDirectory(model, in: downloadBase)) {
+            await parakeet.take()?.manager.cleanup()
+        }
         if speakerKit != nil, holds(Self.speakerKitDirectory(in: downloadBase)) { await speakerKit.take()?.unloadModels() }
         for folder in [url, Self.partialDownloads(of: url)] where FileManager.default.fileExists(atPath: folder.path) {
             try FileManager.default.removeItem(at: folder)
@@ -265,10 +268,10 @@ actor LocalTranscriber {
         switch kind {
         case .whisper(let model):
             try await download(model: model, progress: progress)
-        case .parakeet:
-            try repairParakeetVocabulary()
+        case .parakeet(let model):
+            try repairParakeetVocabulary(model: model)
             _ = try await AsrModels.download(
-                to: Self.parakeetDirectory(in: downloadBase), version: Self.parakeetVersion
+                to: Self.parakeetDirectory(model, in: downloadBase), version: model.asrVersion
             ) { update in
                 guard case .downloading = update.phase, let fraction = update.fractionCompleted.unitClamped else { return }
                 progress(fraction)
@@ -315,18 +318,19 @@ actor LocalTranscriber {
     }
 
     func prepareParakeet(
+        model: ParakeetModel = .ultra,
         progressHandler: @escaping @Sendable (LocalTranscriptionProgress) -> Void
     ) async throws -> AsrManager {
-        if let parakeet { return parakeet }
+        if let parakeet, parakeet.model == model { return parakeet.manager }
         await unloadLoadedModels()
         try Task.checkCancellation()
         progressHandler(.preparingModel)
-        try repairParakeetVocabulary()
-        let folder = Self.parakeetDirectory(in: downloadBase)
+        try repairParakeetVocabulary(model: model)
+        let folder = Self.parakeetDirectory(model, in: downloadBase)
         let models = try await Self.removingDamagedModel(at: folder) {
             try await AsrModels.downloadAndLoad(
                 to: folder,
-                version: Self.parakeetVersion,
+                version: model.asrVersion,
                 progressHandler: { progress in
                     switch progress.phase {
                     case .listing:
@@ -344,7 +348,7 @@ actor LocalTranscriber {
         progressHandler(.loadingModel)
         let manager = AsrManager(config: .default)
         try await manager.loadModels(models)
-        parakeet = manager
+        parakeet = (model, manager)
         try Task.checkCancellation()
         return manager
     }
@@ -364,80 +368,167 @@ actor LocalTranscriber {
         let segments: [TranscriptSegment]
         switch settings.selectedEngine {
         case .parakeet:
-            segments = try await transcribeParakeet(audio: audio, labelSources: settings.speakerLabels == true,
-                                                   progressHandler: progressHandler)
-        case .whisper:
-            let hints = vocabulary.prompt
-            var promptTokens: [Int]?
-            var chunks: [AudioChunk] = []
-            var prepared: SpeechWindows?
-            func speech() async throws -> SpeechWindows {
-                if let prepared { return prepared }
-                let samples = try await audio.load()
-                let input = samples.contains(where: { $0 != 0 }) ? SpeechWindows(samples).leveled().speech : SpeechWindows([])
-                prepared = input
-                return input
-            }
-            segments = try await TranscriptionPasses.run(
-                audioURL: audioURL, languages: languages, hints: hints, settings: settings, audioReady: audioReady,
-                detectLanguages: {
-                    let samples = try await speech().samples
-                    guard !samples.isEmpty else { return [] }
-                    let whisper = try await self.prepare(model: settings.model, progressHandler: progressHandler)
-                    return try await whisper.languageProbabilities(in: samples, candidates: languages)
-                },
+            segments = try await transcribeParakeet(
+                audio: audio, model: settings.selectedParakeetModel, labelSources: settings.speakerLabels == true,
                 progressHandler: progressHandler
-            ) { options, report in
-                let input = try await speech()
-                guard !input.samples.isEmpty else { return [] }
-                let whisper = try await self.prepare(model: settings.model, progressHandler: progressHandler)
-                guard let language = options.language else { throw TranscriptionError.invalidLanguages }
-                var options = options
-                if !hints.isEmpty, promptTokens == nil {
-                    guard let tokenizer = whisper.tokenizer else { throw WhisperError.tokenizerUnavailable() }
-                    promptTokens = tokenizer.encode(text: " " + hints)
-                }
-                options.promptTokens = promptTokens
-                report(0)
-                try Task.checkCancellation()
-                let duration = Double(input.samples.count) / Double(WhisperKit.sampleRate)
-                // Chunks decoded in parallel finish out of order; report the furthest point reached.
-                let furthest = OSAllocatedUnfairLock(initialState: 0.0)
-                whisper.segmentDiscoveryCallback = { segments in
-                    guard duration > 0, let end = segments.lazy.map(\.end).max() else { return }
-                    report(furthest.withLock { reached in
-                        reached = max(reached, min(max(Double(end) / duration, 0), 0.99))
-                        return reached
-                    })
-                }
-                defer { whisper.segmentDiscoveryCallback = nil }
-                let results = try await whisper.transcribePass(input, options: options, chunks: &chunks)
-                try Task.checkCancellation()
-                return results.lazy.flatMap(\.segments).compactMap { segment in
-                    let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !text.isEmpty else { return nil }
-                    // A decoding window may span a language change. Average this line's tokens,
-                    // including its timestamps, just as WhisperKit does for the whole window.
-                    var sum: Float = 0, count = 0
-                    for (token, probabilities) in zip(segment.tokens, segment.tokenLogProbs) {
-                        guard let logP = probabilities[token], logP.isFinite else { continue }
-                        sum += logP
-                        count += 1
-                    }
-                    return ScoredSegment(
-                        start: Double(segment.start), end: Double(segment.end), text: text,
-                        lang: language, score: segment.avgLogprob, nospeech: segment.noSpeechProb,
-                        lineScore: count == 0 ? nil : sum / Float(count)
-                    )
-                }
-            }
+            )
+        case .whisper:
+            segments = try await transcribeWhisperCall(
+                audioURL: audioURL, audio: audio, languages: languages, hints: vocabulary.prompt,
+                settings: settings, audioReady: audioReady, progressHandler: progressHandler
+            )
         }
         try Task.checkCancellation()
         return vocabulary.apply(to: segments)
     }
 
+    private func transcribeWhisperCall(
+        audioURL: URL,
+        audio: MeetingAudio,
+        languages: [String],
+        hints: String,
+        settings: SpeechSettings,
+        audioReady: (@Sendable () async throws -> Void)?,
+        progressHandler: @escaping @Sendable (LocalTranscriptionProgress) -> Void
+    ) async throws -> [TranscriptSegment] {
+        func half(_ index: Int) -> @Sendable (LocalTranscriptionProgress) -> Void {
+            { progress in
+                if case .transcribing(let fraction, let language, let pass, let total) = progress {
+                    progressHandler(.transcribing((Double(index) + fraction) / 2, language: language, pass: pass, total: total))
+                } else {
+                    progressHandler(progress)
+                }
+            }
+        }
+        let labelSources = settings.speakerLabels == true
+        // AudioOnlyRecording writes system audio first, then microphone. Decode them independently
+        // so simultaneous voices don't mask each other.
+        if let tracks = try? await audio.callTracks(), tracks.count == 2 {
+            var sources: [(lines: [TranscriptSegment], signal: CallTranscript.Signal)] = []
+            let prefixes = ["system_", "mic_"]
+            for (index, track) in tracks.enumerated() {
+                try Task.checkCancellation()
+                guard let samples = try? await track.samples(), !samples.isEmpty else { break }
+                let raw = SpeechWindows(samples)
+                let lines = try await transcribeWhisperSamples(
+                    raw, start: track.start, audioURL: audioURL, cachePrefix: prefixes[index],
+                    languages: languages, hints: hints, settings: settings,
+                    audioReady: index == 0 ? audioReady : nil, progressHandler: half(index)
+                )
+                sources.append((lines, CallTranscript.Signal(raw, start: track.start)))
+            }
+            if sources.count == 2 {
+                return CallTranscript.merge(system: sources[0].lines, microphone: sources[1].lines, labelSources: labelSources,
+                                            signals: (sources[0].signal, sources[1].signal))
+            }
+        }
+        try Task.checkCancellation()
+        let mix = SpeechWindows(try await audio.load())
+        if let mic = try? await audio.screenMicrophone(),
+           let aligned = CallTranscript.alignedMicrophone(mic, in: mix) {
+            let primary = try await transcribeWhisperSamples(
+                mix, start: 0, audioURL: audioURL, cachePrefix: "",
+                languages: languages, hints: hints, settings: settings,
+                audioReady: audioReady, progressHandler: half(0)
+            )
+            let extra = try await recoverSpeech(after: primary) {
+                try await transcribeWhisperSamples(
+                    SpeechWindows(aligned.samples), start: aligned.start, audioURL: audioURL, cachePrefix: "mic_",
+                    languages: languages, hints: hints, settings: settings,
+                    audioReady: nil, progressHandler: half(1)
+                )
+            }
+            return CallTranscript.merge(system: primary, microphone: extra, labelSources: labelSources, alreadyMixed: true)
+        }
+        return try await transcribeWhisperSamples(
+            mix, start: 0, audioURL: audioURL, cachePrefix: "",
+            languages: languages, hints: hints, settings: settings,
+            audioReady: audioReady, progressHandler: progressHandler
+        )
+    }
+
+    private func transcribeWhisperSamples(
+        _ raw: SpeechWindows,
+        start: Double,
+        audioURL: URL,
+        cachePrefix: String,
+        languages: [String],
+        hints: String,
+        settings: SpeechSettings,
+        audioReady: (@Sendable () async throws -> Void)?,
+        progressHandler: @escaping @Sendable (LocalTranscriptionProgress) -> Void
+    ) async throws -> [TranscriptSegment] {
+        var promptTokens: [Int]?
+        var chunks: [AudioChunk] = []
+        var prepared: SpeechWindows?
+        func speech() -> SpeechWindows {
+            if let prepared { return prepared }
+            let input = raw.samples.contains(where: { $0 != 0 }) ? raw.leveled().speech : SpeechWindows([])
+            prepared = input
+            return input
+        }
+        let segments = try await TranscriptionPasses.run(
+            audioURL: audioURL, languages: languages, hints: hints, settings: settings,
+            cachePrefix: cachePrefix, audioReady: audioReady,
+            detectLanguages: {
+                let samples = speech().samples
+                guard !samples.isEmpty else { return [] }
+                let whisper = try await self.prepare(model: settings.model, progressHandler: progressHandler)
+                return try await whisper.languageProbabilities(in: samples, candidates: languages)
+            },
+            progressHandler: progressHandler
+        ) { options, report in
+            let input = speech()
+            guard !input.samples.isEmpty else { return [] }
+            let whisper = try await self.prepare(model: settings.model, progressHandler: progressHandler)
+            guard let language = options.language else { throw TranscriptionError.invalidLanguages }
+            var options = options
+            if !hints.isEmpty, promptTokens == nil {
+                guard let tokenizer = whisper.tokenizer else { throw WhisperError.tokenizerUnavailable() }
+                promptTokens = tokenizer.encode(text: " " + hints)
+            }
+            options.promptTokens = promptTokens
+            report(0)
+            try Task.checkCancellation()
+            let duration = Double(input.samples.count) / Double(WhisperKit.sampleRate)
+            // Chunks decoded in parallel finish out of order; report the furthest point reached.
+            let furthest = OSAllocatedUnfairLock(initialState: 0.0)
+            whisper.segmentDiscoveryCallback = { segments in
+                guard duration > 0, let end = segments.lazy.map(\.end).max() else { return }
+                report(furthest.withLock { reached in
+                    reached = max(reached, min(max(Double(end) / duration, 0), 0.99))
+                    return reached
+                })
+            }
+            defer { whisper.segmentDiscoveryCallback = nil }
+            let results = try await whisper.transcribePass(input, options: options, chunks: &chunks)
+            try Task.checkCancellation()
+            return results.lazy.flatMap(\.segments).compactMap { segment in
+                let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { return nil }
+                // A decoding window may span a language change. Average this line's tokens,
+                // including its timestamps, just as WhisperKit does for the whole window.
+                var sum: Float = 0, count = 0
+                for (token, probabilities) in zip(segment.tokens, segment.tokenLogProbs) {
+                    guard let logP = probabilities[token], logP.isFinite else { continue }
+                    sum += logP
+                    count += 1
+                }
+                return ScoredSegment(
+                    start: Double(segment.start), end: Double(segment.end), text: text,
+                    lang: language, score: segment.avgLogprob, nospeech: segment.noSpeechProb,
+                    lineScore: count == 0 ? nil : sum / Float(count)
+                )
+            }
+        }
+        guard start > 0 else { return segments }
+        return segments.map {
+            TranscriptSegment(start: $0.start + start, end: $0.end + start, text: $0.text, language: $0.language)
+        }
+    }
+
     private func transcribeParakeet(
-        audio: MeetingAudio, labelSources: Bool,
+        audio: MeetingAudio, model: ParakeetModel, labelSources: Bool,
         progressHandler: @escaping @Sendable (LocalTranscriptionProgress) -> Void
     ) async throws -> [TranscriptSegment] {
         func half(_ index: Int) -> @Sendable (LocalTranscriptionProgress) -> Void {
@@ -457,7 +548,7 @@ actor LocalTranscriber {
                 try Task.checkCancellation()
                 guard let samples = try? await track.samples(), !samples.isEmpty else { break }
                 let input = SpeechWindows(samples)
-                let lines = try await transcribeParakeet(input, start: track.start, progressHandler: half(index))
+                let lines = try await transcribeParakeet(input, model: model, start: track.start, progressHandler: half(index))
                 sources.append((lines, CallTranscript.Signal(input, start: track.start)))
             }
             if sources.count == 2 {
@@ -472,14 +563,14 @@ actor LocalTranscriber {
            let aligned = CallTranscript.alignedMicrophone(mic, in: mix) {
             // The mix already contains both voices. A rolling decode can join the
             // start of one turn to the end of another, hiding the microphone words.
-            let primary = try await transcribeParakeet(mix, start: 0, separateTurns: true, progressHandler: half(0))
+            let primary = try await transcribeParakeet(mix, model: model, start: 0, separateTurns: true, progressHandler: half(0))
             let extra = try await recoverSpeech(after: primary) {
-                try await transcribeParakeet(SpeechWindows(aligned.samples), start: aligned.start, separateTurns: true,
+                try await transcribeParakeet(SpeechWindows(aligned.samples), model: model, start: aligned.start, separateTurns: true,
                                              progressHandler: half(1))
             }
             return CallTranscript.merge(system: primary, microphone: extra, labelSources: labelSources, alreadyMixed: true)
         }
-        return try await transcribeParakeet(mix, start: 0, progressHandler: progressHandler)
+        return try await transcribeParakeet(mix, model: model, start: 0, progressHandler: progressHandler)
     }
 
     /// An extra attempt must not lose a completed decode. Cancellation still stops the whole job.
@@ -496,7 +587,7 @@ actor LocalTranscriber {
     }
 
     private func transcribeParakeet(
-        _ input: SpeechWindows, start: Double, separateTurns: Bool = false,
+        _ input: SpeechWindows, model: ParakeetModel, start: Double, separateTurns: Bool = false,
         progressHandler: @escaping @Sendable (LocalTranscriptionProgress) -> Void
     ) async throws -> [TranscriptSegment] {
         try Task.checkCancellation()
@@ -504,13 +595,14 @@ actor LocalTranscriber {
         // FluidAudio rejects audio this short with an error, so a recording stopped at once gets an empty transcript and no model load.
         guard samples.count >= ASRConstants.minimumRequiredSamples(forSampleRate: ASRConfig.default.sampleRate),
               samples.contains(where: { $0 != 0 }) else { return [] }
-        let manager = try await prepareParakeet(progressHandler: progressHandler)
+        let manager = try await prepareParakeet(model: model, progressHandler: progressHandler)
         progressHandler(.engineTranscribing(nil))
-        let (windows, quiet) = input.leveled(window: ASRConstants.maxModelSamples)
+        // Catch sustained quiet turns (3+ seconds) without disturbing earlier loud speech.
+        let (windows, quiet) = input.leveled(window: 3 * ASRConstants.sampleRate)
         let ranges = windows.ranges(window: ASRConstants.maxModelSamples)
-        // Keep the model's rolling context for normal conversation. A full
-        // window needing at least 12 dB of gain should use the leveled input
-        // from the start. Language changes also benefit from independent turns.
+        // Keep the model's rolling context for normal conversation. A quiet turn
+        // needing gain uses the leveled input from the start. Language changes
+        // also benefit from independent turns.
         func pass(_ sections: [(range: Range<Int>, boost: Bool)], from base: Double, to end: Double) async throws -> [TranscriptSegment] {
             var lines: [TranscriptSegment] = []
             let scale = (end - base) / Double(samples.count)
@@ -546,8 +638,9 @@ actor LocalTranscriber {
             for gap in gaps where attempted.insert(gap).inserted {
                 try Task.checkCancellation()
                 let offset = start + Double(gap.lowerBound) / Double(ASRConstants.sampleRate)
+                let gapAudio = SpeechWindows(Array(windows.samples[gap])).normalizedForRecovery()
                 let recovered = try await recoverSpeech(after: segments) {
-                    try await decodeParakeet(Array(windows.samples[gap]), manager: manager, offset: offset,
+                    try await decodeParakeet(gapAudio, manager: manager, offset: offset,
                                              recovering: true) { _ in }
                 }
                 segments.append(contentsOf: recovered)
@@ -602,10 +695,11 @@ actor LocalTranscriber {
             let sentenceEnd = words[index].word.last.map { ".!?…".contains($0) } == true
             let nextGap = isLast ? 0 : words[index + 1].startTime - words[index].endTime
             guard isLast || longEnough || sentenceEnd || nextGap > 1.0 else { continue }
-            let text = words[start...index].lazy.map(\.word).joined(separator: " ")
-                .replacingOccurrences(of: " ,", with: ",")
-                .replacingOccurrences(of: " .", with: ".")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            var text = words[start...index].lazy.map(\.word).joined(separator: " ")
+            for mark in [",", ".", "?", "!", ";", ":", "…"] {
+                text = text.replacingOccurrences(of: " \(mark)", with: mark)
+            }
+            text = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty {
                 segments.append(TranscriptSegment(
                     start: words[start].startTime, end: words[index].endTime, text: text, language: nil

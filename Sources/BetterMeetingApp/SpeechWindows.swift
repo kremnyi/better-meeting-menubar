@@ -14,14 +14,38 @@ struct SpeechWindows {
         energy = OwnVoice.energies(of: samples)
     }
 
+    /// Adaptive mean-square pause threshold that follows room tone while never treating
+    /// a quiet microphone as silence.
+    var pauseThreshold: Float {
+        guard !energy.isEmpty else { return 0.00001 }
+        let sorted = energy.sorted()
+        let peak = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))]
+        let maxEnergy = sorted.last ?? 0
+        let base = min(0.00001, maxEnergy * 0.0001)
+        // Use the 2nd percentile so brief pauses (~2%+ of a clip) still anchor the room floor.
+        let floor = sorted[min(sorted.count - 1, sorted.count / 50)]
+        guard peak > max(floor * 25, 1e-6) else { return base }
+        return max(base, min(floor * 3, peak * 0.01))
+    }
+
+    /// RMS threshold for WhisperKit's EnergyVAD, adapted to the recording's floor.
+    var vadThreshold: Float {
+        min(0.02, max(0.002, pauseThreshold.squareRoot()))
+    }
+
     /// Whisper can supply confident text over padding or a steady, quiet noise floor.
     func hasSpeech(from start: Int, to end: Int) -> Bool {
         let first = max(0, start / OwnVoice.frameSamples)
         let last = min(energy.count, (end + OwnVoice.frameSamples - 1) / OwnVoice.frameSamples)
         guard first < last else { return false }
         let frames = energy[first..<last]
-        if frames.count < 50 { return frames.contains { $0 >= 1e-9 } }
-        // After leveling, require 120 ms above -44 dBFS. A single click
+        // After leveling, a real short word carries at least 40 ms above -50 dBFS;
+        // trailing silence or a single -85 dBFS decay frame must not validate a hallucination.
+        if frames.count < 50 {
+            let needed = min(2, frames.count)
+            return frames.lazy.filter { $0 > 0.00001 }.prefix(needed).count == needed
+        }
+        // Require 120 ms above -44 dBFS. A single click
         // surrounded by silence is not enough to substantiate a long line.
         return frames.lazy.filter { $0 > 0.00004 }.prefix(6).count == 6
     }
@@ -31,17 +55,30 @@ struct SpeechWindows {
     func leveled(window: Int = .max) -> (speech: Self, quiet: [Range<Int>]) {
         let step = 25  // half a second
         let block = step * OwnVoice.frameSamples
+        let floorRadius = 8 * step  // +/- 4 seconds so continuous quiet speech keeps its gain
+        let targetRMS: Float = 0.04
+        let targetEnergy = targetRMS * targetRMS
         let gains = stride(from: 0, to: energy.count, by: step).map { frame -> Float in
             // Look ahead and behind so both ends of a ramp are safe for this block.
             let region = energy[max(0, frame - step)..<min(energy.count, frame + 2 * step)]
-            guard let peak = region.max(), peak >= 4e-8, peak < 0.0004,
-                  let floor = region.min(), peak > floor * 16 else { return 1 }
-            return min(56, 0.02 / peak.squareRoot())
+            guard let peak = region.max(), peak >= 4e-8, peak < targetEnergy else { return 1 }
+            let wide = energy[max(0, frame - floorRadius)..<min(energy.count, frame + floorRadius + step)]
+            guard let floor = wide.min(), peak > floor * 16 else { return 1 }
+            let desired = min(56, targetRMS / peak.squareRoot())
+            // Keep transient peaks below clipping inside the affected block.
+            let sampleStart = max(0, (frame - step) * OwnVoice.frameSamples)
+            let sampleEnd = min(samples.count, (frame + 2 * step) * OwnVoice.frameSamples)
+            guard sampleStart < sampleEnd else { return desired }
+            var maxAbs: Float = 0
+            samples.withUnsafeBufferPointer { buffer in
+                vDSP_maxmgv(buffer.baseAddress! + sampleStart, 1, &maxAbs, vDSP_Length(sampleEnd - sampleStart))
+            }
+            return maxAbs > 0 ? min(desired, 0.9 / maxAbs) : desired
         }
-        guard gains.contains(where: { $0 > 1 }) else { return (self, []) }
+        guard gains.contains(where: { $0 > 1.05 }) else { return (self, []) }
         var quiet: [Range<Int>] = []
         var first = 0
-        for i in 0...gains.count where i == gains.count || gains[i] < 4 {
+        for i in 0...gains.count where i == gains.count || gains[i] < 3 {
             let end = min(i * block, samples.count)
             if end - first >= window { quiet.append(first..<end) }
             first = (i + 1) * block
@@ -53,12 +90,30 @@ struct SpeechWindows {
                 guard gain > 1 || gains[index] > 1 else { continue }
                 let offset = index * block
                 let count = min(block, data.count - offset)
+                guard count > 0 else { continue }
                 var delta = (gains[index] - gain) / Float(count)
                 let base = data.baseAddress! + offset
                 vDSP_vrampmul(base, 1, &gain, &delta, base, 1, vDSP_Length(count))
             }
         }
         return (Self(result), quiet)
+    }
+
+    /// Normalize a short recovered gap slice when its speech is still quiet, avoiding clipping.
+    func normalizedForRecovery() -> [Float] {
+        guard let peak = energy.max(), let floor = energy.min(),
+              peak >= 4e-8, peak < 0.0016, peak > floor * 16 else { return samples }
+        var maxAbs: Float = 0
+        samples.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress, !buffer.isEmpty else { return }
+            vDSP_maxmgv(base, 1, &maxAbs, vDSP_Length(buffer.count))
+        }
+        guard maxAbs > 0 else { return samples }
+        var gain = min(56, 0.04 / peak.squareRoot(), 0.9 / maxAbs)
+        guard gain > 1.2 else { return samples }
+        var output = [Float](repeating: 0, count: samples.count)
+        vDSP_vsmul(samples, 1, &gain, &output, 1, vDSP_Length(samples.count))
+        return output
     }
 
     /// Keep rolling context on both sides of a sustained drop in level.
@@ -82,8 +137,7 @@ struct SpeechWindows {
     func ranges(window: Int = .max, minimumSeconds: Int = 5, pauseFrames: Int = 25) -> [Range<Int>] {
         let minimum = minimumSeconds * WhisperKit.sampleRate
         guard count >= 2 * minimum else { return [0..<count] }
-        // A quiet microphone must not look like a pause. Cap the threshold at -50 dBFS.
-        let threshold = min(0.00001, (energy.max() ?? 0) * 0.0001)
+        let threshold = pauseThreshold
         var ranges: [Range<Int>] = []
         var start = 0, lastPause = 0, quiet = 0
         for frame in energy.indices {
@@ -119,10 +173,12 @@ struct SpeechWindows {
     func gaps(in lines: [TranscriptSegment], offset: Double) -> [Range<Int>] {
         var gaps: [Range<Int>] = []
         func check(_ start: Int, _ end: Int) {
-            guard end - start >= 100 else { return }
-            let frames = energy[(start + 5)..<(end - 5)]
-            guard let peak = frames.max(), let floor = frames.min(), peak > floor * 32,
-                  frames.count(where: { $0 > 0.00001 }) >= max(30, frames.count / 10) else { return }
+            guard end - start >= 70 else { return }
+            let margin = end - start >= 100 ? 5 : 3
+            let frames = energy[(start + margin)..<(end - margin)]
+            guard let peak = frames.max(), let floor = frames.min(), peak > floor * 24 else { return }
+            let activeThreshold = max(1e-6, min(0.00001, peak * 0.05), floor * 6)
+            guard frames.count(where: { $0 > activeThreshold }) >= max(20, frames.count / 10) else { return }
             gaps.append((frames.startIndex * OwnVoice.frameSamples)..<(frames.endIndex * OwnVoice.frameSamples))
         }
         func frame(_ time: Double) -> Int {

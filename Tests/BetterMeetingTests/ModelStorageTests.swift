@@ -15,12 +15,13 @@ final class ModelStorageTests: XCTestCase {
         try write("partial", to: speakers.appendingPathComponent(".DS_Store"))
         try write(Data(repeating: 1, count: 64), to: speakers.appendingPathComponent("speaker_segmenter/pyannote-v3/W8A16/SpeakerSegmenter.mlmodelc/coremldata.bin"))
         try write(Data(repeating: 1, count: 8192), to: base.appendingPathComponent("models/argmaxinc/whisperkit-coreml/openai_whisper-large-v3-v20240930/AudioEncoder.mlmodelc/partial.bin"))
+        try write(Data(repeating: 1, count: 8192), to: base.appendingPathComponent("models/parakeet-ultra/Encoder.mlmodelc/partial.bin"))
         try write(Data(repeating: 1, count: 8192), to: base.appendingPathComponent("models/parakeet-tdt-0.6b-v3/Encoder.mlmodelc/partial.bin"))
 
         let models = LocalTranscriber.storedModels(in: base)
 
         XCTAssertEqual(models.map(\.title), [
-            "Whisper Small", "Whisper Large v3 Turbo", "Whisper Large v3", "Parakeet v3", "Speaker labels",
+            "Whisper Small", "Whisper Large v3 Turbo", "Whisper Large v3", "Parakeet Ultra", "Parakeet v3", "Speaker labels",
         ])
         let small = try XCTUnwrap(models.first)
         XCTAssertTrue(small.installed)
@@ -30,6 +31,10 @@ final class ModelStorageTests: XCTestCase {
         let turbo = try XCTUnwrap(models.first { $0.title.contains("Turbo") })
         XCTAssertFalse(turbo.installed)
         XCTAssertGreaterThan(turbo.sizeBytes, 0, "An incomplete download still occupies disk space")
+        let parakeetUltra = try XCTUnwrap(models.first { $0.title == "Parakeet Ultra" })
+        XCTAssertEqual(parakeetUltra.url.lastPathComponent, "parakeet-ultra")
+        XCTAssertFalse(parakeetUltra.installed)
+        XCTAssertGreaterThan(parakeetUltra.sizeBytes, 0)
         let parakeet = try XCTUnwrap(models.first { $0.title == "Parakeet v3" })
         XCTAssertEqual(parakeet.url.deletingLastPathComponent().lastPathComponent, "models")
         XCTAssertFalse(parakeet.installed)

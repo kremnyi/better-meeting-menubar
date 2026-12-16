@@ -7,7 +7,7 @@ struct ModelStorageView: View {
     @State private var pendingDelete: StoredModelInfo?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             if model.storedModels.isEmpty { ProgressView("Checking downloaded models…") }
             ForEach(model.storedModels) { item in
                 row(item)

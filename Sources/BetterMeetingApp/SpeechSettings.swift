@@ -1,3 +1,4 @@
+import FluidAudio
 import Foundation
 import WhisperKit
 
@@ -8,7 +9,7 @@ enum TranscriptionEngine: String, CaseIterable, Codable, Sendable {
     var label: String {
         switch self {
         case .whisper: "Whisper"
-        case .parakeet: "Parakeet v3"
+        case .parakeet: "Parakeet"
         }
     }
 
@@ -17,7 +18,40 @@ enum TranscriptionEngine: String, CaseIterable, Codable, Sendable {
         case .whisper:
             "Runs one pass per language and keeps the best result. Slower, widest language support."
         case .parakeet:
-            "Detects European languages and can separate overlapping call audio. The model is about 470 MB."
+            "Detects 25 European languages automatically and separates overlapping call audio."
+        }
+    }
+}
+
+enum ParakeetModel: String, CaseIterable, Codable, Sendable {
+    case ultra = "parakeet-ultra"
+    case v3 = "parakeet-tdt-0.6b-v3"
+
+    var label: String {
+        switch self {
+        case .ultra: "Ultra"
+        case .v3: "v3"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .ultra: "Highest accuracy across 25 languages."
+        case .v3: "Smaller download; same 25 languages."
+        }
+    }
+
+    var downloadBytes: Int64 {
+        switch self {
+        case .ultra: 630_000_000
+        case .v3: 470_000_000
+        }
+    }
+
+    var asrVersion: AsrModelVersion {
+        switch self {
+        case .ultra: .ultra
+        case .v3: .v3
         }
     }
 }
@@ -54,6 +88,7 @@ enum SpeechModel: String, CaseIterable, Codable, Sendable {
 
 struct SpeechSettings: Codable, Equatable, Sendable {
     var engine: TranscriptionEngine? = nil
+    var parakeetModel: ParakeetModel? = nil
     var model: SpeechModel = .turbo
     var temperature: Float = 0
     var fallbackCount = 5
@@ -66,10 +101,14 @@ struct SpeechSettings: Codable, Equatable, Sendable {
 
     /// Meetings saved without an engine were transcribed by Whisper; `MeetingArtifacts.speechSettings(in:)` restores that.
     var selectedEngine: TranscriptionEngine { engine ?? .parakeet }
+    var selectedParakeetModel: ParakeetModel { parakeetModel ?? .ultra }
 
     var withResolvedEngine: SpeechSettings {
         var settings = self
         settings.engine = selectedEngine
+        if settings.selectedEngine == .parakeet {
+            settings.parakeetModel = selectedParakeetModel
+        }
         return settings
     }
 
@@ -101,6 +140,7 @@ struct SpeechSettings: Codable, Equatable, Sendable {
             language: language, temperature: temperature,
             temperatureIncrementOnFallback: fallbackIncrement, temperatureFallbackCount: fallbackCount,
             detectLanguage: false, skipSpecialTokens: true, wordTimestamps: false,
+            windowClipTime: 0.2,
             compressionRatioThreshold: compressionRatioThreshold, logProbThreshold: logProbThreshold,
             noSpeechThreshold: noSpeechThreshold, concurrentWorkerCount: Self.whisperWorkers, chunkingStrategy: .vad
         )

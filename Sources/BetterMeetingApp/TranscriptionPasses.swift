@@ -40,7 +40,7 @@ struct TranscriptionLanguage: RawRepresentable, Hashable {
 }
 
 enum TranscriptionPasses {
-    private static let backend = "WhisperKit-1.1.1-speech-windows-5"
+    private static let backend = "WhisperKit-1.1.1-speech-windows-6"
 
     private struct Cache: Codable {
         let model: String
@@ -68,6 +68,7 @@ enum TranscriptionPasses {
     static func run(
         audioURL: URL, languages: [String], hints: String = "",
         settings: SpeechSettings = SpeechSettings(),
+        cachePrefix: String = "",
         audioReady: (@Sendable () async throws -> Void)? = nil,
         detectLanguages: (() async throws -> [[String: Float]])? = nil,
         progressHandler: @escaping @Sendable (LocalTranscriptionProgress) -> Void,
@@ -83,7 +84,7 @@ enum TranscriptionPasses {
         encoder.outputFormatting = [.sortedKeys]
         let cacheFolder = audioURL.deletingLastPathComponent()
         var passes = languages
-        let detectionURL = cacheFolder.appendingPathComponent("pass_languages.json")
+        let detectionURL = cacheFolder.appendingPathComponent("pass_\(cachePrefix)languages.json")
         var detected: [String]?
         if languages.count > 1, let detectLanguages {
             // Passes can be cached for a language detection rejected (a single-language run), so the saved choice always decides.
@@ -110,7 +111,7 @@ enum TranscriptionPasses {
                     (Double(index) + fraction) / Double(total), language: language, pass: index + 1, total: total
                 ))
             }
-            let url = cacheFolder.appendingPathComponent("pass_\(language).json")
+            let url = cacheFolder.appendingPathComponent("pass_\(cachePrefix)\(language).json")
             let options = settings.decodingOptions(language: language)
             let encoded = try encoder.encode(options)
             let pass: [ScoredSegment]

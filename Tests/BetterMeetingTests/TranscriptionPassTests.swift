@@ -373,12 +373,15 @@ final class TranscriptionPassTests: XCTestCase {
     }
 
     func testVocabularyChangesInvalidatePassCache() async throws {
-        let vocabulary = TranscriptVocabulary("GitHub, C++, Джон -> John, Лі -> Lee")
-        XCTAssertEqual(vocabulary.prompt, "GitHub, C++, John, Lee")
-        let line = TranscriptSegment(start: 1, end: 3, text: "Джон і Лі: git hub, c++, Ліна.", language: "uk", speaker: 2)
+        let vocabulary = TranscriptVocabulary("GitHub, C++, Wi-Fi, Джон -> John, Лі -> Lee")
+        XCTAssertEqual(vocabulary.prompt, "GitHub, C++, Wi-Fi, John, Lee")
+        let line = TranscriptSegment(start: 1, end: 3, text: "Джон і Лі: git hub, c++, wifi, wi fi, Ліна.", language: "uk", speaker: 2)
         var corrected = line
-        corrected.text = "John і Lee: GitHub, C++, Ліна."
+        corrected.text = "John і Lee: GitHub, C++, Wi-Fi, Wi-Fi, Ліна."
         XCTAssertEqual(vocabulary.apply(to: [line]), [corrected])
+        let whisperOptions = SpeechSettings(engine: .whisper).decodingOptions(language: "en")
+        XCTAssertLessThanOrEqual(whisperOptions.windowClipTime, 0.25, "Whisper must not drop the last second of a chunk")
+        XCTAssertFalse(whisperOptions.suppressBlank, "Allow EOT on silent trailing windows to avoid hallucinations")
         let names = TranscriptSegment(start: 0, end: 2, text: "Jon and Jonathan", language: "en")
         for hints in ["Jon -> John, Jonathan -> Jon", "Jonathan -> Jon, Jon -> John"] {
             XCTAssertEqual(TranscriptVocabulary(hints).apply(to: [names]).first?.text, "John and Jon",

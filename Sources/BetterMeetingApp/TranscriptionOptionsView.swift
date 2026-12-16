@@ -74,6 +74,7 @@ struct CaptureOptionsView: View {
         // Fixed so long strings wrap instead of stretching the panel; layout tests pin this width.
         .frame(width: 360, alignment: .leading)
         .onChange(of: model.speechSettings.model) { model.speechModelChanged() }
+        .onChange(of: model.speechSettings.parakeetModel) { model.speechModelChanged() }
         .onChange(of: model.speechSettings.engine) { model.speechModelChanged() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             launchAtLoginStatus = nil
@@ -415,7 +416,9 @@ struct RetranscriptionView: View {
     }
 
     private var summary: String {
-        let engine = settings.usesWhisperOptions ? "Whisper (" + languageNames(languages) + ")" : "Parakeet"
+        let engine = settings.usesWhisperOptions
+            ? "Whisper (" + languageNames(languages) + ")"
+            : "Parakeet \(settings.selectedParakeetModel.label)"
         return "Uses \(engine), " + (settings.speakerLabels == true ? "with speaker labels." : "without speaker labels.")
     }
 }
@@ -470,6 +473,23 @@ struct AdvancedTranscriptionView: View {
                     GridRow {
                         Text("")
                         Text(settings.model.detail + " Downloads once, then works offline.").wrappingCaption()
+                    }
+                } else {
+                    GridRow {
+                        Text("Model")
+                        Picker("Parakeet model", selection: Binding(
+                            get: { settings.selectedParakeetModel },
+                            set: { settings.parakeetModel = $0 }
+                        )) {
+                            ForEach(ParakeetModel.allCases, id: \.self) { model in
+                                Text(model == .ultra ? "\(model.label) (default)" : model.label).tag(model)
+                            }
+                        }
+                        .gridPicker("Parakeet model", disabled: modelSelectionDisabled)
+                    }
+                    GridRow {
+                        Text("")
+                        Text(settings.selectedParakeetModel.detail).wrappingCaption()
                     }
                 }
                 GridRow {
@@ -534,9 +554,6 @@ struct AdvancedTranscriptionView: View {
                     }
                     .padding(.top, 2)
                 }
-            } else {
-                Text("Parakeet detects languages automatically. Only Whisper uses the language list and decoding options.")
-                    .wrappingCaption()
             }
             if showsModelStorage {
                 Divider()

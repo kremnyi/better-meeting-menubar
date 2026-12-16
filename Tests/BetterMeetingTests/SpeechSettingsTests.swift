@@ -114,14 +114,22 @@ final class SpeechSettingsTests: XCTestCase {
         let metadata = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: folder.appendingPathComponent("metadata.json"))) as? [String: Any])
         let recorded = try XCTUnwrap(metadata["speechSettings"] as? [String: Any])
         XCTAssertEqual(recorded["engine"] as? String, "parakeet")
-        XCTAssertEqual(recorded["model"] as? String, "parakeet-tdt-0.6b-v3")
+        XCTAssertEqual(recorded["model"] as? String, "parakeet-ultra")
         XCTAssertEqual(recorded["speakerLabels"] as? Bool, false)
         XCTAssertEqual(Set(recorded.keys), ["engine", "model", "speakerLabels"], "A Parakeet meeting must not hold Whisper settings")
         // The Re-transcribe page starts from these settings. The Whisper options come from Options, because the meeting holds none.
         let preferences = SpeechSettings(model: .small, noSpeechThreshold: 0.5, speakerLabels: true)
         XCTAssertEqual(MeetingArtifacts.speechSettings(in: folder, preferences: preferences),
-                       SpeechSettings(engine: .parakeet, model: .small, noSpeechThreshold: 0.5, speakerLabels: false),
-                       "A Parakeet meeting keeps its engine and speaker-label choice and takes the Whisper options from Options")
+                       SpeechSettings(engine: .parakeet, parakeetModel: .ultra, model: .small, noSpeechThreshold: 0.5, speakerLabels: false),
+                       "A Parakeet meeting keeps its engine, Parakeet model, and speaker-label choice and takes the Whisper options from Options")
+        // Meetings recorded earlier with Parakeet v3 still restore v3.
+        let legacyParakeet = """
+        {"title":"Legacy","recordedAt":"2026-11-10T09:00:00Z","duration":60,"transcriptionComplete":true,"titleWasProvided":true,
+         "speechSettings":{"engine":"parakeet","model":"parakeet-tdt-0.6b-v3","speakerLabels":true}}
+        """
+        let legacyFolder = try MeetingArtifacts.createDirectory(in: root, title: "LegacyV3", recordedAt: date)
+        try Data(legacyParakeet.utf8).write(to: legacyFolder.appendingPathComponent("metadata.json"))
+        XCTAssertEqual(MeetingArtifacts.speechSettings(in: legacyFolder, preferences: preferences)?.parakeetModel, .v3)
         let meeting = try XCTUnwrap(MeetingLibrary().meetings(in: root).first)
         var changed = model.speechSettings
         changed.engine = .whisper

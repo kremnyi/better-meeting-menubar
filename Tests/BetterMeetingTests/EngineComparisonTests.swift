@@ -38,13 +38,14 @@ final class EngineComparisonTests: XCTestCase {
             ?? TranscriptionLanguage.defaultCandidates
         let runs: [(name: String, settings: SpeechSettings)] = [
             ("whisper-turbo", SpeechSettings(engine: .whisper)),
-            ("parakeet-v3", SpeechSettings(engine: .parakeet)),
+            ("parakeet-v3", SpeechSettings(engine: .parakeet, parakeetModel: .v3)),
+            ("parakeet-ultra", SpeechSettings(engine: .parakeet, parakeetModel: .ultra)),
         ].filter { engines?.contains($0.name) ?? true }
         XCTAssertFalse(runs.isEmpty, "Engine filter matched no supported engines")
         for run in runs {
             switch run.settings.selectedEngine {
             case .whisper: try await transcriber.prepare(model: run.settings.model, progressHandler: { _ in })
-            case .parakeet: _ = try await transcriber.prepareParakeet(progressHandler: { _ in })
+            case .parakeet: _ = try await transcriber.prepareParakeet(model: run.settings.selectedParakeetModel, progressHandler: { _ in })
             }
             let probe = MemoryProbe()
             let sampler = Task {

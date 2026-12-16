@@ -29,11 +29,26 @@ enum ParakeetLanguage {
         let recognizer = NLLanguageRecognizer()
         var first: String?
         for segment in segments {
-            guard let language = tag(segment.text, recognizer: recognizer) else { continue }
+            guard let language = switchLanguage(of: segment.text, recognizer: recognizer) else { continue }
             if let first, first != language { return true }
             first = language
         }
         return false
+    }
+
+    /// Detect any of Parakeet's 25 languages with high confidence so turn-splitting
+    /// runs on language switches beyond Ukrainian, Russian and English too.
+    private static func switchLanguage(of text: String, recognizer: NLLanguageRecognizer) -> String? {
+        if let tagged = tag(text, recognizer: recognizer) { return tagged }
+        if text.unicodeScalars.contains(where: { (0x0370...0x03FF).contains($0.value) }) { return "el" }
+        let words = text.lowercased().split { !$0.isLetter && $0 != "'" && $0 != "’" }
+        guard words.count >= 4 else { return nil }
+        recognizer.reset()
+        recognizer.languageConstraints = languages
+        recognizer.processString(text)
+        guard let (language, confidence) = recognizer.languageHypotheses(withMaximum: 1).first,
+              confidence >= 0.8, SpeechSettings.parakeetLanguages.contains(language.rawValue) else { return nil }
+        return language.rawValue
     }
 
     static func tagging(_ segments: [TranscriptSegment]) -> [TranscriptSegment] {

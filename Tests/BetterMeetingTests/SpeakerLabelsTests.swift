@@ -107,13 +107,23 @@ final class SpeakerLabelsTests: XCTestCase {
         let aligned = try XCTUnwrap(CallTranscript.alignedMicrophone(padding + mic + padding, in: SpeechWindows(room)))
         XCTAssertEqual(aligned.start, 0)
         XCTAssertTrue(aligned.samples == mic, "Only decode the part of the sidecar inside the recording")
-        let line = TranscriptSegment(start: 0, end: 4, text: "Do not change the date.", language: "en")
-        let reply = TranscriptSegment(start: 1, end: 3, text: "Change the date.", language: "en")
+        let line = TranscriptSegment(start: 0, end: 4, text: "Do not change the deadline.", language: "en")
+        let reply = TranscriptSegment(start: 1, end: 3, text: "Change the deadline.", language: "en")
+        let distortedEcho = TranscriptSegment(start: 1, end: 3, text: "Change the dead line.", language: "en")
+        let doubleTalk = TranscriptSegment(start: 1, end: 3, text: "Sounds good to me.", language: "en")
         let playback = CallTranscript.Signal(SpeechWindows(room), start: 0)
+        let echoingMic = CallTranscript.Signal(SpeechWindows(padding + room), start: 0)
+        let isolatedMic = CallTranscript.Signal(SpeechWindows(padding), start: 0)
         XCTAssertEqual(CallTranscript.merge(system: [line], microphone: [reply], labelSources: false,
-                                             signals: (playback, .init(SpeechWindows(padding + room), start: 0))), [line])
+                                             signals: (playback, echoingMic)), [line])
+        XCTAssertEqual(CallTranscript.merge(system: [line], microphone: [distortedEcho], labelSources: false,
+                                             signals: (playback, echoingMic)), [line],
+                       "Acoustic-confirmed echo with a split compound word must still be removed")
+        XCTAssertEqual(CallTranscript.merge(system: [line], microphone: [doubleTalk], labelSources: false,
+                                             signals: (playback, echoingMic)), [line, doubleTalk],
+                       "Different near-end words during playback must be preserved")
         XCTAssertEqual(CallTranscript.merge(system: [line], microphone: [reply], labelSources: false,
-                                             signals: (playback, .init(SpeechWindows(padding), start: 0))), [line, reply])
+                                             signals: (playback, isolatedMic)), [line, reply])
     }
 
     /// The lag search and frame energies run on every core; each must give the same bits as one thread summing in order.

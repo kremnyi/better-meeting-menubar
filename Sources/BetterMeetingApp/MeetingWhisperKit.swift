@@ -40,7 +40,10 @@ final class MeetingWhisperKit: WhisperKit {
                 }
             }
         }
-        let chunker = VADAudioChunker(vad: voiceActivityDetector)
+        let chunker = VADAudioChunker(
+            windowPadding: 0,
+            vad: voiceActivityDetector ?? EnergyVAD(energyThreshold: speech.vadThreshold)
+        )
         if chunks.isEmpty {
             // Whisper fixes the language for the full chunk. A short turn is
             // enough to change it, so allow a cut after a 400 ms pause.
@@ -106,12 +109,27 @@ extension WhisperKit {
         // brief language changes a chance to qualify, even on a sub-30-second clip.
         let count = Self.languageWindowCount(samples: samples.count, limit: limit)
         var windows: [Range<Int>] = []
+        var seenRanges = Set<Range<Int>>()
+        func appendWindow(_ range: Range<Int>) {
+            guard !range.isEmpty, seenRanges.insert(range).inserted else { return }
+            windows.append(range)
+        }
         for length in [Constants.defaultWindowSamples, 8 * WhisperKit.sampleRate] {
             let n = max(count, min(limit, (samples.count + length - 1) / length))
             for index in 0..<n {
                 let start = n > 1 ? index * (samples.count - length) / (n - 1) : 0
-                let range = start..<min(start + length, samples.count)
-                if range != windows.last { windows.append(range) }
+                appendWindow(start..<min(start + length, samples.count))
+            }
+        }
+        // Also probe pause-delimited turns so brief switches between fixed stride points qualify.
+        let probeLength = 8 * WhisperKit.sampleRate
+        let turns = SpeechWindows(samples).ranges(minimumSeconds: 2, pauseFrames: 20)
+        if turns.count > 1 {
+            let maxTurnProbes = min(turns.count, 8)
+            for index in 0..<maxTurnProbes {
+                let turn = turns[index * turns.count / maxTurnProbes]
+                let end = min(turn.upperBound, turn.lowerBound + probeLength)
+                appendWindow(turn.lowerBound..<end)
             }
         }
         // Detection must include quieter voices than the normal chunker's pause threshold.

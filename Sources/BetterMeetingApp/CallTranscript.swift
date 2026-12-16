@@ -81,9 +81,10 @@ enum CallTranscript {
                 } else {
                     if simultaneous.contains(where: { overlaps($0, line) && sameLine($0.text, line.text) }) { continue }
                     // A reply such as "No" can also appear inside the other speaker's sentence.
-                    // Only remove a partial phrase when the audio also matches playback.
-                    if heard.count >= 3, let signals, simultaneous.contains(where: { words($0.text).contains(heard) }),
-                       signals.microphone.echoes(signals.system, during: line) { continue }
+                    // Only remove a partial or slightly misheard echo when the audio also matches playback.
+                    if heard.count >= 2, let signals,
+                       signals.microphone.echoes(signals.system, during: line),
+                       isEcho(heard, of: simultaneous) { continue }
                 }
                 if labelSources {
                     for i in first..<last where overlaps(system[i], line) {
@@ -122,6 +123,56 @@ enum CallTranscript {
     private static func overlaps(_ a: TranscriptSegment, _ b: TranscriptSegment) -> Bool {
         let overlap = min(a.end, b.end) - max(a.start, b.start)
         return overlap > min(0.2, (a.end - a.start) / 2, (b.end - b.start) / 2)
+    }
+
+    /// Acoustic echo can slightly distort one or two words compared to the clean system track.
+    /// Called only after audio-envelope correlation already confirmed playback bleed.
+    private static func isEcho(_ heard: [Substring], of simultaneous: ArraySlice<TranscriptSegment>) -> Bool {
+        if heard.count >= 3, simultaneous.contains(where: { words($0.text).contains(heard) }) { return true }
+        let systemWords = simultaneous.flatMap { words($0.text) }
+        guard !systemWords.isEmpty else { return false }
+        let systemSet = Set(systemWords)
+        var matched = 0
+        var index = 0
+        while index < heard.count {
+            let word = heard[index]
+            if systemSet.contains(word) || (word.count >= 4 && systemWords.contains { withinOneEdit(word, $0) }) {
+                matched += 1
+                index += 1
+            } else if index + 1 < heard.count, systemSet.contains(Substring(word + heard[index + 1])) {
+                // Echo often splits a compound word ("deadline" -> "dead line").
+                matched += 2
+                index += 2
+            } else {
+                index += 1
+            }
+        }
+        return matched * 10 >= heard.count * 6
+    }
+
+    private static func withinOneEdit(_ lhs: Substring, _ rhs: Substring) -> Bool {
+        if lhs == rhs { return true }
+        let a = Array(lhs), b = Array(rhs)
+        guard abs(a.count - b.count) <= 1 else { return false }
+        var i = 0, j = 0, edits = 0
+        while i < a.count && j < b.count {
+            if a[i] == b[j] {
+                i += 1
+                j += 1
+            } else {
+                edits += 1
+                if edits > 1 { return false }
+                if a.count > b.count {
+                    i += 1
+                } else if b.count > a.count {
+                    j += 1
+                } else {
+                    i += 1
+                    j += 1
+                }
+            }
+        }
+        return edits + (a.count - i) + (b.count - j) <= 1
     }
 
     static func sameLine(_ lhs: String, _ rhs: String) -> Bool {

@@ -162,7 +162,7 @@ final class AppModel: ObservableObject {
     private static func modelIsCached(_ settings: SpeechSettings) -> Bool {
         switch settings.selectedEngine {
         case .whisper: LocalTranscriber.cachedModelFolder(model: settings.model) != nil
-        case .parakeet: LocalTranscriber.cachedParakeetModels()
+        case .parakeet: LocalTranscriber.cachedParakeetModels(model: settings.selectedParakeetModel)
         }
     }
 
