@@ -102,10 +102,7 @@ struct MenuBarStatusLabel: View {
         switch state {
         case .idle where processing:
             icon(Image(nsImage: BrandAssets.processingMenuBarFrames[spinner.frame]), "Better Meeting, processing recording")
-        case .idle where attention:
-            icon(Image(systemName: "exclamationmark.triangle.fill"), "Better Meeting, needs attention")
-                .foregroundStyle(Color.attention(colorScheme))
-        case .failed:
+        case .idle where attention, .failed:
             icon(Image(systemName: "exclamationmark.triangle.fill"), "Better Meeting, needs attention")
                 .foregroundStyle(Color.attention(colorScheme))
         case .recording:

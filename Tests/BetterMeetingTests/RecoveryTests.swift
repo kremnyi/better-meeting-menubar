@@ -143,6 +143,8 @@ final class RecoveryTests: XCTestCase {
             let component = folder.appendingPathComponent("\(name).mlmodelc")
             try fm.createDirectory(at: component, withIntermediateDirectories: true)
             try Data([1]).write(to: component.appendingPathComponent("coremldata.bin"))
+            try fm.createDirectory(at: component.appendingPathComponent("weights"), withIntermediateDirectories: true)
+            try Data([1]).write(to: component.appendingPathComponent("weights/weight.bin"))
         }
         let otherModel = folder.deletingLastPathComponent().appendingPathComponent(SpeechModel.small.rawValue)
         try fm.createDirectory(at: otherModel, withIntermediateDirectories: false)
@@ -635,12 +637,17 @@ final class RecoveryTests: XCTestCase {
         let (defaults, root) = try temporaryDefaults("BetterMeetingAdvancedHeight")
         let model = makeModel(defaults)
         model.speechSettings.engine = .whisper
-        let expanded = AdvancedTranscriptionView(
-            settings: .constant(SpeechSettings(engine: .whisper)), languages: .constant(["en"]), hints: .constant(""),
-            decodingExpanded: true
-        )
-        let expandedHeight = hostingView(expanded.frame(width: 328), model: model).fittingSize.height
-        XCTAssertLessThanOrEqual(expandedHeight, 560, "Expanded Decoding must scroll instead of clipping off laptop screens")
+        func advancedHeight(_ engine: TranscriptionEngine, decodingExpanded: Bool) -> CGFloat {
+            let view = AdvancedTranscriptionView(
+                settings: .constant(SpeechSettings(engine: engine)), languages: .constant(["en"]), hints: .constant(""),
+                decodingExpanded: decodingExpanded
+            )
+            return hostingView(view.frame(width: 328), model: model).fittingSize.height
+        }
+        XCTAssertLessThanOrEqual(advancedHeight(.whisper, decodingExpanded: true), 560,
+                                 "Expanded Decoding must scroll instead of clipping off laptop screens")
+        XCTAssertEqual(advancedHeight(.parakeet, decodingExpanded: true), advancedHeight(.parakeet, decodingExpanded: false),
+                       "Parakeet hides Decoding, so a section left open must not leave blank space")
 
         let meeting = MeetingHistoryItem(
             title: "Design review", recordedAt: Date(), duration: 60, folderURL: root,
@@ -654,6 +661,21 @@ final class RecoveryTests: XCTestCase {
         let retranscribeHeight = hostingView(retranscribeAdvanced, model: model).fittingSize.height
         XCTAssertLessThan(retranscribeHeight, optionsAdvancedHeight,
                           "Per-meeting retranscription must omit global model storage")
+    }
+
+    @MainActor
+    func testRecordingOptionsArrowCoversTheStartButtonHeight() throws {
+        _ = NSApplication.shared
+        let (defaults, _) = try temporaryDefaults("BetterMeetingRecordingOptionsArrow")
+        let view = hostingView(MenuBarControlView(), model: makeModel(defaults))
+        view.frame = NSRect(origin: .zero, size: view.fittingSize)
+        view.layoutSubtreeIfNeeded()
+        func popUps(_ view: NSView) -> [NSPopUpButton] {
+            ((view as? NSPopUpButton).map { [$0] } ?? []) + view.subviews.flatMap(popUps)
+        }
+        let arrow = try XCTUnwrap(popUps(view).first, "The idle menu must show the recording options arrow")
+        XCTAssertGreaterThanOrEqual(arrow.frame.height, 28,
+                                    "A shorter arrow leaves strips above and below it where a click starts a screen recording")
     }
 
     @MainActor

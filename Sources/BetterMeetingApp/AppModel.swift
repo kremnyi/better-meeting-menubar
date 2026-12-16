@@ -398,20 +398,17 @@ final class AppModel: ObservableObject {
             }
             do {
                 try await download(report)
-                modelDownload = nil
-                modelReady = Self.modelIsCached(speechSettings)
-                await refreshStoredModels()
-            } catch is CancellationError {
-                modelDownload = nil
-                await refreshStoredModels()
             } catch {
-                if Task.isCancelled {
-                    modelDownload = nil
-                    await refreshStoredModels()
-                } else {
+                // A cancelled download often throws URLError.cancelled rather than CancellationError.
+                guard Task.isCancelled || error is CancellationError else {
                     modelDownloadError = "Couldn’t download \(item.title): \(error.localizedDescription)"
+                    return
                 }
             }
+            // Also after a cancel: it can arrive after the last file was saved.
+            modelDownload = nil
+            modelReady = Self.modelIsCached(speechSettings)
+            await refreshStoredModels()
         }
     }
 

@@ -8,6 +8,7 @@ final class ModelStorageTests: XCTestCase {
         let whisper = base.appendingPathComponent("models/argmaxinc/whisperkit-coreml/openai_whisper-small")
         for name in ["MelSpectrogram", "AudioEncoder", "TextDecoder"] {
             try write(Data(repeating: 0, count: 1024), to: whisper.appendingPathComponent("\(name).mlmodelc/coremldata.bin"))
+            try write(Data(repeating: 0, count: 1024), to: whisper.appendingPathComponent("\(name).mlmodelc/weights/weight.bin"))
         }
         let speakers = base.appendingPathComponent("models/argmaxinc/speakerkit-coreml")
         // A partial download (or Finder metadata) must not count as installed speaker labels.
@@ -101,6 +102,25 @@ final class ModelStorageTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path), "A damaged model must download again")
     }
 
+    func testStoppedWhisperDownloadShowsAsPartialAndDeletesItsHiddenFiles() async throws {
+        let base = temporaryRoot()
+        let turbo = base.appendingPathComponent("models/argmaxinc/whisperkit-coreml/\(SpeechModel.turbo.rawValue)")
+        for name in ["MelSpectrogram", "AudioEncoder", "TextDecoder"] {
+            try write(Data(repeating: 0, count: 1024), to: turbo.appendingPathComponent("\(name).mlmodelc/coremldata.bin"))
+        }
+        // Where WhisperKit keeps a file it has not finished, outside the model folder.
+        let unfinished = base.appendingPathComponent("models/argmaxinc/whisperkit-coreml/.cache/huggingface/download/\(SpeechModel.turbo.rawValue)")
+        try write(Data(repeating: 1, count: 65_536), to: unfinished.appendingPathComponent("TextDecoder.mlmodelc/weights/weight.bin.etag.incomplete"))
+
+        let stored = try XCTUnwrap(LocalTranscriber.storedModels(in: base).first { $0.title.contains("Turbo") })
+        XCTAssertFalse(stored.installed, "Manifests without weights are a stopped download")
+        XCTAssertTrue(stored.existsOnDisk)
+        XCTAssertGreaterThanOrEqual(stored.sizeBytes, 65_536, "The partial size must count the unfinished files")
+        try await LocalTranscriber(downloadBase: base).deleteStoredModel(at: stored.url)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: turbo.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: unfinished.path), "Delete must also free the unfinished files")
+    }
+
     @MainActor
     func testCancelModelDownloadClearsProgressWithoutError() async throws {
         let (defaults, root) = try temporaryDefaults("BetterMeetingCancelModelDownload")
@@ -111,7 +131,9 @@ final class ModelStorageTests: XCTestCase {
         )
         model.downloadStoredModel(item) { report in
             report(0.25)
-            try await Task.sleep(for: .seconds(10))
+            // Real downloads throw URLError.cancelled, not CancellationError.
+            do { try await Task.sleep(for: .seconds(10)) } catch { throw URLError(.cancelled) }
+            XCTFail("Cancel must stop the download")
         }
         XCTAssertEqual(model.modelDownload?.id, item.id)
         model.cancelModelDownload()

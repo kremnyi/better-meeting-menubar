@@ -229,16 +229,16 @@ struct MeetingHistorySection: View {
     func historyRow(_ item: MeetingHistoryItem, isNew: Bool, canEdit: Bool, status: MeetingRowStatus? = nil,
                     stops: Int = 0, today: Date = Date()) -> some View {
         let isCopied = copiedMeetingID == item.id
-        let badge: MeetingRowStatus? = isCopied ? .copied
-            : item.recoveryFolder != nil ? .recoveryRequired
+        let badge: MeetingRowStatus? = item.recoveryFolder != nil ? .recoveryRequired
             : status ?? (item.needsTranscription ? .notTranscribed : nil)
         // A running, queued or failed job takes precedence over a previous stop.
         let held = stops >= MeetingArtifacts.deathLimit && (status == nil || status == .notTranscribed)
         let showsRecovery = item.recoveryFolder != nil && canEdit
         let showsRetry = badge == .failed && canEdit
         return HStack(spacing: 10) {
-            OpenMeetingButton(item: item, isNew: isNew, hidesBadge: (showsRecovery && !isCopied) || showsRetry,
-                              badge: badge, heldStops: held ? stops : nil, today: today).equatable()
+            // "Copied" shows for a moment in place of the badge; the Retry buttons stay.
+            OpenMeetingButton(item: item, isNew: isNew, hidesBadge: !isCopied && (showsRecovery || showsRetry),
+                              badge: isCopied ? .copied : badge, heldStops: held ? stops : nil, today: today).equatable()
 
             // Beside the row button, not inside its label, so it stays its own control for VoiceOver.
             if showsRecovery {
@@ -263,7 +263,6 @@ struct MeetingHistorySection: View {
                 Image(systemName: "ellipsis.circle")
                     .font(.body)
                     .foregroundStyle(.secondary)
-                    .opacity(0.65)
                     .frame(width: 28, height: 28)
                     .contentShape(Rectangle())
             }

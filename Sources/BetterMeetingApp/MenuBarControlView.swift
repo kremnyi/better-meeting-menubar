@@ -543,8 +543,11 @@ private struct StartRecordingButton: View {
             .applying(NSImage.SymbolConfiguration(paletteColors: [.white]))
         guard let symbol = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
             .withSymbolConfiguration(configuration) else { return NSImage() }
-        return NSImage(size: symbol.size, flipped: false) { rect in
-            symbol.draw(in: rect)
+        // The menu sizes to this image and ignores SwiftUI frames. Full button height makes the whole arrow area
+        // open the menu; a glyph-sized one let a click just above or below the arrow start a screen recording.
+        return NSImage(size: NSSize(width: 32, height: 28), flipped: false) { rect in
+            symbol.draw(in: NSRect(origin: NSPoint(x: rect.midX - symbol.size.width / 2, y: rect.midY - symbol.size.height / 2),
+                                   size: symbol.size))
             return true
         }
     }()
@@ -592,15 +595,12 @@ private struct StartRecordingButton: View {
                 } label: {
                     Image(nsImage: Self.menuChevron)
                         .renderingMode(.original)
-                        .frame(width: 32)
-                        .frame(maxHeight: .infinity)
-                        .background(menuHovering && isEnabled ? Color.black.opacity(0.12) : .clear)
-                        .contentShape(Rectangle())
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .frame(width: 32)
-                .frame(maxHeight: .infinity)
+                // On the menu, not in its label: the native menu draws only the label's image.
+                .background(menuHovering && isEnabled ? Color.black.opacity(0.12) : .clear)
                 .clipShape(UnevenRoundedRectangle(bottomTrailingRadius: 6, topTrailingRadius: 6))
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: menuHovering && isEnabled)
                 .onHover { menuHovering = $0 }

@@ -425,18 +425,14 @@ struct AdvancedTranscriptionView: View {
     @State var decodingExpanded = false
 
     var body: some View {
-        Group {
-            if decodingExpanded {
-                // Cap height when Decoding expands so the popover/sheet never clips off-screen on laptop displays.
-                ScrollView {
-                    advancedContent
-                }
-                .frame(height: showsModelStorage ? 540 : 420)
-            } else {
-                advancedContent
-            }
-        }
-        .controlSize(.small)
+        // Hugs the content; only an open Decoding section is capped, so it scrolls instead of running off laptop screens.
+        // One ScrollView in both states keeps the disclosure animation and the controls' state when Decoding opens.
+        let capped = decodingExpanded && settings.usesWhisperOptions
+        ScrollView { advancedContent }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(maxHeight: capped ? (showsModelStorage ? 540 : 420) : .infinity)
+            .fixedSize(horizontal: false, vertical: true)
+            .controlSize(.small)
     }
 
     private var advancedContent: some View {
@@ -603,7 +599,7 @@ private struct LanguagesRow: View {
 /// A visible ? beside advanced controls; `.help()` tooltips alone stay hidden until hover.
 private struct HelpPopover: View {
     let text: String
-    var label: String = "About these options"
+    let label: String
     @State private var showing = false
 
     var body: some View {

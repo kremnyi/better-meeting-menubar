@@ -108,11 +108,20 @@ actor LocalTranscriber {
         return values?.isRegularFile == true && (values?.fileSize ?? 0) > 0
     }
 
+    /// Each model's weights download after its manifest, so a stopped download can leave a manifest alone.
     static func hasModelFiles(in folder: URL) -> Bool {
         ["MelSpectrogram", "AudioEncoder", "TextDecoder"].allSatisfy { name in
-            hasManifest(folder.appendingPathComponent("\(name).mlmodelc/coremldata.bin"))
+            let compiled = folder.appendingPathComponent("\(name).mlmodelc")
+            return hasManifest(compiled.appendingPathComponent("coremldata.bin"))
+                && hasManifest(compiled.appendingPathComponent("weights/weight.bin"))
                 || hasManifest(folder.appendingPathComponent("\(name).mlpackage/Manifest.json"))
         }
+    }
+
+    /// A Hugging Face download keeps unfinished files here, outside the model folder, so it can resume.
+    private static func partialDownloads(of folder: URL) -> URL {
+        folder.deletingLastPathComponent()
+            .appendingPathComponent(".cache/huggingface/download/\(folder.lastPathComponent)", isDirectory: true)
     }
 
     private static func speakerKitDirectory(in downloadBase: URL) -> URL {
@@ -135,8 +144,9 @@ actor LocalTranscriber {
         func info(_ title: String, kind: StoredModelInfo.Kind, url: URL, installed: Bool, downloadBytes: Int64) -> StoredModelInfo {
             StoredModelInfo(
                 title: title, kind: kind, url: url, installed: installed,
-                sizeBytes: sizes ? sizeOnDisk(of: url) : 0, downloadBytes: downloadBytes,
-                existsOnDisk: FileManager.default.fileExists(atPath: url.path)
+                sizeBytes: sizes ? sizeOnDisk(of: url) + sizeOnDisk(of: partialDownloads(of: url)) : 0,
+                downloadBytes: downloadBytes,
+                existsOnDisk: [url, partialDownloads(of: url)].contains { FileManager.default.fileExists(atPath: $0.path) }
             )
         }
         let parakeet = parakeetDirectory(in: downloadBase)
@@ -234,7 +244,9 @@ actor LocalTranscriber {
         }
         if parakeet != nil, holds(Self.parakeetDirectory(in: downloadBase)) { await parakeet.take()?.cleanup() }
         if speakerKit != nil, holds(Self.speakerKitDirectory(in: downloadBase)) { await speakerKit.take()?.unloadModels() }
-        try FileManager.default.removeItem(at: url)
+        for folder in [url, Self.partialDownloads(of: url)] where FileManager.default.fileExists(atPath: folder.path) {
+            try FileManager.default.removeItem(at: folder)
+        }
     }
 
     @discardableResult
