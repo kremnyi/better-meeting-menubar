@@ -333,6 +333,21 @@ final class ParakeetEngineTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(quietSpans[0].upperBound, rate * 7)
     }
 
+    func testEchoCancellationSpansKeepQuietSpeechAndSkipRoomTone() {
+        let rate = 16_000
+        // Steady -86 dBFS room tone with 6 s of -66 dBFS speech: every speech frame is under the raw gate.
+        var mic = (0..<(rate * 20)).map { 7e-5 * sin(2 * .pi * 50 * Float($0) / Float(rate)) }
+        for i in (rate * 7)..<(rate * 13) { mic[i] += 7e-4 * sin(2 * .pi * 300 * Float(i) / Float(rate)) }
+        let input = SpeechWindows(mic)
+        XCTAssertTrue(input.activeSpans(energyThreshold: 1e-6, minimumSilenceSeconds: 5, padSeconds: 0.5).isEmpty)
+        let spans = input.echoCancellationSpans()
+        XCTAssertEqual(spans.count, 1)
+        XCTAssertLessThanOrEqual(spans[0].lowerBound, rate * 7)
+        XCTAssertGreaterThanOrEqual(spans[0].upperBound, rate * 13)
+        XCTAssertGreaterThan(spans[0].lowerBound, rate * 3, "room tone before the speech is skipped")
+        XCTAssertLessThan(spans[0].upperBound, rate * 17, "room tone after the speech is skipped")
+    }
+
     func testAcousticCandidateWindowsPrefiltersAndMapsTokens() {
         let vocab = TranscriptVocabulary("Supabase, RevenueCat, ClickHouse")
         // Unrelated transcript -> 0 candidate windows (never loads or runs CTC).

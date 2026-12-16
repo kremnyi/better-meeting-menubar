@@ -97,6 +97,13 @@ struct SpeechWindows {
         return merged
     }
 
+    /// Microphone stretches worth echo cancellation. Leveling lifts quiet speech above the gate,
+    /// while steady room tone and a muted microphone stay below it.
+    func echoCancellationSpans() -> [Range<Int>] {
+        leveled(window: 3 * WhisperKit.sampleRate).speech
+            .activeSpans(energyThreshold: 1e-6, minimumSilenceSeconds: 5.0, padSeconds: 0.5)
+    }
+
     /// Whisper can supply confident text over padding or a steady, quiet noise floor.
     func hasSpeech(from start: Int, to end: Int) -> Bool {
         let first = max(0, start / OwnVoice.frameSamples)

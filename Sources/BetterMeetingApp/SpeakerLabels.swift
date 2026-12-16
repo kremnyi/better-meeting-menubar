@@ -22,12 +22,19 @@ enum SpeakerLabels {
     private static let cacheBackend = "SpeakerKit-1.1.0-pyannote-defaults"
 
     static func hasValidCache(for audioURL: URL) -> Bool {
-        guard let stamp = try? AudioStamp(of: audioURL) else { return false }
-        let cacheURL = audioURL.deletingLastPathComponent().appendingPathComponent("speaker_turns.json")
-        guard let data = try? Data(contentsOf: cacheURL),
-              let cache = try? JSONDecoder().decode(Cache.self, from: data) else { return false }
-        return cache.backend == cacheBackend && cache.audioSize == stamp.size
-            && cache.audioModified == stamp.modified && cache.turns.allSatisfy(\.isValid)
+        (try? AudioStamp(of: audioURL)).flatMap { cachedTurns(for: audioURL, stamp: $0) } != nil
+    }
+
+    private static func cacheURL(for audioURL: URL) -> URL {
+        audioURL.deletingLastPathComponent().appendingPathComponent("speaker_turns.json")
+    }
+
+    private static func cachedTurns(for audioURL: URL, stamp: AudioStamp) -> [Turn]? {
+        guard let data = try? Data(contentsOf: cacheURL(for: audioURL)),
+              let cache = try? JSONDecoder().decode(Cache.self, from: data),
+              cache.backend == cacheBackend, cache.audioSize == stamp.size,
+              cache.audioModified == stamp.modified, cache.turns.allSatisfy(\.isValid) else { return nil }
+        return cache.turns
     }
 
     static func run(
@@ -37,15 +44,11 @@ enum SpeakerLabels {
     ) async throws -> [TranscriptSegment] {
         try Task.checkCancellation()
         guard enabled, !segments.isEmpty else { return segments }
-        let backend = cacheBackend
         // A pending export has no cache yet; its turns are keyed on the m4a once it is written.
         let stamp = try audioReady == nil ? AudioStamp(of: audioURL) : nil
-        let cacheURL = audioURL.deletingLastPathComponent().appendingPathComponent("speaker_turns.json")
         let turns: [Turn]
-        if let stamp, let data = try? Data(contentsOf: cacheURL), let cache = try? JSONDecoder().decode(Cache.self, from: data),
-           cache.backend == backend, cache.audioSize == stamp.size,
-           cache.audioModified == stamp.modified, cache.turns.allSatisfy(\.isValid) {
-            turns = cache.turns
+        if let stamp, let cached = cachedTurns(for: audioURL, stamp: stamp) {
+            turns = cached
         } else {
             // One malformed turn must not cost every label; only valid turns are kept, so the cache passes its own check.
             let detected = try await detect()
@@ -57,8 +60,8 @@ enum SpeakerLabels {
             let written = try stamp ?? AudioStamp(of: audioURL)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try encoder.encode(Cache(backend: backend, audioSize: written.size, audioModified: written.modified, turns: turns))
-                .write(to: cacheURL, options: .atomic)
+            try encoder.encode(Cache(backend: cacheBackend, audioSize: written.size, audioModified: written.modified, turns: turns))
+                .write(to: cacheURL(for: audioURL), options: .atomic)
         }
         try Task.checkCancellation()
         return assign(turns, to: segments)

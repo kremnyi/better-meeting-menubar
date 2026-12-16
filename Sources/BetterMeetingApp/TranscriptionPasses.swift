@@ -42,7 +42,7 @@ struct TranscriptionLanguage: RawRepresentable, Hashable {
 }
 
 enum TranscriptionPasses {
-    private static let backend = "WhisperKit-1.1.1-speech-windows-7"
+    private static let backend = "WhisperKit-1.1.1-speech-windows-8"
 
     private struct Cache: Codable {
         let model: String

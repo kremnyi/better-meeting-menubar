@@ -570,8 +570,8 @@ actor LocalTranscriber {
     func prepareParakeet(
         model: ParakeetModel,
         progressHandler: @escaping @Sendable (LocalTranscriptionProgress) -> Void
-    ) async throws -> AsrManager {
-        if let parakeet, parakeet.model == model { return parakeet.manager }
+    ) async throws -> (models: AsrModels, manager: AsrManager) {
+        if let parakeet, parakeet.model == model { return (parakeet.models, parakeet.manager) }
         await unloadLoadedModels(keepSpeakerKit: activeTranscriptions > 0)
         try Task.checkCancellation()
         progressHandler(.preparingModel)
@@ -600,7 +600,7 @@ actor LocalTranscriber {
         try await manager.loadModels(models)
         parakeet = (model, models, manager)
         try Task.checkCancellation()
-        return manager
+        return (models, manager)
     }
 
     func transcribe(
@@ -707,7 +707,7 @@ actor LocalTranscriber {
                 if part == .microphone, let systemSignal = sources.first?.signal,
                    let delayFrames = signal.playbackEchoDelayFrames(of: systemSignal),
                    var reference = try? await tracks[0].samples(), !reference.isEmpty {
-                    let activeMicSpans = rawInput.activeSpans(energyThreshold: 1e-6, minimumSilenceSeconds: 5.0, padSeconds: 0.5)
+                    let activeMicSpans = rawInput.echoCancellationSpans()
                     if !activeMicSpans.isEmpty {
                         let extraDelay = delayFrames > 4 ? Double(delayFrames - 2) / OwnVoice.framesPerSecond : 0
                         CallTranscript.alignReference(
@@ -881,8 +881,7 @@ actor LocalTranscriber {
         let (windows, quiet) = input.leveled(window: 3 * ASRConstants.sampleRate)
         let activeSpans = windows.activeSpans(raw: input)
         guard !activeSpans.isEmpty else { return [] }
-        let manager = try await prepareParakeet(model: model, progressHandler: progressHandler)
-        let models = parakeet?.models
+        let (models, manager) = try await prepareParakeet(model: model, progressHandler: progressHandler)
         progressHandler(.engineTranscribing(nil))
         let ranges = windows.ranges(window: ASRConstants.maxModelSamples)
         let minSamples = ASRConstants.minimumRequiredSamples(forSampleRate: ASRConfig.default.sampleRate)
@@ -900,6 +899,13 @@ actor LocalTranscriber {
             }
             return clipped
         }
+        func offset(_ range: Range<Int>) -> Double {
+            start + Double(range.lowerBound) / Double(ASRConstants.sampleRate)
+        }
+        func sectionAudio(_ section: (range: Range<Int>, boost: Bool)) -> [Float] {
+            let source = section.boost ? windows.samples : samples
+            return section.range == source.indices ? source : Array(source[section.range])
+        }
         // Keep the model's rolling context for normal conversation. A quiet turn
         // needing gain uses the leveled input from the start. Language changes
         // also benefit from independent turns.
@@ -908,101 +914,40 @@ actor LocalTranscriber {
             let totalWork = Double(sections.reduce(0) { $0 + $1.range.count })
             guard totalWork > 0 else { return [] }
             let scale = (end - base) / totalWork
-            // Run short independent turns (<= 15 s) concurrently across lightweight AsrManager clones sharing the
-            // same loaded CoreML models. Longer sections already use FluidAudio's internal 4-worker ChunkProcessor.
-            let allShort = sections.count > 1 && sections.allSatisfy { $0.range.count <= ASRConstants.maxModelSamples }
-            if allShort, let models {
-                let workerCount = min(4, sections.count)
-                let workers = (0..<workerCount).map { _ in AsrManager(config: .default, models: models) }
-                let completed = OSAllocatedUnfairLock(initialState: 0.0)
-                struct ShortOutcome {
-                    let index: Int
-                    let workerIndex: Int
-                    let part: [Float]
-                    let offset: Double
-                    let result: ASRResult
-                    let words: [ParakeetWordTiming]
-                    let candidateWindows: [TranscriptVocabulary.AcousticCandidateWindow]
-                }
-                let outcomes: [ShortOutcome] = try await withThrowingTaskGroup(of: ShortOutcome.self) { group in
-                    var nextIndex = 0
-                    var results: [ShortOutcome] = []
-                    results.reserveCapacity(sections.count)
-                    func submit(_ index: Int, workerIndex: Int) {
-                        let worker = workers[workerIndex]
-                        let (range, boost) = sections[index]
-                        let source = boost ? windows.samples : samples
-                        let part = range == source.indices ? source : Array(source[range])
-                        let offset = start + Double(range.lowerBound) / Double(ASRConstants.sampleRate)
-                        let vocab = vocabulary
-                        group.addTask {
-                            try Task.checkCancellation()
-                            var decoderState = TdtDecoderState.make(decoderLayers: await worker.decoderLayerCount)
-                            let result = try await worker.transcribe(part, decoderState: &decoderState, language: nil)
-                            try Task.checkCancellation()
-                            let duration = Double(part.count) / Double(ASRConstants.sampleRate)
-                            let words = buildWordTimings(from: result.tokenTimings ?? [])
-                            let candidates = vocab.acousticCandidateWindows(in: words, duration: duration)
-                            let done = completed.withLock { acc -> Double in
-                                acc += Double(range.count)
-                                return acc
-                            }
-                            progressHandler(.engineTranscribing(base + scale * done))
-                            return ShortOutcome(
-                                index: index, workerIndex: workerIndex,
-                                part: candidates.isEmpty ? [] : part, offset: offset,
-                                result: result, words: words, candidateWindows: candidates
-                            )
-                        }
+            var lines: [TranscriptSegment] = []
+            var processed = 0.0
+            // Short independent turns (up to 15 s) decode concurrently. Longer sections
+            // already use FluidAudio's own chunk workers.
+            if sections.count > 1, sections.allSatisfy({ $0.range.count <= ASRConstants.maxModelSamples }) {
+                let results = try await decodeConcurrently(
+                    count: sections.count, models: models, tolerateFailures: false,
+                    audio: { sectionAudio(sections[$0]) },
+                    finished: { index in
+                        processed += Double(sections[index].range.count)
+                        progressHandler(.engineTranscribing(base + scale * processed))
                     }
-                    for w in 0..<workerCount {
-                        submit(nextIndex, workerIndex: w)
-                        nextIndex += 1
-                    }
-                    while let outcome = try await group.next() {
-                        results.append(outcome)
-                        if nextIndex < sections.count {
-                            submit(nextIndex, workerIndex: outcome.workerIndex)
-                            nextIndex += 1
-                        }
-                    }
-                    return results.sorted { $0.index < $1.index }
-                }
-                var lines: [TranscriptSegment] = []
-                for outcome in outcomes {
-                    var words = outcome.words
-                    if !outcome.candidateWindows.isEmpty,
-                       let timings = outcome.result.tokenTimings, !timings.isEmpty,
-                       let booster = try await loadBooster() {
-                        words = await booster.rescoreWindowed(
-                            vocabulary: vocabulary, tokenTimings: timings, audioSamples: outcome.part,
-                            words: words, windows: outcome.candidateWindows
-                        )
-                        try Task.checkCancellation()
-                    }
-                    let duration = Double(sections[outcome.index].range.count) / Double(ASRConstants.sampleRate)
-                    lines.append(contentsOf: Self.shiftedSegments(
-                        from: outcome.result, words: words, duration: duration, offset: outcome.offset
-                    ))
+                )
+                for (section, result) in zip(sections, results) {
+                    guard let result else { continue }
+                    lines += try await parakeetSegments(
+                        from: result, samples: sectionAudio(section), offset: offset(section.range), recovering: false,
+                        vocabulary: vocabulary, loadBooster: loadBooster
+                    )
                 }
                 return lines
             }
-            var lines: [TranscriptSegment] = []
-            var processed = 0.0
-            for (range, boost) in sections {
+            for section in sections {
                 try Task.checkCancellation()
-                let source = boost ? windows.samples : samples
-                let part = range == source.indices ? source : Array(source[range])
-                let offset = start + Double(range.lowerBound) / Double(ASRConstants.sampleRate)
                 let doneBefore = processed
                 let decoded = try await decodeParakeet(
-                    part, manager: manager, offset: offset, vocabulary: vocabulary, loadBooster: loadBooster
+                    sectionAudio(section), manager: manager, offset: offset(section.range),
+                    vocabulary: vocabulary, loadBooster: loadBooster
                 ) { fraction in
-                    let reached = doneBefore + fraction * Double(range.count)
+                    let reached = doneBefore + fraction * Double(section.range.count)
                     progressHandler(.engineTranscribing(base + scale * reached))
                 }
                 lines.append(contentsOf: decoded)
-                processed += Double(range.count)
+                processed += Double(section.range.count)
                 progressHandler(.engineTranscribing(base + scale * processed))
             }
             return lines
@@ -1018,66 +963,23 @@ actor LocalTranscriber {
         }
         // The loudest turn can mask the rest of a gap. If we recovered only
         // part of it, try the smaller uncovered interval once. Never repeat a decode.
+        func gapAudio(_ gap: Range<Int>) -> [Float] {
+            SpeechWindows(Array(windows.samples[gap])).normalizedForRecovery()
+        }
         var attempted = Set<Range<Int>>()
         for _ in 0..<2 {
             let before = segments.count
-            let newGaps = windows.gaps(in: segments, offset: start).filter { attempted.insert($0).inserted }
-            if newGaps.count > 1, let models {
-                let workerCount = min(4, newGaps.count)
-                let workers = (0..<workerCount).map { _ in AsrManager(config: .default, models: models) }
-                let hasPrimary = !segments.isEmpty
-                let recoveredList: [[TranscriptSegment]] = try await withThrowingTaskGroup(of: (Int, Int, [TranscriptSegment]).self) { group in
-                    var nextIdx = 0
-                    func submitGap(_ idx: Int, workerIndex: Int) {
-                        let worker = workers[workerIndex]
-                        let gap = newGaps[idx]
-                        let offset = start + Double(gap.lowerBound) / Double(ASRConstants.sampleRate)
-                        let gapAudio = SpeechWindows(Array(windows.samples[gap])).normalizedForRecovery()
-                        group.addTask {
-                            try Task.checkCancellation()
-                            do {
-                                var decoderState = TdtDecoderState.make(decoderLayers: await worker.decoderLayerCount)
-                                let result = try await worker.transcribe(gapAudio, decoderState: &decoderState, language: nil)
-                                try Task.checkCancellation()
-                                if result.confidence <= 0.5 || CallTranscript.words(result.text).count < 2 {
-                                    return (idx, workerIndex, [])
-                                }
-                                let duration = Double(gapAudio.count) / Double(ASRConstants.sampleRate)
-                                let words = buildWordTimings(from: result.tokenTimings ?? [])
-                                return (idx, workerIndex, Self.shiftedSegments(from: result, words: words, duration: duration, offset: offset))
-                            } catch {
-                                try Task.checkCancellation()
-                                guard hasPrimary, !(error is CancellationError) else { throw error }
-                                return (idx, workerIndex, [])
-                            }
-                        }
-                    }
-                    for w in 0..<workerCount {
-                        submitGap(nextIdx, workerIndex: w)
-                        nextIdx += 1
-                    }
-                    var collected = [[TranscriptSegment]](repeating: [], count: newGaps.count)
-                    while let (idx, workerIndex, lines) = try await group.next() {
-                        collected[idx] = lines
-                        if nextIdx < newGaps.count {
-                            submitGap(nextIdx, workerIndex: workerIndex)
-                            nextIdx += 1
-                        }
-                    }
-                    return collected
-                }
-                for lines in recoveredList { segments.append(contentsOf: lines) }
-            } else {
-                for gap in newGaps {
-                    try Task.checkCancellation()
-                    let offset = start + Double(gap.lowerBound) / Double(ASRConstants.sampleRate)
-                    let gapAudio = SpeechWindows(Array(windows.samples[gap])).normalizedForRecovery()
-                    let recovered = try await recoverSpeech(after: segments) {
-                        try await decodeParakeet(gapAudio, manager: manager, offset: offset,
-                                                 recovering: true, vocabulary: vocabulary, loadBooster: loadBooster) { _ in }
-                    }
-                    segments.append(contentsOf: recovered)
-                }
+            let gaps = windows.gaps(in: segments, offset: start).filter { attempted.insert($0).inserted }
+            let decoded = try await decodeConcurrently(
+                count: gaps.count, models: models, tolerateFailures: !segments.isEmpty,
+                audio: { gapAudio(gaps[$0]) }, finished: { _ in }
+            )
+            for (gap, result) in zip(gaps, decoded) {
+                guard let result else { continue }
+                segments += try await parakeetSegments(
+                    from: result, samples: gapAudio(gap), offset: offset(gap), recovering: true,
+                    vocabulary: vocabulary, loadBooster: loadBooster
+                )
             }
             if segments.count == before { break }
             segments.sort { $0.start < $1.start }
@@ -1086,8 +988,46 @@ actor LocalTranscriber {
         return ParakeetLanguage.tagging(segments)
     }
 
+    /// Decodes independent parts on up to 4 AsrManagers that share the loaded CoreML models.
+    /// Results keep the input order. With `tolerateFailures`, a failed part gives nil, not an error.
+    private func decodeConcurrently(
+        count: Int, models: AsrModels, tolerateFailures: Bool,
+        audio: (Int) -> [Float], finished: (Int) -> Void
+    ) async throws -> [ASRResult?] {
+        let workers = (0..<min(4, count)).map { _ in AsrManager(config: .default, models: models) }
+        return try await withThrowingTaskGroup(of: (index: Int, worker: Int, result: ASRResult?).self) { group in
+            var next = 0
+            func submit(to worker: Int) {
+                guard next < count else { return }
+                let index = next, part = audio(index), manager = workers[worker]
+                next += 1
+                group.addTask {
+                    do {
+                        try Task.checkCancellation()
+                        var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
+                        let result = try await manager.transcribe(part, decoderState: &state, language: nil)
+                        try Task.checkCancellation()
+                        return (index, worker, result)
+                    } catch {
+                        try Task.checkCancellation()
+                        guard tolerateFailures, !(error is CancellationError) else { throw error }
+                        return (index, worker, nil)
+                    }
+                }
+            }
+            for worker in workers.indices { submit(to: worker) }
+            var results = [ASRResult?](repeating: nil, count: count)
+            while let done = try await group.next() {
+                results[done.index] = done.result
+                submit(to: done.worker)
+                finished(done.index)
+            }
+            return results
+        }
+    }
+
     private func decodeParakeet(
-        _ samples: [Float], manager: AsrManager, offset: Double, recovering: Bool = false,
+        _ samples: [Float], manager: AsrManager, offset: Double,
         vocabulary: TranscriptVocabulary,
         loadBooster: () async throws -> ParakeetVocabularyBooster?,
         progress: @escaping @Sendable (Double) -> Void
@@ -1105,6 +1045,17 @@ actor LocalTranscriber {
         // Parakeet detects the language itself; pinning one garbled English product names in a Russian call.
         let result = try await manager.transcribe(samples, decoderState: &decoderState, language: nil)
         try Task.checkCancellation()
+        return try await parakeetSegments(
+            from: result, samples: samples, offset: offset, recovering: false,
+            vocabulary: vocabulary, loadBooster: loadBooster
+        )
+    }
+
+    /// Word timings, the vocabulary check and the time shift for one decoded part.
+    private func parakeetSegments(
+        from result: ASRResult, samples: [Float], offset: Double, recovering: Bool,
+        vocabulary: TranscriptVocabulary, loadBooster: () async throws -> ParakeetVocabularyBooster?
+    ) async throws -> [TranscriptSegment] {
         // A retry adds new text. Require a phrase and confidence above FluidAudio's
         // fallback of 0.5 when token probabilities are missing.
         if recovering, result.confidence <= 0.5 || CallTranscript.words(result.text).count < 2 { return [] }
