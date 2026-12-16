@@ -169,7 +169,6 @@ final class SpeakerLabelsTests: XCTestCase {
         // 160 ms (8 frames) speakerphone echo -> detected with accurate delay.
         let delayedEchoSamples = speechLike(offsetSeconds: 0.16, freq: 240, modulation: 2.3).map { $0 * 0.5 }
         let delayedEchoSignal = CallTranscript.Signal(SpeechWindows(delayedEchoSamples), start: 0)
-        XCTAssertTrue(delayedEchoSignal.hasPlaybackEcho(of: systemSignal))
         let detectedFrames = delayedEchoSignal.playbackEchoDelayFrames(of: systemSignal)
         XCTAssertNotNil(detectedFrames)
         XCTAssertTrue((7...9).contains(detectedFrames ?? -1), "Expected ~8 frames for 160 ms delay, got \(String(describing: detectedFrames))")
@@ -179,22 +178,26 @@ final class SpeakerLabelsTests: XCTestCase {
             let gate: Float = (Int(t * 2) % 3 == 1) ? 0.15 : 0.0
             return gate * sin(2 * .pi * 380 * Float(t))
         }
-        XCTAssertFalse(CallTranscript.Signal(SpeechWindows(headphoneSamples), start: 0).hasPlaybackEcho(of: systemSignal),
-                       "Uncorrelated headphone microphone must skip AEC")
+        XCTAssertNil(CallTranscript.Signal(SpeechWindows(headphoneSamples), start: 0).playbackEchoDelayFrames(of: systemSignal),
+                     "Uncorrelated headphone microphone must skip AEC")
         // Muted microphone -> skips AEC.
         let muted = [Float](repeating: 0, count: rate * durationSeconds)
-        XCTAssertFalse(CallTranscript.Signal(SpeechWindows(muted), start: 0).hasPlaybackEcho(of: systemSignal))
+        XCTAssertNil(CallTranscript.Signal(SpeechWindows(muted), start: 0).playbackEchoDelayFrames(of: systemSignal))
 
-        // Reference alignment with positive/negative track starts and extra causal delay.
-        let refSource: [Float] = [1, 2, 3, 4, 5, 6]
-        XCTAssertEqual(CallTranscript.alignedReference(system: refSource, systemStart: 0, toMicrophoneCount: 4, microphoneStart: 0, sampleRate: 1),
-                       [1, 2, 3, 4])
-        XCTAssertEqual(CallTranscript.alignedReference(system: refSource, systemStart: 0, toMicrophoneCount: 4, microphoneStart: 2, sampleRate: 1),
-                       [3, 4, 5, 6])
-        XCTAssertEqual(CallTranscript.alignedReference(system: refSource, systemStart: 2, toMicrophoneCount: 5, microphoneStart: 0, sampleRate: 1),
-                       [0, 0, 1, 2, 3])
-        XCTAssertEqual(CallTranscript.alignedReference(system: refSource, systemStart: 0, toMicrophoneCount: 6, microphoneStart: 0, delaySeconds: 2, sampleRate: 1),
-                       [0, 0, 1, 2, 3, 4])
+        // Reference alignment with positive/negative track starts, extra causal delay and a longer microphone.
+        func aligned(systemStart: Double, count: Int, microphoneStart: Double, delay: Double = 0, system: [Float] = [1, 2, 3, 4, 5, 6]) -> [Float] {
+            var reference = system
+            CallTranscript.alignReference(&reference, systemStart: systemStart, toMicrophoneCount: count,
+                                          microphoneStart: microphoneStart, delaySeconds: delay, sampleRate: 1)
+            return reference
+        }
+        XCTAssertEqual(aligned(systemStart: 0, count: 4, microphoneStart: 0), [1, 2, 3, 4])
+        XCTAssertEqual(aligned(systemStart: 0, count: 4, microphoneStart: 2), [3, 4, 5, 6])
+        XCTAssertEqual(aligned(systemStart: 2, count: 5, microphoneStart: 0), [0, 0, 1, 2, 3])
+        XCTAssertEqual(aligned(systemStart: 0, count: 6, microphoneStart: 0, delay: 2), [0, 0, 1, 2, 3, 4])
+        XCTAssertEqual(aligned(systemStart: 1, count: 5, microphoneStart: 0, system: [1, 2, 3]), [0, 1, 2, 3, 0])
+        XCTAssertEqual(aligned(systemStart: 0, count: 3, microphoneStart: 9), [0, 0, 0])
+        XCTAssertEqual(aligned(systemStart: 9, count: 3, microphoneStart: 0), [0, 0, 0])
     }
 
     func testAlreadyMixedKeepsShortRepliesInSilentGapsAndSplitsWordsAcrossSpeakers() throws {
@@ -207,6 +210,11 @@ final class SpeakerLabelsTests: XCTestCase {
             system: [mixLine], microphone: [overlappingRepeat, silentReply], labelSources: false, alreadyMixed: true
         )
         XCTAssertEqual(merged.map(\.text), [mixLine.text, "Yes."])
+        // Both decodes often catch the same short reply with slightly different times.
+        let mixReply = TranscriptSegment(start: 3.0, end: 3.3, text: "Yes.", language: "en")
+        let sidecarReply = TranscriptSegment(start: 3.35, end: 3.7, text: "Yes.", language: "en")
+        XCTAssertEqual(CallTranscript.merge(system: [mixLine, mixReply], microphone: [sidecarReply], labelSources: false,
+                                            alreadyMixed: true).map(\.text), [mixLine.text, "Yes."])
 
         // Word-level mid-segment speaker splitting breaks one long segment cleanly at the speaker change.
         let words: [TimedWord] = [
@@ -311,6 +319,7 @@ final class SpeakerLabelsTests: XCTestCase {
         let turns = [SpeakerLabels.Turn(start: 0, end: 2, speaker: 0)]
         let first = try await SpeakerLabels.run(audioURL: audio, segments: segments, enabled: true) { turns }
         XCTAssertEqual(first.first?.speaker, 0)
+        XCTAssertTrue(SpeakerLabels.hasValidCache(for: audio))
         let cached = try await SpeakerLabels.run(audioURL: audio, segments: segments, enabled: true) {
             XCTFail("Matching audio must reuse saved speaker turns")
             throw Failure.detection
@@ -318,6 +327,7 @@ final class SpeakerLabelsTests: XCTestCase {
         XCTAssertEqual(first, cached)
         let originalCache = try Data(contentsOf: cache)
         try Data([1, 2]).write(to: audio)
+        XCTAssertFalse(SpeakerLabels.hasValidCache(for: audio))
         do {
             _ = try await SpeakerLabels.run(audioURL: audio, segments: segments, enabled: true) { throw Failure.detection }
             XCTFail("Changed audio must rerun detection")

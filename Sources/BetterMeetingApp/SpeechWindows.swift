@@ -47,6 +47,56 @@ struct SpeechWindows {
         return first < last && energy[first..<last].contains { $0 > 0.00001 }
     }
 
+    /// Split around extended dead silence (≥ `minimumSilenceSeconds` with every frame at or below
+    /// `energyThreshold` in both `self` and an optional un-leveled `raw` signal), keeping
+    /// `padSeconds` of context on each side of active speech. Continuous speech with normal pauses
+    /// stays a single span so rolling recognizer context is preserved.
+    func activeSpans(
+        raw: SpeechWindows? = nil,
+        energyThreshold: Float = 0.00001,
+        minimumSilenceSeconds: Double = 4.0,
+        padSeconds: Double = 0.5
+    ) -> [Range<Int>] {
+        guard !energy.isEmpty, count > 0 else { return [] }
+        let minQuietFrames = max(1, Int((minimumSilenceSeconds * OwnVoice.framesPerSecond).rounded()))
+        let padFrames = max(0, Int((padSeconds * OwnVoice.framesPerSecond).rounded()))
+        let rawEnergy = raw?.energy
+        func isActive(_ frame: Int) -> Bool {
+            if energy[frame] > energyThreshold { return true }
+            if let rawEnergy, frame < rawEnergy.count, rawEnergy[frame] > energyThreshold { return true }
+            return false
+        }
+        var spans: [Range<Int>] = []
+        var activeStart: Int?
+        var lastActive = -1
+        for frame in energy.indices {
+            if isActive(frame) {
+                if activeStart == nil { activeStart = frame }
+                lastActive = frame
+            } else if let startFrame = activeStart, frame - lastActive > minQuietFrames {
+                let low = max(0, startFrame - padFrames) * OwnVoice.frameSamples
+                let high = min(count, (lastActive + 1 + padFrames) * OwnVoice.frameSamples)
+                if high > low { spans.append(low..<high) }
+                activeStart = nil
+            }
+        }
+        if let startFrame = activeStart {
+            let low = max(0, startFrame - padFrames) * OwnVoice.frameSamples
+            let high = min(count, (lastActive + 1 + padFrames) * OwnVoice.frameSamples)
+            if high > low { spans.append(low..<high) }
+        }
+        // Merge any adjacent spans whose padding overlapped.
+        var merged: [Range<Int>] = []
+        for span in spans {
+            if let last = merged.indices.last, span.lowerBound <= merged[last].upperBound {
+                merged[last] = merged[last].lowerBound..<max(merged[last].upperBound, span.upperBound)
+            } else {
+                merged.append(span)
+            }
+        }
+        return merged
+    }
+
     /// Whisper can supply confident text over padding or a steady, quiet noise floor.
     func hasSpeech(from start: Int, to end: Int) -> Bool {
         let first = max(0, start / OwnVoice.frameSamples)

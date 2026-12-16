@@ -48,6 +48,16 @@ final class ModelStorageTests: XCTestCase {
             try write(Data(repeating: 1, count: 64), to: speakers.appendingPathComponent("\(path).mlmodelc/coremldata.bin"))
         }
         XCTAssertTrue(try XCTUnwrap(LocalTranscriber.storedModels(in: base, sizes: false).last).installed)
+
+        // A transcription downloads these two when needed; once on disk they show their size and can be deleted.
+        try write(Data(repeating: 1, count: 4096), to: base.appendingPathComponent("models/parakeet-ctc-110m-coreml/AudioEncoder.mlmodelc/weight.bin"))
+        let extras = LocalTranscriber.storedModels(in: base).dropFirst(models.count)
+        XCTAssertEqual(extras.map(\.title), ["Parakeet vocabulary check"])
+        let check = try XCTUnwrap(extras.first)
+        XCTAssertTrue(check.installed && check.existsOnDisk)
+        XCTAssertGreaterThan(check.sizeBytes, 0)
+        guard case .vocabularyCheck = check.kind else { return XCTFail("Expected the vocabulary check") }
+        XCTAssertFalse(check.kind.isUsed(by: SpeechSettings()), "A job never waits on an Options download of it")
     }
 
     func testDeleteStoredModelRemovesOnlyThatFolder() async throws {

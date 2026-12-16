@@ -478,6 +478,35 @@ final class TranscriptionPassTests: XCTestCase {
         XCTAssertEqual(TranscriptionPasses.merge([legacy, english]).map(\.lang), ["ru"])
     }
 
+    func testWhisperSeamOverlapAndHallucinationLoopCleanup() {
+        // Exact short duplicate across a chunk cut is dropped.
+        XCTAssertNil(MeetingWhisperKit.trimSeamOverlap(of: "Ready to ship.", after: "Ready to ship."))
+        // Contiguous 2-3 word stutter across a chunk cut is trimmed cleanly.
+        XCTAssertEqual(
+            MeetingWhisperKit.trimSeamOverlap(of: "ship it on Friday morning.", after: "I think we should ship it"),
+            "on Friday morning."
+        )
+        // Single-word overlap is never trimmed (too risky for normal repetition).
+        XCTAssertEqual(
+            MeetingWhisperKit.trimSeamOverlap(of: "think about the timeline.", after: "Let us think"),
+            "think about the timeline."
+        )
+
+        // Low-confidence / near-silent repetition loops are caught; confident real speech is kept.
+        XCTAssertTrue(MeetingWhisperKit.isHallucinationLoop(
+            "Thank you. Thank you. Thank you. Thank you.", noSpeechProb: 0.45, avgLogProb: -0.3
+        ))
+        XCTAssertTrue(MeetingWhisperKit.isHallucinationLoop(
+            "Okay, okay, okay, okay, okay.", noSpeechProb: 0.1, avgLogProb: -0.8
+        ))
+        XCTAssertFalse(MeetingWhisperKit.isHallucinationLoop(
+            "Thank you. Thank you. Thank you. Thank you.", noSpeechProb: 0.05, avgLogProb: -0.1
+        ))
+        XCTAssertFalse(MeetingWhisperKit.isHallucinationLoop(
+            "We should finish the release notes before Friday.", noSpeechProb: 0.5, avgLogProb: -0.9
+        ))
+    }
+
     func testRealMultilingualRecording() async throws {
         guard let path = ProcessInfo.processInfo.environment["BETTER_MEETING_TRANSCRIPTION_CHECK"] else {
             throw XCTSkip("Set BETTER_MEETING_TRANSCRIPTION_CHECK to a Ukrainian/Russian/English audio fixture")

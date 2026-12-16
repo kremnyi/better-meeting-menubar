@@ -99,7 +99,10 @@ automatic naming run on your Mac. The app does not upload meetings, transcripts,
 or calendar details. Only two things use the network:
 
 - **Model downloads.** Speech and speaker models download from Hugging Face
-  once per selected model. After that, transcription works offline.
+  once per selected model. After that, transcription works offline. Two small
+  helper models download the first time a transcription needs them: the
+  Parakeet vocabulary check, when your vocabulary has a Latin-script name, and
+  call echo cancellation, when a call played through the speakers.
 - **Updates.** The app checks GitHub for updates and downloads them from there.
 
 **Open in** gives a meeting to Claude app, Claude Code, Codex app, or Codex CLI. The app
@@ -109,7 +112,7 @@ reads your meeting folder, and the AI app sends what it reads.
 
 Models are stored in `~/Library/Application Support/BetterMeeting/models/`.
 **Options → Transcription → Models** lists each model with its size,
-and lets you download or delete it. A deleted model downloads again the next
+and lets you download or delete it. The two helper models appear there once downloaded. A deleted model downloads again the next
 time it is needed. Uninstalling the app keeps models; see [Uninstall](#uninstall).
 
 ## Record a meeting

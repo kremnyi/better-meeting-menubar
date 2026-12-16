@@ -39,7 +39,7 @@ final class RepositoryRulesTests: XCTestCase {
             "UpdateOptionsView.swift": ["https://"],
             "LocalTranscriber.swift": [
                 "WhisperKit.download(", "AsrModels.download(", "AsrModels.downloadAndLoad(", "PyannoteConfig(",
-                "ModelHub.loadModels(", "CtcModels.downloadAndLoad(",
+                "ModelHub.loadModels(",
             ],
         ]
         var found: [String] = []

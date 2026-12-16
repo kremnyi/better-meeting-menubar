@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Combine
+import os
 import WhisperKit
 
 struct ProcessingRun {
@@ -252,6 +253,27 @@ final class ProcessingQueue: ObservableObject {
             }
 
             try await waitForModel(run.settings)
+            // Overlap SpeakerKit diarization with Parakeet when both models are already cached on disk
+            // and no speaker cache exists yet: total memory stays ~600 MB and wall-clock time drops up to ~2x.
+            let speakerProgress = OSAllocatedUnfairLock<Double?>(initialState: nil)
+            let canOverlapSpeakers = run.settings.speakerLabels == true
+                && run.settings.selectedEngine == .parakeet
+                && (audioReady != nil || !SpeakerLabels.hasValidCache(for: audioURL))
+                && model.transcriber.canOverlapSpeakerDetection(for: run.settings.selectedParakeetModel)
+            let prefetchedSpeakers: Task<[SpeakerLabels.Turn], Error>? = canOverlapSpeakers ? Task { [transcriber = model.transcriber] in
+                try await transcriber.detectSpeakers(audio: meetingAudio) { [weak self] fraction in
+                    guard let fraction = fraction.unitClamped else { return }
+                    speakerProgress.withLock { $0 = fraction }
+                    Task { @MainActor [weak self] in
+                        guard let self, self.phase == .labelingSpeakers, !self.cancelling else { return }
+                        self.setFraction(fraction)
+                        let statusText = "Identifying speakers on this Mac…"
+                        if self.statusText != statusText { self.statusText = statusText }
+                    }
+                }
+            } : nil
+            defer { prefetchedSpeakers?.cancel() }
+
             var segments = try await model.transcriber.transcribe(
                 audioURL: audioURL, audio: meetingAudio,
                 languages: run.languages, hints: run.hints, settings: run.settings, audioReady: audioReady
@@ -267,7 +289,10 @@ final class ProcessingQueue: ObservableObject {
                     audioURL: audioURL, segments: segments, enabled: run.settings.speakerLabels == true,
                     audioReady: audioReady
                 ) {
-                    self.setPhase(.labelingSpeakers)
+                    self.setPhase(.labelingSpeakers, fraction: speakerProgress.withLock { $0 })
+                    if let prefetchedSpeakers {
+                        return try await prefetchedSpeakers.cancellableValue()
+                    }
                     return try await self.model.transcriber.detectSpeakers(audio: meetingAudio) { [weak self] fraction in
                         Task { @MainActor [weak self] in
                             guard let self, self.phase == .labelingSpeakers,

@@ -19,6 +19,17 @@ enum SpeakerLabels {
         let turns: [Turn]
     }
 
+    private static let cacheBackend = "SpeakerKit-1.1.0-pyannote-defaults"
+
+    static func hasValidCache(for audioURL: URL) -> Bool {
+        guard let stamp = try? AudioStamp(of: audioURL) else { return false }
+        let cacheURL = audioURL.deletingLastPathComponent().appendingPathComponent("speaker_turns.json")
+        guard let data = try? Data(contentsOf: cacheURL),
+              let cache = try? JSONDecoder().decode(Cache.self, from: data) else { return false }
+        return cache.backend == cacheBackend && cache.audioSize == stamp.size
+            && cache.audioModified == stamp.modified && cache.turns.allSatisfy(\.isValid)
+    }
+
     static func run(
         audioURL: URL, segments: [TranscriptSegment], enabled: Bool,
         audioReady: (@Sendable () async throws -> Void)? = nil,
@@ -26,7 +37,7 @@ enum SpeakerLabels {
     ) async throws -> [TranscriptSegment] {
         try Task.checkCancellation()
         guard enabled, !segments.isEmpty else { return segments }
-        let backend = "SpeakerKit-1.1.0-pyannote-defaults"
+        let backend = cacheBackend
         // A pending export has no cache yet; its turns are keyed on the m4a once it is written.
         let stamp = try audioReady == nil ? AudioStamp(of: audioURL) : nil
         let cacheURL = audioURL.deletingLastPathComponent().appendingPathComponent("speaker_turns.json")

@@ -26,14 +26,23 @@ final class MeetingWhisperKit: WhisperKit {
                     guard line.end > line.start,
                           speech.hasSpeech(from: offset + Int(line.start * rate),
                                            to: offset + Int(line.end * rate)) else { return nil }
-                    // A seek can land inside the preceding word. Discard only
-                    // a short, contiguous suffix, never a repeated whole word.
-                    if let previous, line.seek > previous.seek, abs(line.start - previous.end) < 0.02,
-                       line.end - line.start < 0.5 {
-                        let words = CallTranscript.words(line.text)
-                        if words.count == 1, let tail = words.first, tail.count >= 3,
-                           let word = CallTranscript.words(previous.text).last,
-                           word.count > tail.count, word.hasSuffix(tail) { return nil }
+                    if Self.isHallucinationLoop(line.text, noSpeechProb: line.noSpeechProb, avgLogProb: line.avgLogprob) {
+                        return nil
+                    }
+                    // A seek can land inside the preceding word or repeat a short phrase across a chunk cut.
+                    if let previous, line.seek > previous.seek {
+                        if abs(line.start - previous.end) < 0.02, line.end - line.start < 0.5 {
+                            let words = CallTranscript.words(line.text)
+                            if words.count == 1, let tail = words.first, tail.count >= 3,
+                               let word = CallTranscript.words(previous.text).last,
+                               word.count > tail.count, word.hasSuffix(tail) { return nil }
+                        }
+                        if abs(line.start - previous.end) < 0.25 {
+                            guard let cleaned = Self.trimSeamOverlap(of: line.text, after: previous.text) else {
+                                return nil
+                            }
+                            line.text = cleaned
+                        }
                     }
                     previous = line
                     return line
@@ -82,6 +91,49 @@ final class MeetingWhisperKit: WhisperKit {
             trim(try result.get(), offset: chunk.seekOffsetIndex, count: chunk.audioSamples.count)
         }
         return chunker.updateSeekOffsetsForResults(chunkedResults: results, audioChunks: chunks)
+    }
+
+    /// Remove a short contiguous stutter repeated across a Whisper chunk cut (2-4 words or exact duplicate).
+    /// Returns `nil` when the entire line duplicates the preceding segment.
+    static func trimSeamOverlap(of text: String, after previousText: String) -> String? {
+        let current = CallTranscript.words(text)
+        let prev = CallTranscript.words(previousText)
+        guard !current.isEmpty, !prev.isEmpty else { return text }
+        if current == prev, current.count <= 6 { return nil }
+        let maxOverlap = min(4, prev.count, current.count - 1)
+        guard maxOverlap >= 2 else { return text }
+        for overlap in stride(from: maxOverlap, through: 2, by: -1) {
+            if prev.suffix(overlap).elementsEqual(current.prefix(overlap)) {
+                let tokens = text.split { !$0.isLetter && !$0.isNumber }
+                guard tokens.count == current.count, overlap < tokens.count else { return text }
+                let trimmed = String(text[tokens[overlap].startIndex...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+        }
+        return text
+    }
+
+    /// Detect degenerate Whisper repetition loops (e.g. "Thank you. Thank you. Thank you. Thank you.")
+    /// on low-confidence or near-silent audio that are too short to trip zlib's compression ratio.
+    static func isHallucinationLoop(_ text: String, noSpeechProb: Float, avgLogProb: Float) -> Bool {
+        guard noSpeechProb > 0.35 || avgLogProb < -0.6 else { return false }
+        let words = CallTranscript.words(text)
+        guard words.count >= 4 else { return false }
+        for ngram in 1...3 {
+            guard words.count >= ngram * 4 else { continue }
+            var start = 0
+            while start + ngram * 4 <= words.count {
+                let unit = words[start..<(start + ngram)]
+                var repeats = 1
+                while start + (repeats + 1) * ngram <= words.count,
+                      words[(start + repeats * ngram)..<(start + (repeats + 1) * ngram)].elementsEqual(unit) {
+                    repeats += 1
+                }
+                if repeats >= 4, repeats * ngram * 4 >= words.count * 3 { return true }
+                start += 1
+            }
+        }
+        return false
     }
 
     override func setupTranscribeTask(
@@ -145,6 +197,7 @@ private final class MeetingTranscribeTask: TranscribeTask {
                 segmentLanguageProbs[segment.id] = probability
             }
         }
+        speechDecoder.clearWindowCache()
         return originalSegments
     }
 
@@ -170,56 +223,108 @@ extension WhisperKit {
     }
 
     /// Whisper names a language even for silence, so mostly silent windows are skipped unless all are.
-    func languageProbabilities(in samples: [Float], candidates: [String], limit: Int = 12) async throws -> [[String: Float]] {
+    /// Probes run in parallel across up to 4 workers and stop as soon as every candidate language qualifies.
+    func languageProbabilities(in speech: SpeechWindows, candidates: [String], limit: Int = 12) async throws -> [[String: Float]] {
+        let samples = speech.samples
+        guard !samples.isEmpty else { return [] }
         // Keep the full-window vote for continuous speech. Shorter probes also give
         // brief language changes a chance to qualify, even on a sub-30-second clip.
         let count = Self.languageWindowCount(samples: samples.count, limit: limit)
-        var windows: [Range<Int>] = []
+        let fullLength = Constants.defaultWindowSamples
+        let shortLength = 8 * WhisperKit.sampleRate
+        var phase1: [Range<Int>] = []
+        var phase2: [Range<Int>] = []
         var seenRanges = Set<Range<Int>>()
-        func appendWindow(_ range: Range<Int>) {
+        var fullStarts = Set<Int>()
+        func append(_ range: Range<Int>, to list: inout [Range<Int>]) {
             guard !range.isEmpty, seenRanges.insert(range).inserted else { return }
-            windows.append(range)
+            list.append(range)
         }
-        for length in [Constants.defaultWindowSamples, 8 * WhisperKit.sampleRate] {
-            let n = max(count, min(limit, (samples.count + length - 1) / length))
-            for index in 0..<n {
-                let start = n > 1 ? index * (samples.count - length) / (n - 1) : 0
-                appendWindow(start..<min(start + length, samples.count))
-            }
+        let fullCount = max(count, min(limit, (samples.count + fullLength - 1) / fullLength))
+        for index in 0..<fullCount {
+            let start = fullCount > 1 ? index * max(0, samples.count - fullLength) / (fullCount - 1) : 0
+            fullStarts.insert(start)
+            append(start..<min(start + fullLength, samples.count), to: &phase1)
         }
-        // Also probe pause-delimited turns so brief switches between fixed stride points qualify.
-        let probeLength = 8 * WhisperKit.sampleRate
-        let turns = SpeechWindows(samples).ranges(minimumSeconds: 2, pauseFrames: 20)
+        // Pause-delimited turn probes catch brief switches between fixed 30 s stride points without
+        // re-encoding the same seconds 15+ times on a single-language recording.
+        let minGapSamples = 3 * WhisperKit.sampleRate
+        func nearFullStart(_ start: Int) -> Bool {
+            fullStarts.contains { abs($0 - start) < minGapSamples }
+        }
+        let turns = speech.ranges(minimumSeconds: 2, pauseFrames: 20)
         if turns.count > 1 {
-            let maxTurnProbes = min(turns.count, 8)
+            let distinct = turns.filter { !nearFullStart($0.lowerBound) }
+            let maxTurnProbes = min(distinct.count, 6)
             for index in 0..<maxTurnProbes {
-                let turn = turns[index * turns.count / maxTurnProbes]
-                let end = min(turn.upperBound, turn.lowerBound + probeLength)
-                appendWindow(turn.lowerBound..<end)
+                let turn = distinct[index * distinct.count / maxTurnProbes]
+                let end = min(turn.upperBound, turn.lowerBound + shortLength)
+                append(turn.lowerBound..<end, to: &phase2)
+            }
+        } else if samples.count > shortLength {
+            let shortCount = min(3, (samples.count + shortLength - 1) / shortLength)
+            for index in 0..<shortCount {
+                let start = shortCount > 1 ? index * max(0, samples.count - shortLength) / (shortCount - 1) : 0
+                guard !nearFullStart(start) else { continue }
+                append(start..<min(start + shortLength, samples.count), to: &phase2)
             }
         }
-        // Detection must include quieter voices than the normal chunker's pause threshold.
-        let detector = voiceActivityDetector ?? EnergyVAD(energyThreshold: 0.004)
+
+        // Reuse SpeechWindows's precomputed 20 ms frame energies (0.004^2 = 1.6e-5 matches EnergyVAD(0.004)).
+        func hasVoice(_ range: Range<Int>) -> Bool {
+            let first = max(0, range.lowerBound / OwnVoice.frameSamples)
+            let last = min(speech.energy.count, (range.upperBound + OwnVoice.frameSamples - 1) / OwnVoice.frameSamples)
+            guard first < last else { return false }
+            let frames = speech.energy[first..<last]
+            return frames.count(where: { $0 >= 0.000016 }) * 10 >= frames.count
+        }
+
         var remaining = Set(candidates)
         var probabilities: [[String: Float]] = []
-        // Keep only one window in memory. Use every window if none contains at least 10% speech.
-        for includeSilence in [false, true] {
-            for range in windows {
-                try Task.checkCancellation()
-                let window = Array(samples[range])
-                if !includeSilence {
-                    let activity = detector.voiceActivity(in: window)
-                    guard activity.count(where: { $0 }) * 10 >= activity.count else { continue }
+        let concurrency = min(4, SpeechSettings.whisperWorkers)
+
+        func probe(_ ranges: [Range<Int>]) async throws {
+            guard !ranges.isEmpty, !remaining.isEmpty else { return }
+            let workers = min(concurrency, ranges.count)
+            try await withThrowingTaskGroup(of: [String: Float].self) { group in
+                var next = 0
+                func submit(_ range: Range<Int>) {
+                    let window = Array(samples[range])
+                    group.addTask {
+                        try Task.checkCancellation()
+                        return try await self.detectLangauge(audioArray: window).langProbs.mapValues { exp($0) }
+                    }
                 }
-                // Once every candidate has qualified, no later window can change the chosen passes.
-                let scores = try await detectLangauge(audioArray: window).langProbs.mapValues { exp($0) }
-                probabilities.append(scores)
-                for (language, score) in scores where score >= TranscriptionPasses.detectionThreshold {
-                    remaining.remove(language)
+                while next < workers {
+                    submit(ranges[next])
+                    next += 1
                 }
-                if remaining.isEmpty { return probabilities }
+                while let scores = try await group.next() {
+                    probabilities.append(scores)
+                    for (language, score) in scores where score >= TranscriptionPasses.detectionThreshold {
+                        remaining.remove(language)
+                    }
+                    if remaining.isEmpty {
+                        group.cancelAll()
+                        break
+                    }
+                    if next < ranges.count {
+                        submit(ranges[next])
+                        next += 1
+                    }
+                }
             }
-            if !probabilities.isEmpty { break }
+        }
+
+        // Use every window only if none contains at least 10% speech.
+        let voiced1 = phase1.filter(hasVoice)
+        let voiced2 = phase2.filter(hasVoice)
+        if !voiced1.isEmpty || !voiced2.isEmpty {
+            try await probe(voiced1)
+            if !remaining.isEmpty { try await probe(voiced2) }
+        } else {
+            try await probe(phase1)
+            if !remaining.isEmpty { try await probe(phase2) }
         }
         return probabilities
     }
@@ -230,7 +335,12 @@ final class SpeechProbabilityDecoder: TextDecoding {
     private var base: any TextDecoding
     /// Softmax probability of `options.language` over all language tokens from the last SOT pass.
     private(set) var lastLanguageProb: Float?
+    /// Cache deterministic SOT probabilities for the current window's encoder output so temperature
+    /// fallback retries don't repeat identical Core ML decoder predictions.
+    private var cachedSOT: (encoder: MLMultiArray, language: String?, noSpeech: Float, langProb: Float?)?
     init(base: any TextDecoding) { self.base = base }
+
+    func clearWindowCache() { cachedSOT = nil }
 
     var tokenizer: (any WhisperTokenizer)? {
         get { base.tokenizer }
@@ -274,24 +384,32 @@ final class SpeechProbabilityDecoder: TextDecoding {
               let audio = encoderOutput as? MLMultiArray else {
             throw WhisperError.prepareDecoderInputsFailed("Missing inputs for speech detection")
         }
-        inputs.inputIds[0] = NSNumber(value: tokenizer.specialTokens.startOfTranscriptToken)
-        inputs.cacheLength[0] = 0
-        let prediction = try await base.predictLogits(TextDecoderMLMultiArrayInputType(
-            inputIds: inputs.inputIds, cacheLength: inputs.cacheLength,
-            keyCache: inputs.keyCache, valueCache: inputs.valueCache,
-            kvCacheUpdateMask: inputs.kvCacheUpdateMask, encoderOutputEmbeds: audio,
-            decoderKeyPaddingMask: inputs.decoderKeyPaddingMask
-        )) as? TextDecoderMLMultiArrayOutputType
-        guard let logits = prediction?.logits else {
-            throw WhisperError.decodingLogitsFailed("Missing logits for speech detection")
+        let noSpeech: Float
+        if let cached = cachedSOT, cached.encoder === audio, cached.language == options.language {
+            noSpeech = cached.noSpeech
+            lastLanguageProb = cached.langProb
+        } else {
+            inputs.inputIds[0] = NSNumber(value: tokenizer.specialTokens.startOfTranscriptToken)
+            inputs.cacheLength[0] = 0
+            let prediction = try await base.predictLogits(TextDecoderMLMultiArrayInputType(
+                inputIds: inputs.inputIds, cacheLength: inputs.cacheLength,
+                keyCache: inputs.keyCache, valueCache: inputs.valueCache,
+                kvCacheUpdateMask: inputs.kvCacheUpdateMask, encoderOutputEmbeds: audio,
+                decoderKeyPaddingMask: inputs.decoderKeyPaddingMask
+            )) as? TextDecoderMLMultiArrayOutputType
+            guard let logits = prediction?.logits else {
+                throw WhisperError.decodingLogitsFailed("Missing logits for speech detection")
+            }
+            // HF tokenizers use either spelling; unknown tokens may resolve to end-of-text.
+            guard let noSpeechToken = ["<|nospeech|>", "<|nocaptions|>"].compactMap({ name -> Int? in
+                guard let id = tokenizer.convertTokenToId(name), tokenizer.convertIdToToken(id) == name else { return nil }
+                return id
+            }).first else { throw WhisperError.tokenizerUnavailable("Missing no-speech token") }
+            noSpeech = try Self.probability(of: noSpeechToken, in: logits)
+            let langProb = options.language.flatMap { Self.languageProbability(of: $0, in: logits, tokenizer: tokenizer) }
+            lastLanguageProb = langProb
+            cachedSOT = (audio, options.language, noSpeech, langProb)
         }
-        // HF tokenizers use either spelling; unknown tokens may resolve to end-of-text.
-        guard let noSpeechToken = ["<|nospeech|>", "<|nocaptions|>"].compactMap({ name -> Int? in
-            guard let id = tokenizer.convertTokenToId(name), tokenizer.convertIdToToken(id) == name else { return nil }
-            return id
-        }).first else { throw WhisperError.tokenizerUnavailable("Missing no-speech token") }
-        let noSpeech = try Self.probability(of: noSpeechToken, in: logits)
-        lastLanguageProb = options.language.flatMap { Self.languageProbability(of: $0, in: logits, tokenizer: tokenizer) }
         var result = try await base.decodeText(
             from: encoderOutput, using: decoderInputs, sampler: tokenSampler,
             options: options, callback: callback
@@ -344,19 +462,29 @@ final class SpeechProbabilityDecoder: TextDecoding {
         guard (0..<count).contains(target), subset.contains(target) else { return nil }
         let tokens = subset.filter { (0..<count).contains($0) }
         guard !tokens.isEmpty else { return nil }
-        var targetValue = 0.0
-        var maximum = -Double.infinity
-        var values: [Double] = []
-        values.reserveCapacity(tokens.count)
-        for id in tokens {
-            let value = logits[id].doubleValue
-            if id == target { targetValue = value }
-            if value > maximum { maximum = value }
-            values.append(value)
+        func compute(_ read: (Int) -> Double) -> Float? {
+            var targetValue = 0.0
+            var maximum = -Double.infinity
+            var values: [Double] = []
+            values.reserveCapacity(tokens.count)
+            for id in tokens {
+                let value = read(id)
+                if id == target { targetValue = value }
+                if value > maximum { maximum = value }
+                values.append(value)
+            }
+            let denominator = values.reduce(0.0) { $0 + exp($1 - maximum) }
+            guard denominator > 0, denominator.isFinite else { return nil }
+            let prob = Float(exp(targetValue - maximum) / denominator)
+            return prob.isFinite ? prob : nil
         }
-        let denominator = values.reduce(0.0) { $0 + exp($1 - maximum) }
-        guard denominator > 0, denominator.isFinite else { return nil }
-        let prob = Float(exp(targetValue - maximum) / denominator)
-        return prob.isFinite ? prob : nil
+        if logits.shape.last?.intValue == count, logits.strides.last?.intValue == 1 {
+            switch logits.dataType {
+            case .float16: return logits.withUnsafeBufferPointer(ofType: Float16.self) { buf in compute { Double(buf[$0]) } }
+            case .float32: return logits.withUnsafeBufferPointer(ofType: Float.self) { buf in compute { Double(buf[$0]) } }
+            default: break
+            }
+        }
+        return compute { logits[$0].doubleValue }
     }
 }

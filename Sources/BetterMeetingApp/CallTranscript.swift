@@ -66,27 +66,26 @@ enum CallTranscript {
             }
             return nil
         }
-
-        func hasPlaybackEcho(of system: Signal) -> Bool {
-            playbackEchoDelayFrames(of: system) != nil
-        }
     }
 
-    /// Build a sample-aligned far-end reference matching the microphone buffer's timeline and length.
+    /// Turn the system track into a far-end reference on the microphone's timeline and length, in
+    /// place: a copy would hold one more full track of a long call in memory.
     /// A positive `delaySeconds` shifts the reference later so high-latency playback stays inside causal AEC windows.
-    static func alignedReference(
-        system: [Float], systemStart: Double, toMicrophoneCount count: Int, microphoneStart: Double,
+    static func alignReference(
+        _ samples: inout [Float], systemStart: Double, toMicrophoneCount count: Int, microphoneStart: Double,
         delaySeconds: Double = 0, sampleRate: Double = 16_000
-    ) -> [Float] {
-        var reference = [Float](repeating: 0, count: count)
-        guard !system.isEmpty, count > 0 else { return reference }
+    ) {
         let delta = Int(((microphoneStart - systemStart - delaySeconds) * sampleRate).rounded())
-        let micStart = max(0, -delta)
-        let sysStart = max(0, delta)
-        let copyCount = min(count - micStart, system.count - sysStart)
-        guard copyCount > 0 else { return reference }
-        reference.replaceSubrange(micStart..<(micStart + copyCount), with: system[sysStart..<(sysStart + copyCount)])
-        return reference
+        if delta > 0 { samples.removeFirst(min(delta, samples.count)) }
+        if samples.count < count { samples.append(contentsOf: repeatElement(0, count: count - samples.count)) }
+        samples.removeLast(samples.count - count)
+        guard delta < 0 else { return }
+        let shift = min(-delta, count)
+        samples.withUnsafeMutableBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            (base + shift).update(from: base, count: count - shift)
+            base.update(repeating: 0, count: shift)
+        }
     }
 
     /// Require both an aligned microphone and evidence of another source in the mix.
@@ -128,6 +127,13 @@ enum CallTranscript {
             while first < system.count, system[first].end <= line.start { first += 1 }
             var last = first
             while last < system.count, system[last].start < line.end { last += 1 }
+            if alreadyMixed, heard.count < 3 {
+                // Both decodes often catch the same short reply with slightly different times.
+                var near = first
+                while near > 0, system[near - 1].start > line.start - 5 { near -= 1 }
+                let nearby = system[near...].prefix { $0.start < line.end + 1 }
+                if nearby.contains(where: { $0.end > line.start - 1 && words($0.text) == heard }) { continue }
+            }
             if first < last {
                 let simultaneous = system[first..<last]
                 if alreadyMixed {

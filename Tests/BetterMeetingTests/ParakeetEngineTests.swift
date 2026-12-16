@@ -300,4 +300,80 @@ final class ParakeetEngineTests: XCTestCase {
         XCTAssertNil(applied[0].words)
         XCTAssertEqual(applied[1].words, untouched)
     }
+
+    func testActiveSpansSkipsDeadSilenceWhileKeepingContinuousAndQuietSpeech() {
+        let rate = 16_000
+        // All-silence yields no active spans (Parakeet skips decoding completely).
+        XCTAssertTrue(SpeechWindows([Float](repeating: 0, count: rate * 10)).activeSpans().isEmpty)
+
+        // Normal speech with a 1.5 s pause stays one continuous span to preserve rolling context.
+        var continuous = [Float](repeating: 0, count: rate * 8)
+        for i in 0..<(rate * 3) { continuous[i] = 0.08 * sin(2 * .pi * 220 * Float(i) / Float(rate)) }
+        for i in (rate * 4 + rate / 2)..<(rate * 8) { continuous[i] = 0.08 * sin(2 * .pi * 220 * Float(i) / Float(rate)) }
+        let single = SpeechWindows(continuous).activeSpans()
+        XCTAssertEqual(single, [0..<continuous.count])
+
+        // 2 s speech + 10 s dead silence + 2 s speech skips the silent middle while keeping 0.5 s padding.
+        var sparse = [Float](repeating: 0, count: rate * 14)
+        for i in 0..<(rate * 2) { sparse[i] = 0.08 * sin(2 * .pi * 220 * Float(i) / Float(rate)) }
+        for i in (rate * 12)..<(rate * 14) { sparse[i] = 0.08 * sin(2 * .pi * 220 * Float(i) / Float(rate)) }
+        let spans = SpeechWindows(sparse).activeSpans()
+        XCTAssertEqual(spans.count, 2)
+        XCTAssertLessThan(spans[0].upperBound, rate * 3)
+        XCTAssertGreaterThan(spans[1].lowerBound, rate * 11)
+
+        // Quiet -35 dBFS speech lifted by leveled() is preserved inside activeSpans(raw:).
+        var quiet = [Float](repeating: 0, count: rate * 10)
+        for i in (rate * 3)..<(rate * 7) { quiet[i] = 0.002 * sin(2 * .pi * 300 * Float(i) / Float(rate)) }
+        let rawQuiet = SpeechWindows(quiet)
+        let (leveled, _) = rawQuiet.leveled(window: 3 * rate)
+        let quietSpans = leveled.activeSpans(raw: rawQuiet)
+        XCTAssertEqual(quietSpans.count, 1)
+        XCTAssertLessThanOrEqual(quietSpans[0].lowerBound, rate * 3)
+        XCTAssertGreaterThanOrEqual(quietSpans[0].upperBound, rate * 7)
+    }
+
+    func testAcousticCandidateWindowsPrefiltersAndMapsTokens() {
+        let vocab = TranscriptVocabulary("Supabase, RevenueCat, ClickHouse")
+        // Unrelated transcript -> 0 candidate windows (never loads or runs CTC).
+        let ordinary: [ParakeetWordTiming] = [
+            .init(word: "We", startTime: 0, endTime: 0.3),
+            .init(word: "reviewed", startTime: 0.3, endTime: 0.8),
+            .init(word: "the", startTime: 0.8, endTime: 1.0),
+            .init(word: "schedule", startTime: 1.0, endTime: 1.5),
+            .init(word: "for", startTime: 1.5, endTime: 1.7),
+            .init(word: "Clickhouse.", startTime: 1.7, endTime: 2.3), // Exact case-insensitive match handled literally.
+        ]
+        XCTAssertTrue(vocab.acousticCandidateWindows(in: ordinary, duration: 10).isEmpty,
+                      "Exact canonical matches and unrelated words must skip CTC completely")
+
+        // Distant phonetic mishearings in a 10-minute meeting -> only 2 tiny disjoint windows.
+        let longMeeting: [ParakeetWordTiming] = [
+            .init(word: "Opening", startTime: 1.0, endTime: 1.5),
+            .init(word: "Superbase,", startTime: 10.0, endTime: 10.6),
+            .init(word: "later", startTime: 200.0, endTime: 200.5),
+            .init(word: "Revenue", startTime: 500.0, endTime: 500.4),
+            .init(word: "Cat,", startTime: 500.4, endTime: 500.8),
+            .init(word: "done.", startTime: 590.0, endTime: 590.5),
+        ]
+        let windows = vocab.acousticCandidateWindows(in: longMeeting, duration: 600)
+        XCTAssertEqual(windows.count, 2)
+        XCTAssertEqual(windows[0].wordRange, 1..<2)
+        XCTAssertEqual(windows[1].wordRange, 3..<5)
+        XCTAssertLessThan(windows[0].endTime - windows[0].startTime, 3.0)
+        XCTAssertLessThan(windows[1].endTime - windows[1].startTime, 3.0)
+
+        // Token-to-word grouping matches FluidAudio's buildWordTimings 1-to-1.
+        let timings = [
+            TokenTiming(token: "▁Super", tokenId: 1, startTime: 10.0, endTime: 10.3, confidence: 1),
+            TokenTiming(token: "base,", tokenId: 2, startTime: 10.3, endTime: 10.6, confidence: 1),
+            TokenTiming(token: "<blank>", tokenId: 0, startTime: 10.6, endTime: 10.7, confidence: 1),
+            TokenTiming(token: " Revenue", tokenId: 3, startTime: 10.7, endTime: 11.0, confidence: 1),
+            TokenTiming(token: " Cat,", tokenId: 4, startTime: 11.0, endTime: 11.3, confidence: 1),
+        ]
+        let builtWords = buildWordTimings(from: timings)
+        let tokenRanges = TranscriptVocabulary.wordTokenRanges(from: timings)
+        XCTAssertEqual(tokenRanges.count, builtWords.count)
+        XCTAssertEqual(tokenRanges, [0..<2, 3..<4, 4..<5])
+    }
 }
