@@ -10,6 +10,8 @@ struct ScoredSegment: Codable, Equatable, Sendable {
     let nospeech: Float
     // Older passes only contain the window score, which still controls the silence filter.
     var lineScore: Float? = nil
+    /// Acoustic SOT probability for `lang` over Whisper's language tokens on this window.
+    var langProb: Float? = nil
 
     var transcript: TranscriptSegment {
         TranscriptSegment(start: start, end: end, text: text, language: lang)
@@ -40,7 +42,7 @@ struct TranscriptionLanguage: RawRepresentable, Hashable {
 }
 
 enum TranscriptionPasses {
-    private static let backend = "WhisperKit-1.1.1-speech-windows-6"
+    private static let backend = "WhisperKit-1.1.1-speech-windows-7"
 
     private struct Cache: Codable {
         let model: String
@@ -171,10 +173,17 @@ enum TranscriptionPasses {
         guard !singlePass, var cursor = segments.first?.start else { return segments }
         // A resumed job can mix old and new passes. Compare every candidate on the same scale.
         let useLines = segments.allSatisfy { $0.lineScore != nil }
+        let useLangProb = useLines && segments.allSatisfy { $0.langProb != nil }
+        func rank(_ segment: ScoredSegment) -> Float {
+            guard useLines, let line = segment.lineScore else { return segment.score }
+            guard useLangProb, let prob = segment.langProb else { return line }
+            // Gentle acoustic language prior: decisively penalizes absent languages (P < 0.01 -> ~-0.7)
+            // while letting a real code-switch inside a shared window (P ~ 0.15) win on decoder confidence.
+            return line + 0.15 * log(max(prob, 1e-4))
+        }
         func preferred(_ first: ScoredSegment?, _ second: ScoredSegment?) -> ScoredSegment? {
             guard let first, let second else { return first ?? second }
-            if useLines, let a = first.lineScore, let b = second.lineScore { return b > a ? second : first }
-            return second.score > first.score ? second : first
+            return rank(second) > rank(first) ? second : first
         }
         var merged: [ScoredSegment] = []
         // The cursor only moves forward, so the reachable segments form a growing prefix.

@@ -421,6 +421,7 @@ final class TranscriptionPassTests: XCTestCase {
         let whisperOptions = SpeechSettings(engine: .whisper).decodingOptions(language: "en")
         XCTAssertLessThanOrEqual(whisperOptions.windowClipTime, 0.25, "Whisper must not drop the last second of a chunk")
         XCTAssertFalse(whisperOptions.suppressBlank, "Allow EOT on silent trailing windows to avoid hallucinations")
+        XCTAssertNil(whisperOptions.firstTokenLogProbThreshold, "Match OpenAI Whisper deterministic greedy decoding")
         let names = TranscriptSegment(start: 0, end: 2, text: "Jon and Jonathan", language: "en")
         for hints in ["Jon -> John, Jonathan -> Jon", "Jonathan -> Jon, Jon -> John"] {
             XCTAssertEqual(TranscriptVocabulary(hints).apply(to: [names]).first?.text, "John and Jon",
@@ -437,6 +438,44 @@ final class TranscriptionPassTests: XCTestCase {
             }
             XCTAssertEqual(ran, shouldRun)
         }
+    }
+
+    func testAcousticLanguageProbabilityScoringAndMerge() throws {
+        // Verify subset softmax probability over both float32 and float16 MLMultiArrays.
+        for dataType in [MLMultiArrayDataType.float32, .float16] {
+            let logits = try MLMultiArray(shape: [1, 1, 6], dataType: dataType)
+            let raw: [Float] = [-2.0, 0.5, 4.0, 1.0, -1.0, 2.0]
+            for (i, value) in raw.enumerated() { logits[i] = NSNumber(value: value) }
+            let subset: Set<Int> = [2, 3, 5]
+            let prob2 = try XCTUnwrap(SpeechProbabilityDecoder.subsetProbability(of: 2, among: subset, in: logits))
+            let expected = Float(exp(4.0) / (exp(4.0) + exp(1.0) + exp(2.0)))
+            XCTAssertEqual(prob2, expected, accuracy: 0.005)
+            XCTAssertNil(SpeechProbabilityDecoder.subsetProbability(of: 1, among: subset, in: logits))
+            XCTAssertNil(SpeechProbabilityDecoder.subsetProbability(of: 9, among: [9], in: logits))
+        }
+
+        // Wrong-language pass with slightly higher lineScore loses when SOT acoustic langProb strongly disagrees.
+        var english = segment(0, 3, "en", -0.30)
+        english.lineScore = -0.30
+        english.langProb = 0.96
+        var russianHallucination = segment(0, 3, "ru", -0.25)
+        russianHallucination.lineScore = -0.25
+        russianHallucination.langProb = 0.005
+        XCTAssertEqual(TranscriptionPasses.merge([russianHallucination, english]).map(\.lang), ["en"])
+
+        // Genuine mid-window code-switch still survives when its lineScore clearly beats the dominant language.
+        var codeSwitch = segment(3, 6, "en", -0.10)
+        codeSwitch.lineScore = -0.10
+        codeSwitch.langProb = 0.15
+        var dominantWrong = segment(3, 6, "uk", -0.95)
+        dominantWrong.lineScore = -0.95
+        dominantWrong.langProb = 0.80
+        XCTAssertEqual(TranscriptionPasses.merge([dominantWrong, codeSwitch]).map(\.lang), ["en"])
+
+        // Mixed legacy cached pass (langProb == nil) falls back cleanly to lineScore without bias.
+        var legacy = segment(0, 3, "ru", -0.25)
+        legacy.lineScore = -0.25
+        XCTAssertEqual(TranscriptionPasses.merge([legacy, english]).map(\.lang), ["ru"])
     }
 
     func testRealMultilingualRecording() async throws {

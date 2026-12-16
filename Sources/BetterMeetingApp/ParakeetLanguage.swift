@@ -66,7 +66,9 @@ enum ParakeetLanguage {
         let recognizer = NLLanguageRecognizer()
         return segments.map { segment in
             TranscriptSegment(start: segment.start, end: segment.end, text: segment.text,
-                              language: tag(segment.text, recognizer: recognizer))
+                              language: tag(segment.text, recognizer: recognizer),
+                              speaker: segment.speaker, you: segment.you, source: segment.source,
+                              words: segment.words)
         }
     }
 

@@ -152,6 +152,110 @@ final class SpeakerLabelsTests: XCTestCase {
                                              signals: (playback, isolatedMic)), [line, reply])
     }
 
+    func testPlaybackEchoDetectionAndReferenceAlignment() {
+        let rate = 16_000
+        let durationSeconds = 8
+        // Speech-like bursty envelope so correlation discriminates real echo from unrelated voices.
+        func speechLike(offsetSeconds: Double, freq: Float, modulation: Float) -> [Float] {
+            (0..<(rate * durationSeconds)).map { i in
+                let t = Double(i) / Double(rate) - offsetSeconds
+                guard t >= 0 else { return 0 }
+                let envelope = Float(0.5 + 0.5 * sin(2 * .pi * Double(modulation) * t)) * (sin(2 * .pi * 0.7 * t) > -0.2 ? 1 : 0.05)
+                return 0.12 * envelope * sin(2 * .pi * freq * Float(t))
+            }
+        }
+        let systemSamples = speechLike(offsetSeconds: 0, freq: 240, modulation: 2.3)
+        let systemSignal = CallTranscript.Signal(SpeechWindows(systemSamples), start: 0)
+        // 160 ms (8 frames) speakerphone echo -> detected with accurate delay.
+        let delayedEchoSamples = speechLike(offsetSeconds: 0.16, freq: 240, modulation: 2.3).map { $0 * 0.5 }
+        let delayedEchoSignal = CallTranscript.Signal(SpeechWindows(delayedEchoSamples), start: 0)
+        XCTAssertTrue(delayedEchoSignal.hasPlaybackEcho(of: systemSignal))
+        let detectedFrames = delayedEchoSignal.playbackEchoDelayFrames(of: systemSignal)
+        XCTAssertNotNil(detectedFrames)
+        XCTAssertTrue((7...9).contains(detectedFrames ?? -1), "Expected ~8 frames for 160 ms delay, got \(String(describing: detectedFrames))")
+        // Uncorrelated headphone voice -> skips AEC.
+        let headphoneSamples = (0..<(rate * durationSeconds)).map { i -> Float in
+            let t = Double(i) / Double(rate)
+            let gate: Float = (Int(t * 2) % 3 == 1) ? 0.15 : 0.0
+            return gate * sin(2 * .pi * 380 * Float(t))
+        }
+        XCTAssertFalse(CallTranscript.Signal(SpeechWindows(headphoneSamples), start: 0).hasPlaybackEcho(of: systemSignal),
+                       "Uncorrelated headphone microphone must skip AEC")
+        // Muted microphone -> skips AEC.
+        let muted = [Float](repeating: 0, count: rate * durationSeconds)
+        XCTAssertFalse(CallTranscript.Signal(SpeechWindows(muted), start: 0).hasPlaybackEcho(of: systemSignal))
+
+        // Reference alignment with positive/negative track starts and extra causal delay.
+        let refSource: [Float] = [1, 2, 3, 4, 5, 6]
+        XCTAssertEqual(CallTranscript.alignedReference(system: refSource, systemStart: 0, toMicrophoneCount: 4, microphoneStart: 0, sampleRate: 1),
+                       [1, 2, 3, 4])
+        XCTAssertEqual(CallTranscript.alignedReference(system: refSource, systemStart: 0, toMicrophoneCount: 4, microphoneStart: 2, sampleRate: 1),
+                       [3, 4, 5, 6])
+        XCTAssertEqual(CallTranscript.alignedReference(system: refSource, systemStart: 2, toMicrophoneCount: 5, microphoneStart: 0, sampleRate: 1),
+                       [0, 0, 1, 2, 3])
+        XCTAssertEqual(CallTranscript.alignedReference(system: refSource, systemStart: 0, toMicrophoneCount: 6, microphoneStart: 0, delaySeconds: 2, sampleRate: 1),
+                       [0, 0, 1, 2, 3, 4])
+    }
+
+    func testAlreadyMixedKeepsShortRepliesInSilentGapsAndSplitsWordsAcrossSpeakers() throws {
+        // Screen recordings recover 1-2 word replies from the microphone in silent mix gaps,
+        // while still ignoring 1-2 word overlaps that compete with already-transcribed mix lines.
+        let mixLine = TranscriptSegment(start: 0, end: 3, text: "Can we move the launch to Friday?", language: "en")
+        let silentReply = TranscriptSegment(start: 3.5, end: 4.1, text: "Yes.", language: "en")
+        let overlappingRepeat = TranscriptSegment(start: 2.0, end: 2.8, text: "Friday?", language: "en")
+        let merged = CallTranscript.merge(
+            system: [mixLine], microphone: [overlappingRepeat, silentReply], labelSources: false, alreadyMixed: true
+        )
+        XCTAssertEqual(merged.map(\.text), [mixLine.text, "Yes."])
+
+        // Word-level mid-segment speaker splitting breaks one long segment cleanly at the speaker change.
+        let words: [TimedWord] = [
+            .init(word: "We", start: 0.0, end: 0.3),
+            .init(word: "should", start: 0.3, end: 0.7),
+            .init(word: "ship", start: 0.7, end: 1.1),
+            .init(word: "today.", start: 1.1, end: 1.5),
+            .init(word: "I", start: 2.2, end: 2.4),
+            .init(word: "agree", start: 2.4, end: 2.8),
+            .init(word: "with", start: 2.8, end: 3.1),
+            .init(word: "that", start: 3.1, end: 3.4),
+            .init(word: "plan.", start: 3.4, end: 3.9),
+        ]
+        let combined = TranscriptSegment(
+            start: 0.0, end: 3.9, text: "We should ship today. I agree with that plan.", language: "en", words: words
+        )
+        let turns: [SpeakerLabels.Turn] = [
+            .init(start: 0.0, end: 1.7, speaker: 0),
+            .init(start: 2.0, end: 4.0, speaker: 1),
+        ]
+        let split = SpeakerLabels.assign(turns, to: [combined])
+        XCTAssertEqual(split.count, 2)
+        XCTAssertEqual(split.map(\.text), ["We should ship today.", "I agree with that plan."])
+        XCTAssertEqual(split.map(\.speaker), [0, 1])
+        XCTAssertEqual(split[0].end, 1.5, accuracy: 0.001)
+        XCTAssertEqual(split[1].start, 2.2, accuracy: 0.001)
+
+        // A 1-word diarization blip inside one speaker's turn is absorbed rather than shredding the sentence.
+        let blipTurns: [SpeakerLabels.Turn] = [
+            .init(start: 0.0, end: 1.0, speaker: 0),
+            .init(start: 1.0, end: 1.3, speaker: 1),
+            .init(start: 1.3, end: 4.0, speaker: 0),
+        ]
+        let keptWhole = SpeakerLabels.assign(blipTurns, to: [combined])
+        XCTAssertEqual(keptWhole.count, 1)
+        XCTAssertEqual(keptWhole[0].speaker, 0)
+
+        // Transient words are omitted from JSON and ignored by Equatable.
+        let encoded = try JSONEncoder().encode(split[0])
+        let json = try XCTUnwrap(String(data: encoded, encoding: .utf8))
+        XCTAssertFalse(json.contains("\"words\""), "Transient word timings must not change transcript JSON")
+        let decoded = try JSONDecoder().decode(TranscriptSegment.self, from: encoded)
+        XCTAssertEqual(decoded, split[0])
+
+        // Pre-existing speaker labels on non-split segments are still reassigned normally.
+        let preLabeled = TranscriptSegment(start: 0.0, end: 1.5, text: "Hello.", language: "en", speaker: 9)
+        XCTAssertEqual(SpeakerLabels.assign([.init(start: 0.0, end: 2.0, speaker: 0)], to: [preLabeled]).first?.speaker, 0)
+    }
+
     /// The lag search and frame energies run on every core; each must give the same bits as one thread summing in order.
     func testOwnVoiceMathMatchesTheSequentialVersion() throws {
         var state: UInt64 = 42

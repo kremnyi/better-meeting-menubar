@@ -232,4 +232,72 @@ final class ParakeetEngineTests: XCTestCase {
         XCTAssertEqual(ranges.count, 2, "Adaptive pause detection must find pauses above -50 dBFS room tone")
         noisyRoom.removeAll()
     }
+
+    func testAcousticVocabularyTermsAndReplacementGuards() {
+        let vocab = TranscriptVocabulary("Supabase, AI, Привіт, Superbase -> Supabase, ClickHouse")
+        let termsByText = Dictionary(uniqueKeysWithValues: vocab.acousticTerms.map { ($0.text, $0) })
+        XCTAssertNotNil(termsByText["Supabase"])
+        XCTAssertEqual(termsByText["Supabase"]?.aliases, ["Superbase"])
+        XCTAssertNotNil(termsByText["ClickHouse"])
+        XCTAssertNil(termsByText["AI"], "Short < 4 letter terms must not enter acoustic rescoring")
+        XCTAssertNil(termsByText["Привіт"], "Non-Latin terms must not enter English CTC rescoring")
+
+        let baseWords: [ParakeetWordTiming] = [
+            .init(word: "Migrated", startTime: 0.0, endTime: 0.5),
+            .init(word: "to", startTime: 0.5, endTime: 0.7),
+            .init(word: "Superbase,", startTime: 0.7, endTime: 1.3),
+            .init(word: "through", startTime: 1.3, endTime: 1.6),
+            .init(word: "Revenue", startTime: 1.6, endTime: 2.0),
+            .init(word: "Cat,", startTime: 2.0, endTime: 2.4),
+            .init(word: "and", startTime: 2.4, endTime: 2.6),
+            .init(word: "Clickhouse.", startTime: 2.6, endTime: 3.2),
+        ]
+        func makeCandidate(
+            id: Int, range: Range<Int>, base: String, canonical: String
+        ) -> VocabularyRescorer.CandidateEvidence {
+            VocabularyRescorer.CandidateEvidence(
+                candidateID: id,
+                origin: range.count > 1 ? .termCentricMultiWord : .termCentricSingleWord,
+                basePhrase: base, canonicalTerm: canonical,
+                matchedAlias: nil, similarity: 0.8, rawVocabularyCTCScore: -6.5, rawOriginalCTCScore: -6.8,
+                effectiveBoost: 2.0, wordRange: range, tokenRange: nil, baseTextUTF8Range: nil,
+                startTime: baseWords[range.lowerBound].startTime,
+                endTime: baseWords[range.upperBound - 1].endTime,
+                comparisonPassed: true, legacyOutcome: .applied, reason: "test"
+            )
+        }
+        let candidates = [
+            makeCandidate(id: 0, range: 2..<3, base: "Superbase,", canonical: "Supabase"),
+            makeCandidate(id: 1, range: 4..<6, base: "Revenue Cat,", canonical: "RevenueCat"),
+            // Must be rejected: multi-word span tries to swallow leading function word "and".
+            makeCandidate(id: 2, range: 6..<8, base: "and Clickhouse.", canonical: "ClickHouse"),
+            // Must be rejected: 3-word span for a 1-word canonical term starting with "through".
+            makeCandidate(id: 3, range: 3..<6, base: "through Revenue Cat,", canonical: "RevenueCat"),
+        ]
+        let rescored = TranscriptVocabulary.applyAcousticReplacements(
+            candidates, baseWordCount: baseWords.count, to: baseWords
+        )
+        XCTAssertEqual(rescored.map(\.word), ["Migrated", "to", "Supabase,", "through", "RevenueCat,", "and", "Clickhouse."])
+        XCTAssertEqual(rescored[2].startTime, 0.7, accuracy: 0.001)
+        XCTAssertEqual(rescored[2].endTime, 1.3, accuracy: 0.001)
+        XCTAssertEqual(rescored[4].startTime, 1.6, accuracy: 0.001)
+        XCTAssertEqual(rescored[4].endTime, 2.4, accuracy: 0.001)
+
+        // Mismatched word count returns input unchanged.
+        XCTAssertEqual(
+            TranscriptVocabulary.applyAcousticReplacements(candidates, baseWordCount: 99, to: baseWords).map(\.word),
+            baseWords.map(\.word)
+        )
+
+        // Literal vocabulary rewrites clear stale transient words while untouched segments keep them.
+        let timed = [TimedWord(word: "Clickhouse", start: 0, end: 1)]
+        let untouched = [TimedWord(word: "Hello", start: 1, end: 2)]
+        let applied = vocab.apply(to: [
+            TranscriptSegment(start: 0, end: 1, text: "Clickhouse", language: "en", words: timed),
+            TranscriptSegment(start: 1, end: 2, text: "Hello", language: "en", words: untouched),
+        ])
+        XCTAssertEqual(applied[0].text, "ClickHouse")
+        XCTAssertNil(applied[0].words)
+        XCTAssertEqual(applied[1].words, untouched)
+    }
 }

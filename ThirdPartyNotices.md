@@ -33,3 +33,19 @@ attribution:
 
 https://huggingface.co/moondream/parakeet-ultra
 https://huggingface.co/FluidInference/parakeet-ultra-coreml
+
+The optional Parakeet CTC 110M model weights (used for Parakeet custom
+vocabulary rescoring) are downloaded by FluidAudio under the Creative Commons
+Attribution 4.0 International license, © NVIDIA Corporation. No model files are
+bundled with the app. Source and attribution:
+
+https://huggingface.co/nvidia/parakeet-tdt_ctc-110m
+https://huggingface.co/FluidInference/parakeet-ctc-110m-coreml
+
+The optional LocalVQE model weights (used for speakerphone acoustic echo
+cancellation on separate-track calls) are downloaded by FluidAudio under the
+Apache License 2.0. No model files are bundled with the app. Source and
+attribution:
+
+https://github.com/localai-org/LocalVQE
+https://huggingface.co/FluidInference/localvqe-coreml

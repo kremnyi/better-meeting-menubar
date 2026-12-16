@@ -24,6 +24,69 @@ enum CallTranscript {
             }
             return false
         }
+
+        /// Returns the estimated acoustic playback echo delay (in 20 ms frames, 0...20) when loud far-end
+        /// playback visibly leaks into the microphone (speakers rather than headphones), or `nil` otherwise.
+        /// Checks up to 12 evenly-spaced active 5-second windows so headphone calls skip AEC cleanly while
+        /// talkative speakerphone calls still find far-end windows.
+        func playbackEchoDelayFrames(of system: Signal) -> Int? {
+            let window = 250  // 5 seconds
+            guard levels.count >= 50, system.levels.count >= 50 else { return nil }
+            var candidates: [Int] = []
+            for offset in stride(from: 0, to: system.levels.count, by: window) {
+                let end = min(system.levels.count, offset + window)
+                let slice = system.levels[offset..<end]
+                if slice.count(where: { $0 > 0.01 }) >= 25 {
+                    candidates.append(offset)
+                }
+            }
+            guard !candidates.isEmpty else { return nil }
+            let probeCount = min(candidates.count, 12)
+            let probes = (0..<probeCount).map { candidates[$0 * candidates.count / probeCount] }
+            for sysStart in probes {
+                let sysEnd = min(system.levels.count, sysStart + window)
+                let micFirst = sysStart + system.start - start
+                let micLast = sysEnd + system.start - start
+                let overlapLow = max(0, micFirst)
+                let overlapHigh = min(levels.count, micLast)
+                guard overlapHigh - overlapLow >= 50,
+                      levels[overlapLow..<overlapHigh].contains(where: { $0 > 0.004 }) else { continue }
+                var best: (delay: Int, score: Float)?
+                for delay in 0...20 {
+                    let shift = start - system.start - delay
+                    let lower = max(0, micFirst, -shift)
+                    let upper = min(levels.count, micLast, system.levels.count - shift)
+                    guard upper - lower >= 50 else { continue }
+                    let score = OwnVoice.correlation(levels, system.levels, shift: shift, range: lower..<upper)
+                    if score >= 0.55, score > (best?.score ?? -.infinity) {
+                        best = (delay, score)
+                    }
+                }
+                if let best { return best.delay }
+            }
+            return nil
+        }
+
+        func hasPlaybackEcho(of system: Signal) -> Bool {
+            playbackEchoDelayFrames(of: system) != nil
+        }
+    }
+
+    /// Build a sample-aligned far-end reference matching the microphone buffer's timeline and length.
+    /// A positive `delaySeconds` shifts the reference later so high-latency playback stays inside causal AEC windows.
+    static func alignedReference(
+        system: [Float], systemStart: Double, toMicrophoneCount count: Int, microphoneStart: Double,
+        delaySeconds: Double = 0, sampleRate: Double = 16_000
+    ) -> [Float] {
+        var reference = [Float](repeating: 0, count: count)
+        guard !system.isEmpty, count > 0 else { return reference }
+        let delta = Int(((microphoneStart - systemStart - delaySeconds) * sampleRate).rounded())
+        let micStart = max(0, -delta)
+        let sysStart = max(0, delta)
+        let copyCount = min(count - micStart, system.count - sysStart)
+        guard copyCount > 0 else { return reference }
+        reference.replaceSubrange(micStart..<(micStart + copyCount), with: system[sysStart..<(sysStart + copyCount)])
+        return reference
     }
 
     /// Require both an aligned microphone and evidence of another source in the mix.
@@ -62,14 +125,15 @@ enum CallTranscript {
         var first = 0
         for var line in microphone {
             let heard = words(line.text)
-            // With a mixed recording only insert a missing phrase, never a competing spelling.
-            if alreadyMixed, heard.count < 3 { continue }
             while first < system.count, system[first].end <= line.start { first += 1 }
             var last = first
             while last < system.count, system[last].start < line.end { last += 1 }
             if first < last {
                 let simultaneous = system[first..<last]
                 if alreadyMixed {
+                    // When overlapping an already-transcribed mix line, only insert missing phrases,
+                    // never a competing 1-2 word spelling. Short replies in silent mix gaps stay.
+                    if heard.count < 3 { continue }
                     let playing = simultaneous.flatMap { words($0.text) }
                     if let recovered = simultaneous.lazy.compactMap({ prefix(of: line, before: $0) }).first {
                         line = recovered

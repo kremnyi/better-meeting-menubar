@@ -142,6 +142,7 @@ struct SpeechSettings: Codable, Equatable, Sendable {
             detectLanguage: false, skipSpecialTokens: true, wordTimestamps: false,
             windowClipTime: 0.2,
             compressionRatioThreshold: compressionRatioThreshold, logProbThreshold: logProbThreshold,
+            firstTokenLogProbThreshold: nil,
             noSpeechThreshold: noSpeechThreshold, concurrentWorkerCount: Self.whisperWorkers, chunkingStrategy: .vad
         )
     }

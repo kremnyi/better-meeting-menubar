@@ -1,5 +1,11 @@
 import Foundation
 
+struct TimedWord: Equatable, Sendable {
+    let word: String
+    let start: TimeInterval
+    let end: TimeInterval
+}
+
 struct TranscriptSegment: Codable, Equatable, Sendable {
     enum Source: String, Codable {
         case microphone = "Microphone"
@@ -15,6 +21,18 @@ struct TranscriptSegment: Codable, Equatable, Sendable {
     var you: Bool? = nil
     // The mixed audio cannot identify both simultaneous voices. Keep the known source instead.
     var source: Source? = nil
+    /// Transient word-level timings used in memory for mid-segment speaker splitting; never written to disk.
+    var words: [TimedWord]? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case start, end, text, language, speaker, you, source
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.start == rhs.start && lhs.end == rhs.end && lhs.text == rhs.text
+            && lhs.language == rhs.language && lhs.speaker == rhs.speaker
+            && lhs.you == rhs.you && lhs.source == rhs.source
+    }
 
     var speakerLabel: String? {
         if let source { return source.rawValue }

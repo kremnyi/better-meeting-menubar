@@ -90,11 +90,74 @@ final class MeetingWhisperKit: WhisperKit {
         featureExtractor: any FeatureExtracting, segmentSeeker: any SegmentSeeking,
         textDecoder: any TextDecoding, tokenizer: any WhisperTokenizer
     ) -> TranscribeTask {
-        super.setupTranscribeTask(
+        let decoder = SpeechProbabilityDecoder(base: textDecoder)
+        return MeetingTranscribeTask(
             currentTimings: currentTimings, progress: progress,
             audioProcessor: audioProcessor, audioEncoder: audioEncoder,
             featureExtractor: featureExtractor, segmentSeeker: segmentSeeker,
-            textDecoder: SpeechProbabilityDecoder(base: textDecoder), tokenizer: tokenizer
+            speechDecoder: decoder, tokenizer: tokenizer
+        )
+    }
+}
+
+final class MeetingTranscriptionResult: TranscriptionResult, @unchecked Sendable {
+    let segmentLanguageProbs: [Int: Float]
+
+    init(
+        text: String, segments: [TranscriptionSegment], language: String, timings: TranscriptionTimings,
+        segmentLanguageProbs: [Int: Float]
+    ) {
+        self.segmentLanguageProbs = segmentLanguageProbs
+        super.init(text: text, segments: segments, language: language, timings: timings)
+    }
+
+    required init(from decoder: Decoder) throws {
+        segmentLanguageProbs = [:]
+        try super.init(from: decoder)
+    }
+}
+
+/// Carries each window's SOT acoustic language probability alongside its segments without shared state across chunks.
+private final class MeetingTranscribeTask: TranscribeTask {
+    private let speechDecoder: SpeechProbabilityDecoder
+    private var segmentLanguageProbs: [Int: Float] = [:]
+
+    init(
+        currentTimings: TranscriptionTimings, progress: Progress?,
+        audioProcessor: (any AudioProcessing)? = nil, audioEncoder: any AudioEncoding,
+        featureExtractor: any FeatureExtracting, segmentSeeker: any SegmentSeeking,
+        speechDecoder: SpeechProbabilityDecoder, tokenizer: any WhisperTokenizer
+    ) {
+        self.speechDecoder = speechDecoder
+        super.init(
+            currentTimings: currentTimings, progress: progress,
+            audioProcessor: audioProcessor, audioEncoder: audioEncoder,
+            featureExtractor: featureExtractor, segmentSeeker: segmentSeeker,
+            textDecoder: speechDecoder, tokenizer: tokenizer
+        )
+    }
+
+    override func windowPostProcess(
+        seek: Int, segmentSize: Int, originalSegments: [TranscriptionSegment]
+    ) async -> [TranscriptionSegment] {
+        if let probability = speechDecoder.lastLanguageProb {
+            for segment in originalSegments {
+                segmentLanguageProbs[segment.id] = probability
+            }
+        }
+        return originalSegments
+    }
+
+    override func finalizeTranscriptionResult(
+        tokens: [Int], segments allSegments: [TranscriptionSegment],
+        language detectedLanguage: String?, timings: TranscriptionTimings
+    ) -> TranscriptionResult {
+        let base = super.finalizeTranscriptionResult(
+            tokens: tokens, segments: allSegments, language: detectedLanguage, timings: timings
+        )
+        return MeetingTranscriptionResult(
+            text: base.text, segments: base.segments, language: base.language,
+            timings: base.timings, segmentLanguageProbs: segmentLanguageProbs
         )
     }
 }
@@ -165,6 +228,8 @@ extension WhisperKit {
 // WhisperKit 1.1.1 still hardcodes noSpeechProb to zero, so read the SOT logits as OpenAI Whisper does. Remove when WhisperKit supplies it.
 final class SpeechProbabilityDecoder: TextDecoding {
     private var base: any TextDecoding
+    /// Softmax probability of `options.language` over all language tokens from the last SOT pass.
+    private(set) var lastLanguageProb: Float?
     init(base: any TextDecoding) { self.base = base }
 
     var tokenizer: (any WhisperTokenizer)? {
@@ -226,6 +291,7 @@ final class SpeechProbabilityDecoder: TextDecoding {
             return id
         }).first else { throw WhisperError.tokenizerUnavailable("Missing no-speech token") }
         let noSpeech = try Self.probability(of: noSpeechToken, in: logits)
+        lastLanguageProb = options.language.flatMap { Self.languageProbability(of: $0, in: logits, tokenizer: tokenizer) }
         var result = try await base.decodeText(
             from: encoderOutput, using: decoderInputs, sampler: tokenSampler,
             options: options, callback: callback
@@ -262,5 +328,35 @@ final class SpeechProbabilityDecoder: TextDecoding {
             }
         }
         return probability((0..<count).map { logits[$0].doubleValue })
+    }
+
+    /// Softmax probability of `language` restricted to Whisper's language tokens in the SOT logits.
+    static func languageProbability(
+        of language: String, in logits: MLMultiArray, tokenizer: any WhisperTokenizer
+    ) -> Float? {
+        guard let target = tokenizer.convertTokenToId("<|\(language)|>"),
+              tokenizer.allLanguageTokens.contains(target) else { return nil }
+        return subsetProbability(of: target, among: tokenizer.allLanguageTokens, in: logits)
+    }
+
+    static func subsetProbability(of target: Int, among subset: Set<Int>, in logits: MLMultiArray) -> Float? {
+        let count = logits.count
+        guard (0..<count).contains(target), subset.contains(target) else { return nil }
+        let tokens = subset.filter { (0..<count).contains($0) }
+        guard !tokens.isEmpty else { return nil }
+        var targetValue = 0.0
+        var maximum = -Double.infinity
+        var values: [Double] = []
+        values.reserveCapacity(tokens.count)
+        for id in tokens {
+            let value = logits[id].doubleValue
+            if id == target { targetValue = value }
+            if value > maximum { maximum = value }
+            values.append(value)
+        }
+        let denominator = values.reduce(0.0) { $0 + exp($1 - maximum) }
+        guard denominator > 0, denominator.isFinite else { return nil }
+        let prob = Float(exp(targetValue - maximum) / denominator)
+        return prob.isFinite ? prob : nil
     }
 }

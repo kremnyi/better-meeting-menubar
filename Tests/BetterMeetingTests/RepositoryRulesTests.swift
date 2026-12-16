@@ -31,12 +31,16 @@ final class RepositoryRulesTests: XCTestCase {
             "URLSession", "URLRequest", "NWConnection", "NWListener", "NWBrowser", "NWPathMonitor", "import Network",
             "WebSocket", "CFStream", "getStreamsToHost", "http://", "https://",
             "WhisperKit.download(", "AsrModels.download(", "AsrModels.downloadAndLoad(", "PyannoteConfig(",
+            "ModelHub.loadModels(", "CtcModels.downloadAndLoad(",
         ]
         let allowed: [String: Set<String>] = [
             "AppUpdater.swift": ["import Network", "NWPathMonitor", "URLRequest", "https://"],
             "AboutView.swift": ["https://"],
             "UpdateOptionsView.swift": ["https://"],
-            "LocalTranscriber.swift": ["WhisperKit.download(", "AsrModels.download(", "AsrModels.downloadAndLoad(", "PyannoteConfig("],
+            "LocalTranscriber.swift": [
+                "WhisperKit.download(", "AsrModels.download(", "AsrModels.downloadAndLoad(", "PyannoteConfig(",
+                "ModelHub.loadModels(", "CtcModels.downloadAndLoad(",
+            ],
         ]
         var found: [String] = []
         for path in try files(in: "Sources/BetterMeetingApp", withExtension: "swift") {

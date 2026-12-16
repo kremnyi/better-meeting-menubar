@@ -52,6 +52,8 @@ struct StoredModelInfo: Identifiable, Sendable {
 actor LocalTranscriber {
     private var whisper: (model: SpeechModel, kit: MeetingWhisperKit)?
     private var parakeet: (model: ParakeetModel, manager: AsrManager)?
+    private var localVqe: LocalVqeManager?
+    private var ctc: (models: CtcModels, directory: URL)?
     private var speakerKit: SpeakerKit?
     private var activeTranscriptions = 0
     private let downloadBase: URL
@@ -234,6 +236,8 @@ actor LocalTranscriber {
         guard !onlyIfIdle || activeTranscriptions == 0 else { return }
         await parakeet.take()?.manager.cleanup()
         guard !onlyIfIdle || activeTranscriptions == 0 else { return }
+        localVqe = nil
+        ctc = nil
         await speakerKit.take()?.unloadModels()
     }
 
@@ -247,6 +251,8 @@ actor LocalTranscriber {
             await parakeet.take()?.manager.cleanup()
         }
         if speakerKit != nil, holds(Self.speakerKitDirectory(in: downloadBase)) { await speakerKit.take()?.unloadModels() }
+        if localVqe != nil, holds(downloadBase.appendingPathComponent("models/\(Repo.localVqe.folderName)")) { localVqe = nil }
+        if let ctcDir = ctc?.directory, holds(ctcDir) { ctc = nil }
         for folder in [url, Self.partialDownloads(of: url)] where FileManager.default.fileExists(atPath: folder.path) {
             try FileManager.default.removeItem(at: folder)
         }
@@ -317,6 +323,126 @@ actor LocalTranscriber {
         }
     }
 
+    private func prepareLocalVqe() async throws -> LocalVqeManager {
+        if let localVqe { return localVqe }
+        try Task.checkCancellation()
+        let config = LocalVqeConfig(variant: .v13, chunk: .batch256ms, computeUnits: .cpuOnly)
+        let fileName = ModelNames.LocalVQE.modelFile(variant: config.variant, chunk: config.chunk)
+        let modelsDir = downloadBase.appendingPathComponent("models", isDirectory: true)
+        let vqeDir = modelsDir.appendingPathComponent(Repo.localVqe.folderName, isDirectory: true)
+        let manager = try await Self.removingDamagedModel(at: vqeDir) {
+            let loaded = try await ModelHub.loadModels(
+                .localVqe,
+                modelNames: [fileName],
+                directory: modelsDir,
+                computeUnits: config.computeUnits,
+                variant: ModelNames.LocalVQE.variantKey(variant: config.variant, chunk: config.chunk)
+            )
+            guard let model = loaded[fileName] else {
+                throw LocalVqeError.modelLoadingFailed("\(fileName) missing after download")
+            }
+            return LocalVqeManager(config: config, model: model)
+        }
+        try Task.checkCancellation()
+        if let localVqe { return localVqe }
+        localVqe = manager
+        return manager
+    }
+
+    private func prepareCtc() async throws -> (models: CtcModels, directory: URL) {
+        if let ctc { return ctc }
+        try Task.checkCancellation()
+        let folder = downloadBase.appendingPathComponent("models/\(CtcModelVariant.ctc110m.repo.folderName)", isDirectory: true)
+        let models = try await Self.removingDamagedModel(at: folder) {
+            try await CtcModels.downloadAndLoad(to: folder, variant: .ctc110m)
+        }
+        try Task.checkCancellation()
+        if let ctc { return ctc }
+        ctc = (models, folder)
+        return (models, folder)
+    }
+
+    /// Acoustic CTC vocabulary booster for Parakeet. Returns nil when there are no eligible Latin terms
+    /// or when the optional CTC model cannot be loaded (e.g., offline), leaving literal corrections intact.
+    private struct ParakeetVocabularyBooster: Sendable {
+        let context: CustomVocabularyContext
+        let spotter: CtcKeywordSpotter
+        let rescorer: VocabularyRescorer
+        let vocabSizeConfig: ContextBiasingConstants.VocabSizeConfig
+
+        func rescore(
+            transcript: String, tokenTimings: [TokenTiming], audioSamples: [Float], words: [ParakeetWordTiming]
+        ) async -> [ParakeetWordTiming] {
+            guard !tokenTimings.isEmpty, !audioSamples.isEmpty, !words.isEmpty else { return words }
+            do {
+                let spotResult = try await spotter.spotKeywordsWithLogProbs(
+                    audioSamples: audioSamples,
+                    customVocabulary: context,
+                    minScore: nil
+                )
+                guard !spotResult.logProbs.isEmpty else { return words }
+                // High precision for general meeting transcripts: tight temporal margin prevents adjacent
+                // words from bleeding into each other's CTC window, and high similarity avoids overwriting
+                // ordinary words (e.g. "database" -> "Supabase").
+                let minSimilarity = max(0.68, vocabSizeConfig.minSimilarity, context.minSimilarity)
+                let evidence = rescorer.ctcTokenEvaluateCandidates(
+                    transcript: transcript,
+                    tokenTimings: tokenTimings,
+                    logProbs: spotResult.logProbs,
+                    frameDuration: spotResult.frameDuration,
+                    cbw: min(3.0, vocabSizeConfig.cbw),
+                    marginSeconds: ContextBiasingConstants.defaultMarginSeconds,
+                    minSimilarity: minSimilarity
+                )
+                return TranscriptVocabulary.applyAcousticReplacements(
+                    evidence.candidates, baseWordCount: evidence.baseWords.count, to: words
+                )
+            } catch {
+                return words
+            }
+        }
+    }
+
+    private func makeVocabularyBooster(for terms: [CustomVocabularyTerm]) async throws -> ParakeetVocabularyBooster? {
+        guard !terms.isEmpty else { return nil }
+        do {
+            let (ctcModels, directory) = try await prepareCtc()
+            let tokenizer = try await CtcTokenizer.load(from: directory)
+            let tokenizedTerms: [CustomVocabularyTerm] = terms.compactMap { term in
+                let ids = tokenizer.encode(term.text)
+                guard !ids.isEmpty else { return nil }
+                return CustomVocabularyTerm(
+                    text: term.text,
+                    weight: term.weight,
+                    aliases: term.aliases,
+                    tokenIds: term.tokenIds,
+                    ctcTokenIds: ids,
+                    minSimilarity: term.minSimilarity
+                )
+            }
+            guard !tokenizedTerms.isEmpty else { return nil }
+            let tokenized = CustomVocabularyContext(terms: tokenizedTerms)
+            let spotter = CtcKeywordSpotter(models: ctcModels, blankId: ctcModels.vocabulary.count)
+            // Short-term over-fire protections (#702, #724): disable unconstrained spotter rescue so
+            // multi-word spans never swallow surrounding function words, while keeping CTC rescoring
+            // for phonetically close proper names and split compounds.
+            let config = VocabularyRescorer.Config(
+                shortTermCbwTaperPivot: 5,
+                spotterRescueEnabled: false
+            )
+            let rescorer = try await VocabularyRescorer.create(
+                spotter: spotter, vocabulary: tokenized, config: config, ctcModelDirectory: directory
+            )
+            let sizeConfig = ContextBiasingConstants.rescorerConfig(forVocabSize: tokenized.terms.count)
+            return ParakeetVocabularyBooster(
+                context: tokenized, spotter: spotter, rescorer: rescorer, vocabSizeConfig: sizeConfig
+            )
+        } catch {
+            try Task.checkCancellation()
+            return nil
+        }
+    }
+
     func prepareParakeet(
         model: ParakeetModel,
         progressHandler: @escaping @Sendable (LocalTranscriptionProgress) -> Void
@@ -370,10 +496,11 @@ actor LocalTranscriber {
         switch settings.selectedEngine {
         case .parakeet:
             let model = settings.selectedParakeetModel
+            let booster = try await makeVocabularyBooster(for: vocabulary.acousticTerms)
             segments = try await transcribeCall(audio: audio, labelSources: labelSources, progressHandler: progressHandler) {
                 input, start, part, progress in
                 try await transcribeParakeet(input, model: model, start: start, separateTurns: part.separateTurns,
-                                             progressHandler: progress)
+                                             vocabularyBooster: booster, progressHandler: progress)
             }
         case .whisper:
             let hints = vocabulary.prompt
@@ -429,9 +556,31 @@ actor LocalTranscriber {
             for (part, track) in zip([CallPart.system, .microphone], tracks) {
                 try Task.checkCancellation()
                 guard let samples = try? await track.samples(), !samples.isEmpty else { break }
-                let input = SpeechWindows(samples)
-                let lines = try await decode(input, track.start, part, half(sources.count))
-                sources.append((lines, CallTranscript.Signal(input, start: track.start)))
+                let rawInput = SpeechWindows(samples)
+                let signal = CallTranscript.Signal(rawInput, start: track.start)
+                var decodeInput = rawInput
+                // On speakerphone calls (far-end bleeding into the mic), cancel acoustic echo
+                // before ASR so double-talk near-end speech isn't buried under playback.
+                // Headphone calls fail `hasPlaybackEcho` and skip AEC with zero overhead.
+                if part == .microphone, let systemSignal = sources.first?.signal,
+                   let delayFrames = signal.playbackEchoDelayFrames(of: systemSignal),
+                   let systemSamples = try? await tracks[0].samples(), !systemSamples.isEmpty {
+                    let extraDelay = delayFrames > 4 ? Double(delayFrames - 2) / OwnVoice.framesPerSecond : 0
+                    let reference = CallTranscript.alignedReference(
+                        system: systemSamples, systemStart: tracks[0].start,
+                        toMicrophoneCount: samples.count, microphoneStart: track.start,
+                        delaySeconds: extraDelay
+                    )
+                    do {
+                        let vqe = try await prepareLocalVqe()
+                        let cleaned = try await vqe.process(mic: samples, reference: reference)
+                        if cleaned.count == samples.count { decodeInput = SpeechWindows(cleaned) }
+                    } catch {
+                        try Task.checkCancellation()
+                    }
+                }
+                let lines = try await decode(decodeInput, track.start, part, half(sources.count))
+                sources.append((lines, signal))
             }
             if sources.count == 2 {
                 return CallTranscript.merge(system: sources[0].lines, microphone: sources[1].lines, labelSources: labelSources,
@@ -507,22 +656,26 @@ actor LocalTranscriber {
             defer { whisper.segmentDiscoveryCallback = nil }
             let results = try await whisper.transcribePass(input, options: options, chunks: &chunks)
             try Task.checkCancellation()
-            return results.lazy.flatMap(\.segments).compactMap { segment in
-                let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty else { return nil }
-                // A decoding window may span a language change. Average this line's tokens,
-                // including its timestamps, just as WhisperKit does for the whole window.
-                var sum: Float = 0, count = 0
-                for (token, probabilities) in zip(segment.tokens, segment.tokenLogProbs) {
-                    guard let logP = probabilities[token], logP.isFinite else { continue }
-                    sum += logP
-                    count += 1
+            return results.flatMap { result -> [ScoredSegment] in
+                let langProbs = (result as? MeetingTranscriptionResult)?.segmentLanguageProbs
+                return result.segments.compactMap { segment in
+                    let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { return nil }
+                    // A decoding window may span a language change. Average this line's tokens,
+                    // including its timestamps, just as WhisperKit does for the whole window.
+                    var sum: Float = 0, count = 0
+                    for (token, probabilities) in zip(segment.tokens, segment.tokenLogProbs) {
+                        guard let logP = probabilities[token], logP.isFinite else { continue }
+                        sum += logP
+                        count += 1
+                    }
+                    return ScoredSegment(
+                        start: Double(segment.start), end: Double(segment.end), text: text,
+                        lang: language, score: segment.avgLogprob, nospeech: segment.noSpeechProb,
+                        lineScore: count == 0 ? nil : sum / Float(count),
+                        langProb: langProbs?[segment.id]
+                    )
                 }
-                return ScoredSegment(
-                    start: Double(segment.start), end: Double(segment.end), text: text,
-                    lang: language, score: segment.avgLogprob, nospeech: segment.noSpeechProb,
-                    lineScore: count == 0 ? nil : sum / Float(count)
-                )
             }
         }
         guard start > 0 else { return segments }
@@ -546,6 +699,7 @@ actor LocalTranscriber {
 
     private func transcribeParakeet(
         _ input: SpeechWindows, model: ParakeetModel, start: Double, separateTurns: Bool,
+        vocabularyBooster: ParakeetVocabularyBooster? = nil,
         progressHandler: @escaping @Sendable (LocalTranscriptionProgress) -> Void
     ) async throws -> [TranscriptSegment] {
         try Task.checkCancellation()
@@ -569,7 +723,8 @@ actor LocalTranscriber {
                 let source = boost ? windows.samples : samples
                 let part = range == source.indices ? source : Array(source[range])
                 let offset = start + Double(range.lowerBound) / Double(ASRConstants.sampleRate)
-                let decoded = try await decodeParakeet(part, manager: manager, offset: offset) { fraction in
+                let decoded = try await decodeParakeet(part, manager: manager, offset: offset,
+                                                       vocabularyBooster: vocabularyBooster) { fraction in
                     let reached = Double(range.lowerBound) + fraction * Double(range.count)
                     progressHandler(.engineTranscribing(base + scale * reached))
                 }
@@ -599,7 +754,7 @@ actor LocalTranscriber {
                 let gapAudio = SpeechWindows(Array(windows.samples[gap])).normalizedForRecovery()
                 let recovered = try await recoverSpeech(after: segments) {
                     try await decodeParakeet(gapAudio, manager: manager, offset: offset,
-                                             recovering: true) { _ in }
+                                             recovering: true, vocabularyBooster: vocabularyBooster) { _ in }
                 }
                 segments.append(contentsOf: recovered)
             }
@@ -612,6 +767,7 @@ actor LocalTranscriber {
 
     private func decodeParakeet(
         _ samples: [Float], manager: AsrManager, offset: Double, recovering: Bool = false,
+        vocabularyBooster: ParakeetVocabularyBooster? = nil,
         progress: @escaping @Sendable (Double) -> Void
     ) async throws -> [TranscriptSegment] {
         // FluidAudio ends its progress stream only for audio over this length.
@@ -631,15 +787,27 @@ actor LocalTranscriber {
         // fallback of 0.5 when token probabilities are missing.
         if recovering, result.confidence <= 0.5 || CallTranscript.words(result.text).count < 2 { return [] }
         let duration = Double(samples.count) / Double(ASRConstants.sampleRate)
-        return Self.segments(from: result).compactMap { line in
+        var words = buildWordTimings(from: result.tokenTimings ?? [])
+        if let vocabularyBooster, let timings = result.tokenTimings, !timings.isEmpty, !words.isEmpty {
+            words = await vocabularyBooster.rescore(
+                transcript: result.text, tokenTimings: timings, audioSamples: samples, words: words
+            )
+            try Task.checkCancellation()
+        }
+        return Self.segments(from: result, words: words).compactMap { line in
             let start = max(0, line.start), end = min(duration, line.end)
             guard end > start else { return nil }
-            return TranscriptSegment(start: start + offset, end: end + offset, text: line.text, language: nil)
+            let shiftedWords = line.words?.map {
+                TimedWord(word: $0.word, start: max(0, $0.start) + offset, end: min(duration, $0.end) + offset)
+            }
+            return TranscriptSegment(
+                start: start + offset, end: end + offset, text: line.text, language: nil, words: shiftedWords
+            )
         }
     }
 
-    static func segments(from result: ASRResult) -> [TranscriptSegment] {
-        let words = buildWordTimings(from: result.tokenTimings ?? [])
+    static func segments(from result: ASRResult, words overrideWords: [ParakeetWordTiming]? = nil) -> [TranscriptSegment] {
+        let words = overrideWords ?? buildWordTimings(from: result.tokenTimings ?? [])
         guard !words.isEmpty else {
             let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return [] }
@@ -659,8 +827,11 @@ actor LocalTranscriber {
             }
             text = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty {
+                let timed = words[start...index].map {
+                    TimedWord(word: $0.word, start: $0.startTime, end: $0.endTime)
+                }
                 segments.append(TranscriptSegment(
-                    start: words[start].startTime, end: words[index].endTime, text: text, language: nil
+                    start: words[start].startTime, end: words[index].endTime, text: text, language: nil, words: timed
                 ))
             }
             start = index + 1
