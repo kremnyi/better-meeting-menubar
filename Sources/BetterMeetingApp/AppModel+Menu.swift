@@ -33,8 +33,8 @@ extension AppModel {
     var fileSettingsLocked: Bool { isBusy }
     var settingsLockNotice: String? {
         switch (isCapturing, processing.isProcessing) {
-        case (true, true): "Recording, transcription, and file settings unlock when recording and processing finish."
-        case (true, false): "Recording and file settings unlock when recording stops. Transcription changes apply to this meeting."
+        case (true, true): "Display, microphone, video quality, transcription, and file settings unlock when recording and processing finish."
+        case (true, false): "Display, microphone, video quality, and file settings unlock when recording stops. Transcription changes apply to this meeting."
         case (false, true): "Transcription and file settings unlock when processing finishes."
         case (false, false): nil
         }

@@ -504,6 +504,11 @@ final class RecoveryTests: XCTestCase {
                     else { optionsHeight = height }
                 }
             }
+            // The Recording and Files controls fill the content width, the same as the navigation rows below them.
+            func popUps(_ view: NSView) -> [NSView] { (view is NSPopUpButton ? [view] : []) + view.subviews.flatMap(popUps) }
+            let edges = popUps(options).map { $0.convert($0.bounds, to: options).maxX }
+            XCTAssertEqual(edges.count, 3, "Display, Microphone, and Video")
+            XCTAssertTrue(edges.allSatisfy { $0 >= 340 }, "Recording controls must reach the content edge: \(edges)")
         }
         updates.status = .unchecked
         let development = UpdateOptionsView(updates: updates, version: nil).frame(width: 328)

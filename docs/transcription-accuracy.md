@@ -8,7 +8,7 @@ reduction in errors.
 
 For calls, choose **Parakeet v3** and **Record audio-only**. This gives
 the app separate system and microphone tracks. To fix a recurring name,
-use **Advanced transcription → Vocabulary**. See [the examples](../README.md#improving-a-transcript).
+use **Transcription → Vocabulary**. See [the examples](../README.md#improving-a-transcript).
 
 ## Complete meetings
 

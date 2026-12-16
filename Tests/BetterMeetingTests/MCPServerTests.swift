@@ -441,6 +441,10 @@ final class MCPServerTests: XCTestCase {
         XCTAssertEqual(read.app, "Claude Code")
         XCTAssertEqual(AIAppsOptionsView.status(connected: nil, read: read, now: read.date.addingTimeInterval(7_200)),
                        "Claude Code last read your meetings 2 hours ago.")
+        XCTAssertEqual(AIAppsOptionsView.status(connected: nil, read: read, now: read.date.addingTimeInterval(7_200), allowed: false),
+                       "Off. AI apps get an error for every request. Claude Code last read your meetings 2 hours ago.")
+        XCTAssertEqual(AIAppsOptionsView.status(connected: nil, read: nil, now: Date(), allowed: false),
+                       "Off. AI apps get an error for every request.")
     }
 
     func testSetupPromptKeepsPathsWithQuotesAndSpaces() throws {

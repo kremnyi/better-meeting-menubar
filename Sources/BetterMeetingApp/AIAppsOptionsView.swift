@@ -6,6 +6,7 @@ struct AIAppsOptionsView: View {
     var defaults: UserDefaults = .standard
     var executable = Bundle.main.executablePath ?? ""
     @State private var copied = false
+    @Environment(\.colorScheme) private var colorScheme
 
     /// A prompt for the AI app itself: it adds the server in its own config. The app's binary is the server.
     static func setupPrompt(executable: String) -> String {
@@ -22,8 +23,14 @@ struct AIAppsOptionsView: View {
             """
     }
 
-    /// What the page says about the last AI app that used the server.
-    static func status(connected: AIAppUse?, read: AIAppUse?, now: Date) -> String {
+    /// What the page says about the last AI app that used the server, led by the switch state when access is off.
+    static func status(connected: AIAppUse?, read: AIAppUse?, now: Date, allowed: Bool = true) -> String {
+        let off = "Off. AI apps get an error for every request."
+        guard allowed else { return [off, history(connected: connected, read: read, now: now)].compactMap { $0 }.joined(separator: " ") }
+        return history(connected: connected, read: read, now: now) ?? "No AI app has connected yet."
+    }
+
+    private static func history(connected: AIAppUse?, read: AIAppUse?, now: Date) -> String? {
         func ago(_ date: Date) -> String {
             guard now.timeIntervalSince(date) >= 60 else { return "just now" }
             let formatter = RelativeDateTimeFormatter()
@@ -32,7 +39,7 @@ struct AIAppsOptionsView: View {
         }
         if let read { return "\(read.app) last read your meetings \(ago(read.date))." }
         if let connected { return "\(connected.app) connected \(ago(connected.date)) and has not read meetings yet." }
-        return "No AI app has connected yet."
+        return nil
     }
 
     /// The folder the app runs from when it is not an Applications folder. An AI app keeps the path it was given,
@@ -48,8 +55,26 @@ struct AIAppsOptionsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            // Setup comes first: it is the first step, and the switch below is what makes it work.
+            // The switch comes first: it is what a later visit checks, and its caption is the disclosure to read before setup.
+            Toggle("Let AI apps read meetings", isOn: $allowed)
+                .setting(help: "When this is off, AI apps get an error for every request. A change applies at once.",
+                         caption: "Includes transcripts, audio, and calendar attendees.\nThe AI app sends what it reads to its own service.")
             VStack(alignment: .leading, spacing: 6) {
+                if let folder = Self.outsideApplications(executable: executable) {
+                    // Before the button: the AI app keeps the path it is given, so the move must come first.
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(Color.attention(colorScheme))
+                            .accessibilityLabel("Warning")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Move Better Meeting to Applications before you copy the prompt. The AI app keeps the path it runs from:")
+                            Text(folder).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        }
+                    }
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityElement(children: .combine)
+                }
                 Button {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(Self.setupPrompt(executable: executable), forType: .string)
@@ -66,19 +91,12 @@ struct AIAppsOptionsView: View {
                 }
                 Text("Paste it into Claude Code or Codex, then restart that app.")
                     .wrappingCaption()
-                if let folder = Self.outsideApplications(executable: executable) {
-                    Label("Move Better Meeting to Applications first. It now runs from \(folder), and the AI app keeps this path.",
-                          systemImage: "exclamationmark.triangle")
-                        .wrappingCaption()
-                }
             }
-            Toggle("Let AI apps read meetings", isOn: $allowed)
-                .setting(help: "When this is off, AI apps get an error for every request. A change applies at once.",
-                         caption: "Includes meeting audio. The AI app sends what it reads to its own service.")
+            Divider()
             TimelineView(.periodic(from: .now, by: 30)) { context in
                 // The MCP server is another process; it writes these defaults, so they are read again on each tick.
                 Text(Self.status(connected: AIAppUse.last(AIAppUse.connectedKey, in: defaults),
-                                 read: AIAppUse.last(AIAppUse.readKey, in: defaults), now: context.date))
+                                 read: AIAppUse.last(AIAppUse.readKey, in: defaults), now: context.date, allowed: allowed))
                     .wrappingCaption()
             }
         }

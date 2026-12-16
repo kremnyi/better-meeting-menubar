@@ -5,7 +5,7 @@ struct CaptureOptionsView: View {
     enum Page: String, Identifiable {
         case options = "Options"
         case meetings = "Meetings"
-        case advanced = "Advanced transcription"
+        case advanced = "Transcription"
         case aiApps = "AI apps"
         case appSettings = "App & updates"
         case about = "About"
@@ -49,7 +49,7 @@ struct CaptureOptionsView: View {
             case .options:
                 basicOptions
                 if let notice = model.settingsLockNotice {
-                    Text(notice).wrappingCaption()
+                    Label(notice, systemImage: "lock.fill").wrappingCaption()
                 }
                 Divider()
                 VStack(alignment: .leading, spacing: 2) {
@@ -64,6 +64,8 @@ struct CaptureOptionsView: View {
                 }
                 // Hover highlights extend past the content edge while titles stay aligned with the rows above.
                 .padding(.horizontal, -6)
+                // The rows' own 26-point frames add space, so this evens the gaps around the divider above.
+                .padding(.top, -6)
             }
         }
         .font(.callout)
@@ -185,10 +187,10 @@ struct CaptureOptionsView: View {
             }
             GridRow {
                 // The label column stays empty, so the checkbox reads as a part of the Video row above it.
-                Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
+                // An empty Text, not Color.clear: an unsized cell lets the Grid shrink to its widest control.
+                Text("")
                 VStack(alignment: .leading, spacing: 4) {
-                    Toggle("Shrink after transcribing", isOn: $model.compressesVideo)
-                        .accessibilityLabel("Shrink video after transcribing")
+                    Toggle("Shrink video after transcribing", isOn: $model.compressesVideo)
                         .help("When a transcript is saved, the app re-encodes the screen recording in the background with the Mac's hardware video encoder. It runs while you are not recording or transcribing, and replaces the file only after the new one passes every check. Recordings saved earlier are not changed.")
                     Text(model.compressesVideo ? "About 250 MB an hour." : "About 630 MB an hour.")
                         .wrappingCaption().padding(.leading, 18)
@@ -203,11 +205,11 @@ struct CaptureOptionsView: View {
                 destinationButton
             }
             GridRow {
+                Text("")
                 Toggle("Include screenshots and screen text", isOn: $model.exportAfterRecording)
                     .disabled(model.fileSettingsLocked)
                     .setting(help: "After saving each transcript, export a bundle with screenshots and screen text into an artifacts folder.",
-                             caption: model.exportAfterRecording ? "Saves extra files beside the transcript." : nil)
-                    .gridCellColumns(2)
+                             caption: "Saves extra files beside the transcript.")
             }
         }
     }
@@ -238,8 +240,11 @@ struct CaptureOptionsView: View {
 
                 Text(model.outputRoot.lastPathComponent)
                     .lineLimit(1)
+                    .truncationMode(.middle)
 
-                Spacer(minLength: 0)
+                Spacer(minLength: 4)
+
+                Text("Choose…")
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -645,7 +650,8 @@ private struct OptionsPageHeader: View {
                 .font(.headline)
                 .accessibilityAddTraits(.isHeader)
         }
-        .padding(.leading, -4)
+        // The chevron's ink, not its 28-point hit area, lines up with the content edge below.
+        .padding(.leading, -10)
     }
 }
 

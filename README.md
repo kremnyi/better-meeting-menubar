@@ -107,7 +107,7 @@ only when you send a message there. The same is true for the MCP server: it only
 reads your meeting folder, and the AI app sends what it reads.
 
 Models are stored in `~/Library/Application Support/BetterMeeting/models/`.
-**Options → Advanced transcription → Models** lists each model with its size,
+**Options → Transcription → Models** lists each model with its size,
 and lets you download or delete it. A deleted model downloads again the next
 time it is needed. Uninstalling the app keeps models; see [Uninstall](#uninstall).
 
@@ -187,7 +187,7 @@ Open **Options** in the bottom-left corner of the menu.
 - **Files**: save folder, and automatic export of screenshots and screen text.
 - **Meetings**: calendar access and calendars, next meeting in the menu bar, and
   recording suggestions.
-- **Advanced transcription**: engine, languages, model, vocabulary hints,
+- **Transcription**: engine, languages, model, vocabulary hints,
   decoding, speaker labels, and downloaded models.
 - **AI apps**: a setup prompt for the MCP server, and a switch that lets AI apps
   read meetings.
@@ -202,7 +202,7 @@ Open **Options** in the bottom-left corner of the menu.
   With a screen recording, the app can recover some missing phrases if it can
   align the separate microphone file with the mixed audio. Echoes can still
   cause repeated words. Headphones help.
-- **Names and technical terms.** In **Advanced transcription → Vocabulary**,
+- **Names and technical terms.** In **Transcription → Vocabulary**,
   enter preferred spellings separated by commas, such as `GitHub, RevenueCat`.
   Both engines can join split names such as “Git Hub”. For a repeated mistake,
   enter `Jon -> John`. This replaces every matching whole word or phrase,
@@ -320,7 +320,7 @@ Uninstalling never deletes saved meetings.
 - Homebrew: `brew uninstall --cask kremnyi/better-meeting/better-meeting`. Add
   `--zap` to also remove downloaded models and app settings.
 - Direct download: delete the app from `/Applications`. To remove models,
-  delete them first in **Options → Advanced transcription → Models**, or delete
+  delete them first in **Options → Transcription → Models**, or delete
   `~/Library/Application Support/BetterMeeting/`.
 
 ## Limits
