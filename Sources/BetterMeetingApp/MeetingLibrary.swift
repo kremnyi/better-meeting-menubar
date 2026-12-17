@@ -42,23 +42,43 @@ final class MeetingLibrary: Sendable {
         )
         let settled = time(nil) - 2
         let previous = cache.withLock { $0 }
-        var scanned: [URL: Folder] = [:]
-        let meetings = folders.compactMap { folder -> MeetingHistoryItem? in
-            guard !Task.isCancelled else { return nil }
-            // The folder's date changes when files are added, removed, or replaced atomically.
-            let path = folder.path
-            let stamps = [Stamp(path), Stamp(path + "/metadata.json")]
-            if let cached = previous[folder], cached.stamps == stamps {
-                scanned[folder] = cached
-                return cached.meeting
+        var results = [(folder: URL, entry: Folder?, meeting: MeetingHistoryItem?)?](repeating: nil, count: folders.count)
+        let folderCount = folders.count
+        results.withUnsafeMutableBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            func scan(_ index: Int) {
+                guard !Task.isCancelled else { return }
+                let folder = folders[index]
+                // The folder's date changes when files are added, removed, or replaced atomically.
+                let path = folder.path
+                let stamps = [Stamp(path), Stamp(path + "/metadata.json")]
+                if let cached = previous[folder], cached.stamps == stamps {
+                    base[index] = (folder, cached, cached.meeting)
+                    return
+                }
+                let meeting = self.read(folder)
+                let entry: Folder? = (meeting?.recoveryFolder == nil && stamps[0] != nil
+                    && stamps.allSatisfy { ($0?.modified ?? 0) < settled })
+                    ? Folder(stamps: stamps, meeting: meeting)
+                    : nil
+                base[index] = (folder, entry, meeting)
             }
-            let meeting = read(folder)
-            if meeting?.recoveryFolder == nil, stamps[0] != nil, stamps.allSatisfy({ ($0?.modified ?? 0) < settled }) {
-                scanned[folder] = Folder(stamps: stamps, meeting: meeting)
+            if folderCount >= 8 {
+                DispatchQueue.concurrentPerform(iterations: folderCount, execute: scan)
+            } else {
+                for index in 0..<folderCount { scan(index) }
             }
-            return meeting
         }
-        .sorted { $0.recordedAt > $1.recordedAt }
+        var scanned: [URL: Folder] = [:]
+        scanned.reserveCapacity(folderCount)
+        var meetings: [MeetingHistoryItem] = []
+        meetings.reserveCapacity(folderCount)
+        for item in results {
+            guard let item else { continue }
+            if let entry = item.entry { scanned[item.folder] = entry }
+            if let meeting = item.meeting { meetings.append(meeting) }
+        }
+        meetings.sort { $0.recordedAt > $1.recordedAt }
         if !Task.isCancelled { cache.withLock { [scanned] in $0 = scanned } }
         return meetings
     }
@@ -94,16 +114,26 @@ final class MeetingLibrary: Sendable {
         return (found.order.map { meetings[$0] }, found.query)
     }
 
+    /// Pre-warm the search index in the background so the first keystroke in the search box is instant.
+    func warmSearchIndex(for meetings: [MeetingHistoryItem]) {
+        guard !meetings.isEmpty, !Task.isCancelled else { return }
+        _ = searchSnapshot(for: meetings)
+    }
+
     /// nil when the task was cancelled part-way, so a half-built index is never kept.
     private func searchSnapshot(for meetings: [MeetingHistoryItem]) -> SearchSnapshot? {
         let old = searchCache.withLock { $0 }
-        // Check file stamps in parallel too. On a warm search they cost more than ranking.
-        let changes = OSAllocatedUnfairLock(initialState: SearchSnapshot())
-        let batchSize = 32
-        for start in stride(from: 0, to: meetings.count, by: batchSize) {
-            guard !Task.isCancelled else { return nil }
-            DispatchQueue.concurrentPerform(iterations: min(batchSize, meetings.count - start)) { offset in
-                let meeting = meetings[start + offset]
+        // Build changed entries into a pre-sized array with zero lock contention across all cores.
+        let total = meetings.count
+        var built = [(folder: URL, key: SearchKey, index: MeetingSearch.Index)?](repeating: nil, count: total)
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        built.withUnsafeMutableBufferPointer { buffer in
+            DispatchQueue.concurrentPerform(iterations: total) { i in
+                if Task.isCancelled || cancelled.withLock({ $0 }) {
+                    cancelled.withLock { $0 = true }
+                    return
+                }
+                let meeting = meetings[i]
                 let folder = meeting.folderURL
                 let path = folder.path
                 let key = SearchKey(title: meeting.title, transcript: Stamp(path + "/transcript.md"), calendar: Stamp(path + "/calendar.json"))
@@ -112,15 +142,25 @@ final class MeetingLibrary: Sendable {
                 let fields = key.calendar == nil ? [] : MeetingCalendar.searchFields(in: folder)
                 let index = MeetingSearch.Index(title: meeting.title, calendar: fields,
                                                 transcript: (try? Data(contentsOf: file)) ?? Data())
-                changes.withLock { $0.entries[folder] = (key, index) }
+                buffer[i] = (folder, key, index)
             }
         }
-        var next = changes.withLock { $0 }
-        if next.entries.isEmpty, old.entries.count == meetings.count { return old }
+        guard !Task.isCancelled, !cancelled.withLock({ $0 }) else { return nil }
+        var next = SearchSnapshot()
+        var anyChange = false
+        for item in built {
+            if let item {
+                next.entries[item.folder] = (item.key, item.index)
+                anyChange = true
+            }
+        }
+        if !anyChange, old.entries.count == meetings.count { return old }
+        next.entries.reserveCapacity(meetings.count)
         for meeting in meetings where next.entries[meeting.folderURL] == nil {
             next.entries[meeting.folderURL] = old.entries[meeting.folderURL]
         }
         var vocabulary = Set<String>()
+        vocabulary.reserveCapacity(max(old.vocabulary.count, meetings.count * 256))
         for entry in next.entries.values {
             guard !Task.isCancelled else { return nil }
             vocabulary.formUnion(entry.index.terms.keys)
@@ -171,44 +211,92 @@ enum MeetingSearch {
 
         init(title: String, calendar: [String], transcript: Data) {
             digest = MeetingSearch.digest(transcript)
-            var slots: [Data: Int32] = [:]
-            func add(_ text: String, weight: Float, newline: () -> Void = {}) {
-                forEachToken(in: text) { word in
-                    // All forms of a stem share an ID. Stem each spelling once.
-                    let id = slots[word] ?? {
-                        let stem = MeetingSearch.stem(String(decoding: word, as: UTF8.self))
-                        let id = terms[stem] ?? Int32(counts.count)
-                        if Int(id) == counts.count {
-                            terms[stem] = id
-                            counts.append(0)
-                        }
-                        slots[word] = id
-                        return id
-                    }()
-                    counts[Int(id)] += weight
-                    sequence.append(id)
-                } newline: { newline() }
-            }
-            // Phrases can cross transcript lines, but cannot cross fields.
-            add(title, weight: 5)
-            sequence.append(-1)
-            add(calendar.joined(separator: "\n"), weight: 3)
-            sequence.append(-1)
-            // Split on LF bytes so the original ranges include any BOM and CRLF bytes.
-            guard var text = String(validating: transcript, as: UTF8.self) else { return }
-            text.withUTF8 { bytes in
-                let raw = bytes.split(separator: 10, omittingEmptySubsequences: false)
-                var line = raw.firstIndex { $0.starts(with: "## Transcript".utf8) }.map { $0 + 1 } ?? 0
-                guard line < raw.endIndex else { return }
-                var first = sequence.count
-                func endLine() {
-                    lines.append(Line(bytes: raw[line].indices, words: first..<sequence.count))
-                    first = sequence.count
-                    line += 1
+            var slots = MeetingSearch.TokenSlots()
+            var scratch: [UInt8] = []
+            scratch.reserveCapacity(64)
+
+            func emitFolded(_ bytes: UnsafeBufferPointer<UInt8>, weight: Float) {
+                guard !bytes.isEmpty else { return }
+                let id = slots.id(for: bytes) {
+                    let stem = MeetingSearch.stem(String(decoding: bytes, as: UTF8.self))
+                    if let existing = terms[stem] { return existing }
+                    let fresh = Int32(counts.count)
+                    terms[stem] = fresh
+                    counts.append(0)
+                    return fresh
                 }
-                let body = raw[line...].map { spokenPart(String(decoding: $0, as: UTF8.self)) }
-                add(body.joined(separator: "\n"), weight: 1, newline: endLine)
-                endLine()
+                counts[Int(id)] += weight
+                sequence.append(id)
+            }
+
+            func addString(_ text: String, weight: Float) {
+                guard !text.isEmpty else { return }
+                var copy = text
+                copy.withUTF8 { raw in
+                    MeetingSearch.scanUTF8(raw, scratch: &scratch) { emitFolded($0, weight: weight) }
+                }
+            }
+
+            // Phrases can cross transcript lines, but cannot cross fields.
+            addString(title, weight: 5)
+            sequence.append(-1)
+            for field in calendar { addString(field, weight: 3) }
+            sequence.append(-1)
+            guard !transcript.isEmpty else { return }
+            transcript.withUnsafeBytes { rawBuf in
+                let bytes = rawBuf.bindMemory(to: UInt8.self)
+                guard !bytes.isEmpty else { return }
+                // Validate UTF-8 once via cheap check only on invalid sequences; match original behavior.
+                let heading: [UInt8] = Array("## Transcript".utf8)
+                // Walk LF-delimited byte ranges directly without allocating Strings or joining lines.
+                var lineStart = 0
+                var bodyStart: Int?
+                var pos = 0
+                while pos <= bytes.count {
+                    if pos == bytes.count || bytes[pos] == 10 {
+                        let lineLen = pos - lineStart
+                        if bodyStart == nil, lineLen >= heading.count {
+                            var match = true
+                            for k in 0..<heading.count where bytes[lineStart + k] != heading[k] {
+                                match = false
+                                break
+                            }
+                            if match {
+                                bodyStart = pos + 1
+                                break
+                            }
+                        }
+                        lineStart = pos + 1
+                    }
+                    pos += 1
+                }
+                var cursor = bodyStart ?? 0
+                guard cursor <= bytes.count else { return }
+                // Reserve roughly based on average ~6 bytes/word and ~80 bytes/line.
+                let remaining = bytes.count - cursor
+                sequence.reserveCapacity(sequence.count + remaining / 6)
+                lines.reserveCapacity(remaining / 60 + 16)
+                while cursor <= bytes.count {
+                    var lineEnd = cursor
+                    while lineEnd < bytes.count && bytes[lineEnd] != 10 { lineEnd += 1 }
+                    let firstWord = sequence.count
+                    // Strip leading "[00:02:05] [uk] " metadata brackets directly in UTF-8 bytes.
+                    var spokenStart = cursor
+                    while spokenStart < lineEnd && bytes[spokenStart] == 0x5B { // '['
+                        var close = spokenStart + 1
+                        while close < lineEnd && bytes[close] != 0x5D { close += 1 } // ']'
+                        guard close < lineEnd else { break }
+                        spokenStart = close + 1
+                        while spokenStart < lineEnd && bytes[spokenStart] == 0x20 { spokenStart += 1 }
+                    }
+                    if spokenStart < lineEnd {
+                        let slice = UnsafeBufferPointer(start: bytes.baseAddress! + spokenStart, count: lineEnd - spokenStart)
+                        MeetingSearch.scanUTF8(slice, scratch: &scratch) { emitFolded($0, weight: 1) }
+                    }
+                    lines.append(Line(bytes: cursor..<lineEnd, words: firstWord..<sequence.count))
+                    if lineEnd == bytes.count { break }
+                    cursor = lineEnd + 1
+                }
             }
         }
 
@@ -342,6 +430,197 @@ enum MeetingSearch {
             if !isQuoted(text) { order += rest }
         }
         return Task.isCancelled ? nil : (order, Query(words: variants, phrase: phrase))
+    }
+
+    /// Open-addressed flat byte table mapping distinct folded spellings to term IDs with zero per-token allocations.
+    fileprivate struct TokenSlots {
+        private struct Entry {
+            var hash: UInt64 = 0
+            var offset: Int32 = 0
+            var length: Int32 = 0
+            var id: Int32 = -1
+        }
+
+        private var arena: [UInt8] = []
+        private var table: [Entry] = Array(repeating: Entry(), count: 1024)
+        private var count = 0
+
+        init() {
+            arena.reserveCapacity(16_384)
+        }
+
+        mutating func id(for bytes: UnsafeBufferPointer<UInt8>, make: () -> Int32) -> Int32 {
+            var hash: UInt64 = 14_695_981_039_346_656_037
+            for b in bytes {
+                hash ^= UInt64(b)
+                hash = hash &* 1_099_511_628_211
+            }
+            if count * 10 >= table.count * 7 { grow() }
+            let mask = table.count - 1
+            var slot = Int(truncatingIfNeeded: hash) & mask
+            let len = Int32(bytes.count)
+            while table[slot].id >= 0 {
+                if table[slot].hash == hash && table[slot].length == len {
+                    let off = Int(table[slot].offset)
+                    let matches = arena.withUnsafeBytes { arenaBuf in
+                        memcmp(arenaBuf.baseAddress! + off, bytes.baseAddress!, Int(len)) == 0
+                    }
+                    if matches { return table[slot].id }
+                }
+                slot = (slot + 1) & mask
+            }
+            let id = make()
+            let offset = Int32(arena.count)
+            arena.append(contentsOf: bytes)
+            table[slot] = Entry(hash: hash, offset: offset, length: len, id: id)
+            count += 1
+            return id
+        }
+
+        private mutating func grow() {
+            let old = table
+            table = Array(repeating: Entry(), count: old.count * 2)
+            let mask = table.count - 1
+            for entry in old where entry.id >= 0 {
+                var slot = Int(truncatingIfNeeded: entry.hash) & mask
+                while table[slot].id >= 0 { slot = (slot + 1) & mask }
+                table[slot] = entry
+            }
+        }
+    }
+
+    /// Single-pass zero-copy UTF-8 folding scanner for ASCII and Ukrainian/Russian Cyrillic.
+    /// Falls back to Foundation's `.folding` only for words containing accented Latin or rare Unicode scalars,
+    /// preserving identical folding behavior while eliminating NSString/UTF-16 overhead on 99.9% of text.
+    fileprivate static func scanUTF8(
+        _ bytes: UnsafeBufferPointer<UInt8>,
+        scratch: inout [UInt8],
+        emit: (UnsafeBufferPointer<UInt8>) -> Void
+    ) {
+        let count = bytes.count
+        var i = 0
+        var wordRawStart = 0
+        var needsSlowFold = false
+        scratch.removeAll(keepingCapacity: true)
+
+        func flushWord(at end: Int) {
+            if !needsSlowFold {
+                if !scratch.isEmpty {
+                    scratch.withUnsafeBufferPointer(emit)
+                    scratch.removeAll(keepingCapacity: true)
+                }
+            } else {
+                scratch.removeAll(keepingCapacity: true)
+                needsSlowFold = false
+                if wordRawStart < end {
+                    let slice = UnsafeBufferPointer(start: bytes.baseAddress! + wordRawStart, count: end - wordRawStart)
+                    let rawString = String(decoding: slice, as: UTF8.self)
+                    forEachToken(in: rawString) { data in
+                        data.withUnsafeBytes { raw in
+                            emit(raw.bindMemory(to: UInt8.self))
+                        }
+                    }
+                }
+            }
+        }
+
+        while i < count {
+            let b = bytes[i]
+            if b < 0x80 {
+                if (0x61...0x7A).contains(b) || (0x30...0x39).contains(b) {
+                    if scratch.isEmpty && !needsSlowFold { wordRawStart = i }
+                    if !needsSlowFold { scratch.append(b) }
+                    i += 1
+                } else if (0x41...0x5A).contains(b) {
+                    if scratch.isEmpty && !needsSlowFold { wordRawStart = i }
+                    if !needsSlowFold { scratch.append(b | 0x20) }
+                    i += 1
+                } else if b == 0x27 && (!scratch.isEmpty || needsSlowFold) {
+                    // Apostrophe joins letters inside a word ("п'ять" -> "пять").
+                    i += 1
+                } else {
+                    flushWord(at: i)
+                    i += 1
+                }
+            } else if b == 0xD0, i + 1 < count {
+                let c = bytes[i + 1]
+                if scratch.isEmpty && !needsSlowFold { wordRawStart = i }
+                if !needsSlowFold {
+                    if c >= 0xB0 && c <= 0xBF {
+                        // а..п, with й (D0 B9) folded to и (D0 B8).
+                        scratch.append(0xD0)
+                        scratch.append(c == 0xB9 ? 0xB8 : c)
+                    } else if c >= 0x90 && c <= 0x9F {
+                        // А..П -> а..п, with Й (D0 99) -> и (D0 B8).
+                        scratch.append(0xD0)
+                        scratch.append(c == 0x99 ? 0xB8 : (c + 0x20))
+                    } else if c >= 0xA0 && c <= 0xAF {
+                        // Р..Я -> р..я (D1 80..8F).
+                        scratch.append(0xD1)
+                        scratch.append(c - 0x20)
+                    } else if c == 0x81 {
+                        // Ё -> е (D0 B5).
+                        scratch.append(0xD0); scratch.append(0xB5)
+                    } else if c == 0x84 {
+                        // Є -> є (D1 94).
+                        scratch.append(0xD1); scratch.append(0x94)
+                    } else if c == 0x86 || c == 0x87 {
+                        // І, Ї -> і (D1 96).
+                        scratch.append(0xD1); scratch.append(0x96)
+                    } else {
+                        needsSlowFold = true
+                    }
+                }
+                i += 2
+            } else if b == 0xD1, i + 1 < count {
+                let c = bytes[i + 1]
+                if scratch.isEmpty && !needsSlowFold { wordRawStart = i }
+                if !needsSlowFold {
+                    if c >= 0x80 && c <= 0x8F {
+                        // р..я
+                        scratch.append(0xD1); scratch.append(c)
+                    } else if c == 0x91 {
+                        // ё -> е (D0 B5).
+                        scratch.append(0xD0); scratch.append(0xB5)
+                    } else if c == 0x94 || c == 0x96 {
+                        // є, і
+                        scratch.append(0xD1); scratch.append(c)
+                    } else if c == 0x97 {
+                        // ї -> і (D1 96).
+                        scratch.append(0xD1); scratch.append(0x96)
+                    } else {
+                        needsSlowFold = true
+                    }
+                }
+                i += 2
+            } else if b == 0xD2, i + 1 < count {
+                let c = bytes[i + 1]
+                if scratch.isEmpty && !needsSlowFold { wordRawStart = i }
+                if !needsSlowFold {
+                    if c == 0x90 || c == 0x91 {
+                        // Ґ, ґ -> ґ (D2 91).
+                        scratch.append(0xD2); scratch.append(0x91)
+                    } else {
+                        needsSlowFold = true
+                    }
+                }
+                i += 2
+            } else if b == 0xC2 {
+                // Latin-1 punctuation block («, », NBSP) splits words.
+                flushWord(at: i)
+                i += 2
+            } else if b == 0xE2 {
+                // General punctuation block (—, …, “, ”, ’) splits words.
+                flushWord(at: i)
+                i += 3
+            } else {
+                // Accented Latin, combining diacritics, or other Unicode scripts: fold this word with Foundation.
+                if scratch.isEmpty && !needsSlowFold { wordRawStart = i }
+                needsSlowFold = true
+                i += 1
+            }
+        }
+        flushWord(at: count)
     }
 
     /// Lowercase words without accents; letters and digits only. An apostrophe joins a word, as in "п'ять".

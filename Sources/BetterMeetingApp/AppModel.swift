@@ -37,9 +37,15 @@ final class AppModel: ObservableObject {
     @Published private(set) var transcriptionError: Error?
     @Published var completedFolder: URL? {
         didSet {
-            hasCompletedTranscript = completedFolder.map {
-                FileManager.default.fileExists(atPath: $0.appendingPathComponent("transcript.md").path)
-            } ?? false
+            if let folder = completedFolder {
+                if let cached = meetingsByRecency.first(where: { $0.folderURL == folder }) {
+                    hasCompletedTranscript = cached.hasTranscript
+                } else {
+                    hasCompletedTranscript = access(folder.appendingPathComponent("transcript.md").path, F_OK) == 0
+                }
+            } else {
+                hasCompletedTranscript = false
+            }
             updateRetryableMeeting()
         }
     }
@@ -175,6 +181,7 @@ final class AppModel: ObservableObject {
     var quitWhenFinished = false
     private(set) var historySearchTask: Task<Void, Never>?
     private(set) var historyRefreshTask: Task<Void, Never>?
+    private(set) var searchWarmupTask: Task<Void, Never>?
     private var historyRefreshStart = ContinuousClock.now - .seconds(1)
     private var meetingsByRecency: [MeetingHistoryItem] = [] {
         didSet {
@@ -558,6 +565,7 @@ final class AppModel: ObservableObject {
         transcriptionHistory = []
         // Cancel now: a pending search over the old folder must not publish before the new scan.
         historySearchTask?.cancel()
+        searchWarmupTask?.cancel()
         // The cancelled search never reports back, and a failed scan of the new folder starts no new one.
         searchingHistory = false
         refreshHistory()
@@ -605,6 +613,12 @@ final class AppModel: ObservableObject {
             updateFailedTranscriptionFolders { $0.formIntersection(meetings.lazy.map { $0.folderURL.standardizedFileURL }) }
         }
         searchHistory()
+        if !meetings.isEmpty, historyQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !isBusy {
+            searchWarmupTask?.cancel()
+            searchWarmupTask = Task.detached(priority: .background) { [library] in
+                library.warmSearchIndex(for: meetings)
+            }
+        }
     }
 
     private func searchHistory() {
@@ -615,6 +629,7 @@ final class AppModel: ObservableObject {
             if transcriptionHistory != meetingsByRecency { transcriptionHistory = meetingsByRecency }
             return
         }
+        searchWarmupTask?.cancel()
         let meetings = meetingsByRecency
         searchingHistory = true
         historySearchTask = Task.detached(priority: .userInitiated) { [weak self, library] in

@@ -99,6 +99,7 @@ private func stopBackgroundWork(of model: AppModel) {
     if model.detectsMeetings { model.detectsMeetings = false }
     model.modelPreparationTask?.cancel()
     model.modelDownloadTask?.cancel()
+    model.searchWarmupTask?.cancel()
     model.cancelModelUnload()
     model.processing.task?.cancel()
 }

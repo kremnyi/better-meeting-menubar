@@ -42,7 +42,7 @@ final class AudioOnlyRecording: @unchecked Sendable {
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
                 AVSampleRateKey: 48_000,
                 AVNumberOfChannelsKey: type == .microphone ? 1 : 2,
-                AVEncoderBitRateKey: 128_000
+                AVEncoderBitRateKey: type == .microphone ? 48_000 : 64_000
             ])
             input.expectsMediaDataInRealTime = true
             guard writer.canAdd(input) else { throw RecorderError.audioWrite }

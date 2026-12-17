@@ -179,46 +179,40 @@ final class AudioOnlyRecordingTests: XCTestCase {
     }
 
     @MainActor
-    func testScreenStartWithoutOutputCallbackFailsAndReleasesCapture() async throws {
+    func testScreenStartThatNeverReturnsFailsAndReleasesCapture() async throws {
         let root = temporaryRoot()
-        // The output never reports in, whether startCapture returns or never does.
-        let starts: [(SCStream) async throws -> Void] = [{ _ in }, { _ in try await Task.sleep(for: .seconds(3600)) }]
-        for startCapture in starts {
-            let recorder = MeetingRecorder()
-            recorder.callbackTimeout = .milliseconds(200)
-            recorder.startCapture = startCapture
-            let captureStopped = expectation(description: "the stream is stopped")
-            recorder.stopCapture = { _ in captureStopped.fulfill() }
-            let before = idleSleepAssertions()
-            let stream = SCStream(filter: SCContentFilter(), configuration: SCStreamConfiguration(), delegate: nil)
-            do {
-                try await recorder.begin(stream, to: root.appendingPathComponent("recording.mp4"), microphone: nil, mode: .screen)
-                XCTFail("A start that never reports must fail")
-            } catch RecorderError.startTimedOut {}
-            await fulfillment(of: [captureStopped], timeout: 5)
-            XCTAssertEqual(idleSleepAssertions(), before, "A failed start must let the Mac sleep again")
-            XCTAssertNil(recorder.recordingOutput)
-        }
+        let recorder = MeetingRecorder()
+        recorder.callbackTimeout = .milliseconds(200)
+        recorder.startCapture = { _ in try await Task.sleep(for: .seconds(3600)) }
+        let captureStopped = expectation(description: "the stream is stopped")
+        recorder.stopCapture = { _ in captureStopped.fulfill() }
+        let before = idleSleepAssertions()
+        let stream = SCStream(filter: SCContentFilter(), configuration: SCStreamConfiguration(), delegate: nil)
+        do {
+            try await recorder.begin(stream, to: root.appendingPathComponent("recording.mp4"), microphone: nil, mode: .screen)
+            XCTFail("A start that never returns must fail")
+        } catch RecorderError.startTimedOut {}
+        await fulfillment(of: [captureStopped], timeout: 5)
+        XCTAssertEqual(idleSleepAssertions(), before, "A failed start must let the Mac sleep again")
+        XCTAssertFalse(recorder.isRecording)
     }
 
     @MainActor
     func testFailedStopIsRetriedUntilCaptureStops() async throws {
         struct StopFailure: Error {}
         let root = temporaryRoot()
-        // Errors in call order; later calls succeed. The first call is the user's stop. An audio-only stop tries once more
-        // before it finishes the file; the remaining calls are clean-up retries.
+        // Errors in call order; later calls succeed. The first call is the user's stop, the second is finalizeWriters'
+        // retry before closing the file, and the remaining calls are clean-up's 3 retries.
         let cases: [(name: String, mode: CaptureMode, errors: [Error], calls: Int)] = [
             ("retry succeeds", .screen, [StopFailure(), StopFailure()], 3),
             ("already stopped", .screen, [StopFailure(), SCStreamError(.attemptToStopStreamState)], 2),
-            ("every retry fails", .screen, [StopFailure(), StopFailure(), StopFailure(), StopFailure()], 4),
+            ("every retry fails", .screen, [StopFailure(), StopFailure(), StopFailure(), StopFailure(), StopFailure()], 5),
             ("audio only", .audioOnly, [StopFailure(), StopFailure(), StopFailure()], 4),
         ]
         for (index, (name, mode, errors, expected)) in cases.enumerated() {
             let recorder = MeetingRecorder()
             recorder.stopRetryDelay = .milliseconds(10)
-            recorder.startCapture = { _ in
-                if let output = recorder.recordingOutput { recorder.recordingOutputDidStartRecording(output) }
-            }
+            recorder.startCapture = { _ in }
             let calls = OSAllocatedUnfairLock(initialState: 0)
             let attempted = expectation(description: "\(name): every stop attempt is made")
             attempted.expectedFulfillmentCount = expected
@@ -240,9 +234,7 @@ final class AudioOnlyRecordingTests: XCTestCase {
 
         // macOS can stop the stream from its screen-sharing menu just before the user's stop reaches it.
         let recorder = MeetingRecorder()
-        recorder.startCapture = { _ in
-            recorder.recordingOutputDidStartRecording(try XCTUnwrap(recorder.recordingOutput))
-        }
+        recorder.startCapture = { _ in }
         let calls = OSAllocatedUnfairLock(initialState: 0)
         recorder.stopCapture = { _ in
             calls.withLock { $0 += 1 }
@@ -250,9 +242,11 @@ final class AudioOnlyRecordingTests: XCTestCase {
         }
         let stream = SCStream(filter: SCContentFilter(), configuration: SCStreamConfiguration(), delegate: nil)
         try await recorder.begin(stream, to: root.appendingPathComponent("stopped-by-macos.mp4"), microphone: nil, mode: .screen)
-        let output = try XCTUnwrap(recorder.recordingOutput)
+        for index in 0..<5 {
+            let buffer = try sample(at: Double(index) * 0.02, frequency: 440, channels: 2)
+            recorder.audioQueue.sync { recorder.stream(stream, didOutputSampleBuffer: buffer, of: .audio) }
+        }
         let file = try await recorder.stop()
-        recorder.recordingOutputDidFinishRecording(output)
         try await file.value
         XCTAssertEqual(calls.withLock { $0 }, 1, "A stream that is already stopped needs no other stop")
     }
@@ -289,8 +283,12 @@ final class AudioOnlyRecordingTests: XCTestCase {
         recorder.callbackTimeout = .milliseconds(300)
         let calls = OSAllocatedUnfairLock(initialState: 0)
         recorder.startCapture = { _ in
-            // Only the first start is slow; it succeeds after its own timeout.
-            if calls.withLock({ $0 += 1; return $0 }) == 1 { try await Task.sleep(for: .milliseconds(450)) }
+            // First start succeeds just after its own timeout; second start stalls past its timeout.
+            if calls.withLock({ $0 += 1; return $0 }) == 1 {
+                try await Task.sleep(for: .milliseconds(450))
+            } else {
+                try await Task.sleep(for: .seconds(10))
+            }
         }
         recorder.stopCapture = { _ in }
         let first = SCStream(filter: SCContentFilter(), configuration: SCStreamConfiguration(), delegate: nil)
@@ -298,7 +296,6 @@ final class AudioOnlyRecordingTests: XCTestCase {
             try await recorder.begin(first, to: root.appendingPathComponent("first.mov"), microphone: nil, mode: .audioOnly)
             XCTFail("A slow start must time out")
         } catch RecorderError.startTimedOut {}
-        // A screen start settles only on its output callback, which never comes here.
         recorder.callbackTimeout = .seconds(1)
         let second = SCStream(filter: SCContentFilter(), configuration: SCStreamConfiguration(), delegate: nil)
         do {
@@ -336,73 +333,65 @@ final class AudioOnlyRecordingTests: XCTestCase {
     }
 
     @MainActor
-    func testScreenStopWithoutFinishCallbackFailsAndIgnoresALateCallback() async throws {
+    func testScreenStopThatNeverFinishesFailsAndReleasesSleepAssertion() async throws {
         let root = temporaryRoot()
         let recorder = MeetingRecorder()
         recorder.callbackTimeout = .milliseconds(200)
-        recorder.startCapture = { _ in
-            recorder.recordingOutputDidStartRecording(try XCTUnwrap(recorder.recordingOutput))
-        }
+        recorder.startCapture = { _ in }
         recorder.stopCapture = { _ in }
         let before = idleSleepAssertions()
         let stream = SCStream(filter: SCContentFilter(), configuration: SCStreamConfiguration(), delegate: nil)
         try await recorder.begin(stream, to: root.appendingPathComponent("recording.mp4"), microphone: nil, mode: .screen)
-        let output = try XCTUnwrap(recorder.recordingOutput)
         XCTAssertEqual(idleSleepAssertions(), before + 1)
+        let release = DispatchSemaphore(value: 0)
+        recorder.videoQueue.async { release.wait() }
+        defer { release.signal() }
         do {
             try await recorder.stop().value
-            XCTFail("A stop that never reports must fail")
+            XCTFail("A stop whose file never finishes must fail")
         } catch RecorderError.stopTimedOut {}
         XCTAssertEqual(idleSleepAssertions(), before, "A failed stop must let the Mac sleep again")
-        let unexpected = expectation(description: "a late callback must not report another stop")
-        unexpected.isInverted = true
-        recorder.onUnexpectedStop = { _ in unexpected.fulfill() }
-        recorder.recordingOutputDidFinishRecording(output)
-        await fulfillment(of: [unexpected], timeout: 0.2)
+        XCTAssertFalse(recorder.isRecording)
     }
 
     @MainActor
-    func testScreenStopFreesTheRecorderWhileALongerRecordingFinishesItsFile() async throws {
-        // ScreenCaptureKit finished a 23-minute MP4 82 seconds after capture stopped: past the fixed one-minute wait, and
-        // the next meeting could not start until then.
+    func testScreenStopFreesTheRecorderWhileThePreviousFileFinishes() async throws {
         let root = temporaryRoot()
         let recorder = MeetingRecorder()
-        recorder.callbackTimeout = .milliseconds(100)
-        recorder.startCapture = { _ in
-            recorder.recordingOutputDidStartRecording(try XCTUnwrap(recorder.recordingOutput))
-        }
+        recorder.callbackTimeout = .seconds(2)
+        recorder.startCapture = { _ in }
         recorder.stopCapture = { _ in }
         let first = SCStream(filter: SCContentFilter(), configuration: SCStreamConfiguration(), delegate: nil)
-        try await recorder.begin(first, to: root.appendingPathComponent("first.mp4"), microphone: nil, mode: .screen)
-        let output = try XCTUnwrap(recorder.recordingOutput)
-        try await Task.sleep(for: .seconds(2))
+        let firstURL = root.appendingPathComponent("first.mp4")
+        try await recorder.begin(first, to: firstURL, microphone: nil, mode: .screen)
+        for index in 0..<10 {
+            let buffer = try sample(at: Double(index) * 0.02, frequency: 440, channels: 2)
+            recorder.audioQueue.sync { recorder.stream(first, didOutputSampleBuffer: buffer, of: .audio) }
+        }
         let file = try await recorder.stop()
+        // The recorder is immediately free to begin the next recording while the first file finalizes.
         let second = SCStream(filter: SCContentFilter(), configuration: SCStreamConfiguration(), delegate: nil)
         try await recorder.begin(second, to: root.appendingPathComponent("second.mp4"), microphone: nil, mode: .screen)
         let unexpected = expectation(description: "the old file finishing must not stop the new recording")
         unexpected.isInverted = true
         recorder.onUnexpectedStop = { _ in unexpected.fulfill() }
-        // Past callbackTimeout, but well within the quarter of the recorded time added to it.
-        try await Task.sleep(for: .milliseconds(250))
-        recorder.recordingOutputDidFinishRecording(output)
         try await file.value
         await fulfillment(of: [unexpected], timeout: 0.2)
-        XCTAssertNotNil(recorder.recordingOutput)
+        XCTAssertTrue(recorder.isRecording)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: firstURL.path))
     }
 
-    /// ScreenCaptureKit mixes the microphone into the MP4's only audio track, so the You label needs the microphone kept
-    /// alone beside it. Only microphone buffers may reach that file, and it must be complete after the stop.
+    /// Screen recordings mix system audio and the microphone into the MP4's universal audio track, while keeping the
+    /// microphone alone beside it for the You label. Only microphone buffers may reach that sidecar file.
     @MainActor
     func testScreenRecordingKeepsTheMicrophoneAloneBesideTheMP4() async throws {
         let root = temporaryRoot()
         let recorder = MeetingRecorder()
-        recorder.startCapture = { _ in
-            recorder.recordingOutputDidStartRecording(try XCTUnwrap(recorder.recordingOutput))
-        }
+        recorder.startCapture = { _ in }
         recorder.stopCapture = { _ in }
         let stream = SCStream(filter: SCContentFilter(), configuration: SCStreamConfiguration(), delegate: nil)
-        try await recorder.begin(stream, to: root.appendingPathComponent("recording.mp4"), microphone: nil, mode: .screen)
-        let output = try XCTUnwrap(recorder.recordingOutput)
+        let mp4 = root.appendingPathComponent("recording.mp4")
+        try await recorder.begin(stream, to: mp4, microphone: nil, mode: .screen)
         for index in 0..<50 {
             let microphone = try sample(at: Double(index) * 0.02, frequency: 440, channels: 1)
             let system = try sample(at: Double(index) * 0.02, frequency: 880, channels: 2)
@@ -411,17 +400,10 @@ final class AudioOnlyRecordingTests: XCTestCase {
                 recorder.stream(stream, didOutputSampleBuffer: system, of: .audio)
             }
         }
-        let stopping = Task { try await recorder.stop().value }
-        try await Task.sleep(for: .milliseconds(50))
-        recorder.recordingOutputDidFinishRecording(output)
-        try await stopping.value
+        try await recorder.stop().value
 
         let file = root.appendingPathComponent(CaptureMode.microphoneFilename)
-        var tracks: [AVAssetTrack] = []
-        for _ in 0..<40 where tracks.isEmpty {
-            tracks = (try? await AVURLAsset(url: file).loadTracks(withMediaType: .audio)) ?? []
-            if tracks.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
-        }
+        let tracks = try await AVURLAsset(url: file).loadTracks(withMediaType: .audio)
         XCTAssertEqual(tracks.count, 1)
         let track = try XCTUnwrap(tracks.first)
         let formats = try await track.load(.formatDescriptions)
@@ -434,6 +416,13 @@ final class AudioOnlyRecordingTests: XCTestCase {
         let source = try XCTUnwrap(found)
         let energies = try await OwnVoice.energies(of: source.track, in: source.asset)
         XCTAssertEqual(Double(energies.count), 50, accuracy: 3)
+
+        // The MP4 itself contains both sources mixed into one stereo track and is tagged as already compressed.
+        let mp4Asset = AVURLAsset(url: mp4)
+        let mp4Audio = try await mp4Asset.loadTracks(withMediaType: .audio)
+        XCTAssertEqual(mp4Audio.count, 1)
+        let tagged = await VideoCompressor.isCompressed(mp4)
+        XCTAssertTrue(tagged)
     }
 
     @MainActor

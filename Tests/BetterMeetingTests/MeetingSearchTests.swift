@@ -147,4 +147,18 @@ final class MeetingSearchTests: XCTestCase {
         print("search 60 meetings x ~18000 words: cold \(cold), seven warm queries \(warm)")
         XCTAssertLessThan(warm, .seconds(1.5), "Seven keystrokes over a cached index; a re-tokenizing search takes seconds")
     }
+
+    func testParallelLibraryScanAndBackgroundSearchWarmup() throws {
+        var created: [MeetingHistoryItem] = []
+        for index in 0..<12 {
+            created.append(try make("Sync \(index)", ["Agenda item \(index) budget review"], day: index))
+        }
+        let scanned = try library.meetings(in: root)
+        XCTAssertEqual(scanned.count, 12)
+        XCTAssertEqual(scanned.first?.title, "Sync 11", "Parallel scan must keep newest-first order")
+        XCTAssertTrue(scanned.allSatisfy { $0.totalBytes > 0 }, "Folder sizes measured outside lock must be populated")
+
+        library.warmSearchIndex(for: scanned)
+        XCTAssertEqual(library.search(scanned, query: "agenda item 7").map(\.title), ["Sync 7"])
+    }
 }

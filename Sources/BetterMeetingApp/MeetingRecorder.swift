@@ -35,11 +35,13 @@ struct RecordingAudioHealth {
 }
 
 @MainActor
-final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, SCStreamOutput {
+final class MeetingRecorder: NSObject, SCStreamDelegate, SCStreamOutput {
     private struct AudioState: Sendable {
         var stream: ObjectIdentifier?
-        // Audio-only records both sources. A screen recording only needs a separate microphone track.
+        // Audio-only records both sources here. A screen recording keeps only the separate microphone sidecar here.
         var writer: AudioOnlyRecording?
+        // Screen recordings write video + mixed audio directly to a fragmented VFR HEVC MP4.
+        var screenWriter: ScreenRecording?
         var levels: [SCStreamOutputType: Level] = [:]
         var detected = false
         /// When the microphone last fell below the meter's floor and stayed there.
@@ -72,15 +74,14 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
     nonisolated var hasDetectedAudio: Bool { audio.withLock { $0.detected } }
 
     private var stream: SCStream?
-    private(set) var recordingOutput: SCRecordingOutput?
-    private var finalizingAudio = false
+    private var captureMode: CaptureMode = .screen
+    var isRecording: Bool { stream != nil }
+    private var finalizing = false
     private var microphone: AVCaptureDevice?
     private var startContinuation: CheckedContinuation<Void, Error>?
     private var stopContinuation: CheckedContinuation<Task<Void, Error>, Error>?
     private var startCaptureTask: Task<Void, Never>?
     private var startTimeoutTask: Task<Void, Never>?
-    // Screen recordings whose capture has stopped while ScreenCaptureKit still finishes the file.
-    private var savingFiles: [ObjectIdentifier: (output: SCRecordingOutput, done: AsyncThrowingStream<Void, Error>.Continuation)] = [:]
     private var starting = false
     private var captureStopped = false
     private var recordingStarted: ContinuousClock.Instant?
@@ -88,20 +89,19 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
     private var sleepActivity: NSObjectProtocol?
     var startCapture: (SCStream) async throws -> Void = { try await $0.startCapture() }
     var stopCapture: (SCStream) async throws -> Void = { try await $0.stopCapture() }
-    // ScreenCaptureKit normally reports a recording output within a second. A minute is far beyond that, so only a callback
-    // that will never come ends the wait.
+    // Starting capture normally returns within a second. A minute is far beyond that, so only a stalled start times out.
     var callbackTimeout: Duration = .seconds(60)
     // Clean-up waits this long before a second stop attempt, and twice as long before the third.
     var stopRetryDelay: Duration = .seconds(2)
     private static let log = Logger(subsystem: "com.kremnyi.bettermeeting", category: "MeetingRecorder")
-    // ScreenCaptureKit finishes the MP4 only after capture stops, and the time grows with its length: a 23-minute recording
-    // took 82 seconds. The file wait adds a quarter of the recorded time to callbackTimeout.
+    // Fragmented MP4/MOV finishes in milliseconds, while keeping generous headroom for an audio backlog on slow drives.
     private var stopTimeout: Duration {
         callbackTimeout + (recordingStarted.map { $0.duration(to: .now) } ?? .zero) / 4
     }
-    // Audio buffers stay on audioQueue so the main thread is not woken for each one.
+    // Audio and video buffers stay off the main thread.
     private nonisolated let audio = OSAllocatedUnfairLock(initialState: AudioState())
     nonisolated let audioQueue = DispatchQueue(label: "com.kremnyi.bettermeeting.audio-levels", qos: .userInitiated)
+    nonisolated let videoQueue = DispatchQueue(label: "com.kremnyi.bettermeeting.screen-video", qos: .userInitiated)
 
     nonisolated func audioLevel(microphone: Bool) -> Double {
         let type: SCStreamOutputType = microphone ? .microphone : .audio
@@ -179,7 +179,7 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
             ),
             resolution: resolution, quality: quality
         )
-        configuration.queueDepth = 3
+        configuration.queueDepth = mode == .screen ? 5 : 3
         configuration.showsCursor = false
         configuration.capturesAudio = true
         configuration.excludesCurrentProcessAudio = true
@@ -188,34 +188,52 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
         configuration.captureMicrophone = true
         configuration.microphoneCaptureDeviceID = microphone.uniqueID
 
-        if mode == .audioOnly {
+        if mode == .screen {
+            // NV12 feeds Apple's hardware HEVC encoder directly with 2.6x less memory bandwidth than BGRA.
+            configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        } else {
             configuration.width = 2
             configuration.height = 2
             configuration.minimumFrameInterval = CMTime(seconds: 1, preferredTimescale: 1)
         }
         watchesQuietMicrophone = microphone.transportType == Int32(bitPattern: kAudioDeviceTransportTypeBuiltIn)
-        try await begin(SCStream(filter: filter, configuration: configuration, delegate: self),
-                        to: outputURL, microphone: microphone, mode: mode)
+        let videoSize = CGSize(width: configuration.width, height: configuration.height)
+        try await begin(
+            SCStream(filter: filter, configuration: configuration, delegate: self),
+            to: outputURL, microphone: microphone, mode: mode,
+            videoSize: videoSize, frameRate: Float(quality.rawValue)
+        )
     }
 
-    func begin(_ stream: SCStream, to outputURL: URL, microphone: AVCaptureDevice?, mode: CaptureMode) async throws {
+    func begin(
+        _ stream: SCStream, to outputURL: URL, microphone: AVCaptureDevice?, mode: CaptureMode,
+        videoSize: CGSize = CGSize(width: 1280, height: 720), frameRate: Float = 10
+    ) async throws {
         let streamID = ObjectIdentifier(stream)
         let writer: AudioOnlyRecording?
+        let screenWriter: ScreenRecording?
         try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
         try stream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: audioQueue)
         if mode == .screen {
-            let outputConfiguration = SCRecordingOutputConfiguration()
-            outputConfiguration.outputURL = outputURL
-            outputConfiguration.outputFileType = .mp4
-            outputConfiguration.videoCodecType = outputConfiguration.availableVideoCodecTypes.contains(.hevc)
-                ? .hevc : .h264
-            let output = SCRecordingOutput(configuration: outputConfiguration, delegate: self)
-            try stream.addRecordingOutput(output)
-            recordingOutput = output
+            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
+            var screenSettings = ScreenRecording.Settings()
+            screenSettings.frameRate = frameRate
+            screenWriter = try ScreenRecording(
+                to: outputURL,
+                width: Int(videoSize.width),
+                height: Int(videoSize.height),
+                settings: screenSettings
+            ) { [weak self] error in
+                Task { @MainActor [weak self] in
+                    guard self?.stream.map(ObjectIdentifier.init) == streamID else { return }
+                    self?.finishCapture(with: error)
+                }
+            }
             let microphoneURL = outputURL.deletingLastPathComponent().appendingPathComponent(CaptureMode.microphoneFilename)
             // Sidecar failure only loses the You label. It must not stop screen recording.
             writer = try? AudioOnlyRecording(to: microphoneURL, queue: audioQueue, types: [.microphone]) { _ in }
         } else {
+            screenWriter = nil
             writer = try AudioOnlyRecording(to: outputURL, queue: audioQueue) { [weak self] error in
                 Task { @MainActor [weak self] in
                     guard self?.stream.map(ObjectIdentifier.init) == streamID else { return }
@@ -224,19 +242,19 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
             }
         }
 
-        audio.withLock { $0 = AudioState(stream: streamID, writer: writer) }
+        audio.withLock { $0 = AudioState(stream: streamID, writer: writer, screenWriter: screenWriter) }
         self.stream = stream
+        self.captureMode = mode
         self.microphone = microphone
         if sleepActivity == nil {
             sleepActivity = ProcessInfo.processInfo.beginActivity(
                 options: [.userInitiated, .idleSystemSleepDisabled], reason: "Recording a meeting")
         }
-        finalizingAudio = false
+        finalizing = false
         captureStopped = false
 
         try await withCheckedThrowingContinuation { continuation in
             startContinuation = continuation
-            // A screen recording starts only when its output reports in; without that report the start would wait forever.
             startTimeoutTask = Task {
                 try? await Task.sleep(for: callbackTimeout)
                 guard !Task.isCancelled else { return }
@@ -246,7 +264,7 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
                 do {
                     try await startCapture(stream)
                     // A start that timed out can finish late; its result must not settle a later session.
-                    if mode == .audioOnly, self.stream === stream { finishStart(with: .success(())) }
+                    if self.stream === stream { finishStart(with: .success(())) }
                 } catch {
                     if self.stream === stream { finishStart(with: .failure(error)) }
                 }
@@ -280,42 +298,48 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
                     // macOS can stop the stream from its screen-sharing menu just before this stop reaches it.
                     do { try await stopCapture(stream) } catch let error where Self.isAlreadyStopped(error) {}
                     guard stream === self.stream, stopContinuation != nil else { return }
-                    if let output = recordingOutput {
-                        // The stream is already stopped, so the next recording can start while ScreenCaptureKit finishes
-                        // this file. A missing finish callback fails only the file wait; the recording stays in its folder.
-                        finishStop(with: .success(()), file: savingFile(of: output))
+                    if captureMode == .screen {
+                        // Capture is stopped, so free the recorder immediately while the fragmented MP4 and
+                        // microphone sidecar finish in the returned task.
+                        let limit = stopTimeout
+                        let (screenWriter, microphoneWriter) = audio.withLock { state in
+                            (state.screenWriter.take(), state.writer.take())
+                        }
+                        let file = finishScreenFiles(screen: screenWriter, microphone: microphoneWriter, timeout: limit)
+                        finishStop(with: .success(()), file: file)
                     } else {
-                        finalizeAudio(error: nil)
+                        finalizeWriters(error: nil)
                     }
                 } catch {
                     // Clean-up may still need to stop a capture that failed to stop here.
                     guard stream === self.stream, stopContinuation != nil else { return }
                     captureStopped = false
-                    // Cancelling the audio writer would delete the file; finishing it keeps what was recorded.
-                    if recordingOutput == nil { finalizeAudio(error: error) }
-                    else { finishStop(with: .failure(error)) }
+                    // Cancelling the writer would delete the file; finishing it keeps what was recorded.
+                    finalizeWriters(error: error)
                 }
             }
         }
     }
 
-    nonisolated func recordingOutputDidStartRecording(_ recordingOutput: SCRecordingOutput) {
-        Task { @MainActor in
-            guard recordingOutput === self.recordingOutput else { return }
-            finishStart(with: .success(()))
-        }
-    }
-
     nonisolated func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .audio || type == .microphone else { return }
         let streamID = ObjectIdentifier(stream)
+        if type == .screen {
+            let (active, screenWriter) = audio.withLock { ($0.stream, $0.screenWriter) }
+            guard active == streamID else { return }
+            screenWriter?.appendVideo(sampleBuffer)
+            return
+        }
+        guard type == .audio || type == .microphone else { return }
         let now = ContinuousClock.now
         guard sampleBuffer.isValid, CMSampleBufferDataIsReady(sampleBuffer),
               sampleBuffer.formatDescription != nil else { return }
         // A late sample must never be appended to the next stream's writer.
-        let (active, writer, last) = audio.withLock { ($0.stream, $0.writer, $0.levels[type]?.time) }
+        let (active, writer, screenWriter, last) = audio.withLock {
+            ($0.stream, $0.writer, $0.screenWriter, $0.levels[type]?.time)
+        }
         guard active == streamID else { return }
         writer?.append(sampleBuffer, type: type)
+        screenWriter?.appendAudio(sampleBuffer, type: type)
         if let last, last.duration(to: now) < .milliseconds(100) { return }
         guard let reading = Self.meterReading(sampleBuffer) else { return }
         recordLevel(reading.level, type: type, at: now, digitalSilence: reading.digitalSilence, stream: streamID)
@@ -396,14 +420,6 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
         return (min(1, max(0, (20 * log10(Double(peakRMS)) + 60) / 60)), false)
     }
 
-    nonisolated func recordingOutputDidFinishRecording(_ recordingOutput: SCRecordingOutput) {
-        Task { @MainActor in settleFile(of: recordingOutput, with: nil) }
-    }
-
-    nonisolated func recordingOutput(_ recordingOutput: SCRecordingOutput, didFailWithError error: any Error) {
-        Task { @MainActor in settleFile(of: recordingOutput, with: error) }
-    }
-
     nonisolated func stream(_ stream: SCStream, didStopWithError error: any Error) {
         Task { @MainActor in
             guard stream === self.stream else { return }
@@ -412,7 +428,6 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
             let code = SCStreamError.Code(rawValue: nsError.code)
             let wasStoppedIntentionally = nsError.domain == SCStreamErrorDomain
                 && (code == .userStopped || code == .systemStoppedStream)
-            // A stop from the macOS screen-sharing menu may never deliver the recording-output callback, so hand the recording off now.
             if wasStoppedIntentionally, startContinuation == nil {
                 if stopContinuation == nil { finishCapture(with: nil) }
             } else {
@@ -424,10 +439,8 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
     private func finishCapture(with error: Error?) {
         if let error, startContinuation != nil {
             finishStart(with: .failure(error))
-        } else if recordingOutput == nil {
-            finalizeAudio(error: error)
         } else {
-            settleStop(with: error)
+            finalizeWriters(error: error)
         }
     }
 
@@ -440,22 +453,56 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
         }
     }
 
-    private func finalizeAudio(error: Error?) {
-        guard !finalizingAudio, let recording = audio.withLock({ $0.writer }) else { return }
-        finalizingAudio = true
+    private func finishScreenFiles(
+        screen: ScreenRecording?, microphone: AudioOnlyRecording?, timeout: Duration
+    ) -> Task<Void, Error> {
+        let audioQueue = self.audioQueue
+        let videoQueue = self.videoQueue
+        return Task {
+            let work = Task {
+                await withCheckedContinuation { continuation in videoQueue.async { continuation.resume() } }
+                await withCheckedContinuation { continuation in audioQueue.async { continuation.resume() } }
+                if let microphone { try? await microphone.finish() }
+                if let screen { try await screen.finish() }
+            }
+            switch await Self.wait(for: work, atMost: timeout) {
+            case .success: return
+            case .failure(let error): throw error
+            case nil: throw RecorderError.stopTimedOut
+            }
+        }
+    }
+
+    private func finalizeWriters(error: Error?) {
+        guard !finalizing else { return }
+        let (writer, screenWriter) = audio.withLock { ($0.writer, $0.screenWriter) }
+        guard writer != nil || screenWriter != nil else {
+            settleStop(with: error)
+            return
+        }
+        finalizing = true
         Task {
             if error != nil, !captureStopped, let stream {
                 captureStopped = true
                 // Clean-up retries a stop that failed here.
                 do { try await stopCapture(stream) } catch { captureStopped = Self.isAlreadyStopped(error) }
             }
-            // The capture queue can still hold its last buffers when capture ends. A writer or queue that never
+            // Capture queues can still hold their last buffers when capture ends. A writer or queue that never
             // answers must not hold the stop forever.
-            let finishTask = Task { [audioQueue] in
+            let finishTask = Task { [audioQueue, videoQueue] in
+                await withCheckedContinuation { continuation in
+                    videoQueue.async { continuation.resume() }
+                }
                 await withCheckedContinuation { continuation in
                     audioQueue.async { continuation.resume() }
                 }
-                try await recording.finish()
+                if let screenWriter {
+                    // Sidecar failure only loses the You label; never override the primary video result.
+                    if let writer { try? await writer.finish() }
+                    try await screenWriter.finish()
+                } else if let writer {
+                    try await writer.finish()
+                }
             }
             var failure = error
             switch await Self.wait(for: finishTask, atMost: stopTimeout) {
@@ -463,8 +510,11 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
             case .failure(let writeError): failure = failure ?? writeError
             case nil:
                 failure = failure ?? RecorderError.stopTimedOut
-                // cleanUp would cancel the writer and delete the file; the late finish keeps what was recorded.
-                audio.withLock { $0.writer = nil }
+                // cleanUp would cancel the writers and delete the file; the late finish keeps what was recorded.
+                audio.withLock { state in
+                    state.writer = nil
+                    state.screenWriter = nil
+                }
             }
             settleStop(with: failure)
         }
@@ -486,52 +536,19 @@ final class MeetingRecorder: NSObject, SCRecordingOutputDelegate, SCStreamDelega
         continuation.resume(with: result.map { file })
     }
 
-    private func savingFile(of output: SCRecordingOutput) -> Task<Void, Error> {
-        let (finished, done) = AsyncThrowingStream<Void, Error>.makeStream()
-        savingFiles[ObjectIdentifier(output)] = (output, done)
-        let limit = stopTimeout
-        let timeout = Task { [weak self] in
-            try? await Task.sleep(for: limit)
-            guard !Task.isCancelled else { return }
-            self?.settleFile(of: output, with: RecorderError.stopTimedOut)
-        }
-        return Task {
-            defer { timeout.cancel() }
-            for try await _ in finished {}
-        }
-    }
-
-    private func settleFile(of output: SCRecordingOutput, with error: Error?) {
-        if output === recordingOutput {
-            finishCapture(with: error)
-        } else {
-            savingFiles.removeValue(forKey: ObjectIdentifier(output))?.done.finish(throwing: error)
-        }
-    }
-
     private func cleanUp() {
         let previousStream = captureStopped ? nil : stream
-        let writer = audio.withLock { state in
+        let (writer, screenWriter) = audio.withLock { state in
             state.stream = nil
             state.levels.removeAll()
-            return state.writer.take()
+            return (state.writer.take(), state.screenWriter.take())
         }
-        if let writer {
-            // Only the screen recording's separate microphone file still needs to finish.
-            if recordingOutput != nil, recordingStarted != nil {
-                Task { [audioQueue] in
-                    await withCheckedContinuation { continuation in audioQueue.async { continuation.resume() } }
-                    try? await writer.finish()
-                }
-            } else {
-                writer.cancel()
-            }
-        }
+        writer?.cancel()
+        screenWriter?.cancel()
         captureStopped = false
         recordingStarted = nil
         startTimeoutTask.take()?.cancel()
         stream = nil
-        recordingOutput = nil
         microphone = nil
         if let activity = sleepActivity.take() { ProcessInfo.processInfo.endActivity(activity) }
         let startTask = startCaptureTask.take()

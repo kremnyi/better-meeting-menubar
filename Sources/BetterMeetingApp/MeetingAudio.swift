@@ -1,3 +1,4 @@
+import Accelerate
 @preconcurrency import AVFoundation
 import Foundation
 import os
@@ -209,40 +210,99 @@ final class MeetingAudio: Sendable {
             }
             return samples
         }
-        guard let chunk = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: Constants.defaultAudioReadFrameSize),
-              let chunkData = chunk.floatChannelData else { throw AudioExtractionError.cannotCreateExporter }
-        // WhisperKit resamples each 10-minute window of its m4a decode alone; flush at the same frames so the samples match.
+        guard let monoFormat = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1),
+              let outputFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1),
+              let converter = AVAudioConverter(from: monoFormat, to: outputFormat),
+              let mono = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: Constants.defaultAudioReadFrameSize),
+              let monoData = mono.floatChannelData?[0] else {
+            throw AudioExtractionError.cannotCreateExporter
+        }
+        let maxOutFrames = AVAudioFrameCount((sampleRate * Double(Constants.defaultAudioReadFrameSize) / rate).rounded(.up)) + 16
+        guard let resampled = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: maxOutFrames),
+              let resampledData = resampled.floatChannelData?[0] else {
+            throw AudioExtractionError.cannotCreateExporter
+        }
+        // WhisperKit resamples each 10-minute window of its m4a decode alone; flush and reset at the same frames.
         let window = AVAudioFramePosition(600 * rate)
         var position: AVAudioFramePosition = 0
-        func flush() throws {
-            guard chunk.frameLength > 0 else { return }
-            defer { chunk.frameLength = 0 }
-            guard let mono = AudioProcessor.convertToMono(chunk, mode: .sumChannels(nil)),
-                  let resampled = AudioProcessor.resampleAudio(fromBuffer: mono, toSampleRate: sampleRate, channelCount: 1),
-                  let data = resampled.floatChannelData
-            else { throw AudioExtractionError.cannotCreateExporter }
-            samples.append(contentsOf: UnsafeBufferPointer(start: data[0], count: Int(resampled.frameLength)))
+        var maxOriginalPeak: Float = 0
+        func flush(resetConverter: Bool) throws {
+            guard mono.frameLength > 0 else {
+                if resetConverter { converter.reset() }
+                return
+            }
+            defer {
+                mono.frameLength = 0
+                maxOriginalPeak = 0
+                if resetConverter { converter.reset() }
+            }
+            if channels > 1 {
+                // Match WhisperKit's AudioProcessor.convertToMono(.sumChannels(nil)) peak preservation.
+                var monoPeak: Float = 0
+                vDSP_maxmgv(monoData, 1, &monoPeak, vDSP_Length(mono.frameLength))
+                var scale = maxOriginalPeak / max(monoPeak, 0.0001)
+                vDSP_vsmul(monoData, 1, &scale, monoData, 1, vDSP_Length(mono.frameLength))
+            }
+            if rate == sampleRate {
+                samples.append(contentsOf: UnsafeBufferPointer(start: monoData, count: Int(mono.frameLength)))
+                return
+            }
+            let expected = max(1, (sampleRate * Double(mono.frameLength) / rate).rounded(.toNearestOrEven))
+            resampled.frameLength = 0
+            var supplied = false
+            var conversionError: NSError?
+            let status = converter.convert(to: resampled, error: &conversionError) { _, outStatus in
+                if supplied {
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                supplied = true
+                outStatus.pointee = .haveData
+                return mono
+            }
+            if status == .error, let conversionError { throw conversionError }
+            let produced = min(Int(resampled.frameLength), Int(expected))
+            if produced > 0 {
+                samples.append(contentsOf: UnsafeBufferPointer(start: resampledData, count: produced))
+            }
+            // Reset converter between buffers to match WhisperKit's per-chunk resampleAudio behavior.
+            converter.reset()
         }
         try reader.readAudio(from: output, isCancelled: isCancelled) { list, frames in
             guard list.count == channels else { throw AudioExtractionError.cannotCreateExporter }
             var offset = 0
             while offset < frames {
                 let toWindowEnd = Int(window - position % window)
-                let room = Int(chunk.frameCapacity - chunk.frameLength)
+                let room = Int(mono.frameCapacity - mono.frameLength)
                 let count = min(frames - offset, room, toWindowEnd)
-                for channel in 0..<channels {
-                    guard let source = list[channel].mData?.assumingMemoryBound(to: Float.self) else {
-                        throw AudioExtractionError.cannotCreateExporter
-                    }
-                    (chunkData[channel] + Int(chunk.frameLength)).update(from: source + offset, count: count)
+                let dst = monoData + Int(mono.frameLength)
+                guard let ch0 = list[0].mData?.assumingMemoryBound(to: Float.self) else {
+                    throw AudioExtractionError.cannotCreateExporter
                 }
-                chunk.frameLength += AVAudioFrameCount(count)
+                if channels == 1 {
+                    dst.update(from: ch0 + offset, count: count)
+                } else {
+                    var peak: Float = 0
+                    vDSP_maxmgv(ch0 + offset, 1, &peak, vDSP_Length(count))
+                    if peak > maxOriginalPeak { maxOriginalPeak = peak }
+                    dst.update(from: ch0 + offset, count: count)
+                    for channel in 1..<channels {
+                        guard let source = list[channel].mData?.assumingMemoryBound(to: Float.self) else {
+                            throw AudioExtractionError.cannotCreateExporter
+                        }
+                        vDSP_maxmgv(source + offset, 1, &peak, vDSP_Length(count))
+                        if peak > maxOriginalPeak { maxOriginalPeak = peak }
+                        vDSP_vadd(dst, 1, source + offset, 1, dst, 1, vDSP_Length(count))
+                    }
+                }
+                mono.frameLength += AVAudioFrameCount(count)
                 offset += count
                 position += AVAudioFramePosition(count)
-                if chunk.frameLength == chunk.frameCapacity || position % window == 0 { try flush() }
+                let atWindowEnd = position % window == 0
+                if mono.frameLength == mono.frameCapacity || atWindowEnd { try flush(resetConverter: atWindowEnd) }
             }
         }
-        try flush()
+        try flush(resetConverter: true)
         return samples
     }
 }

@@ -2,6 +2,7 @@ import AVFoundation
 import CoreMedia
 import Foundation
 import os
+import VideoToolbox
 
 /// Re-encodes a saved screen recording with Apple's hardware HEVC encoder, then replaces the file only when the
 /// copy passes every check. ScreenCaptureKit writes the original with no bitrate control (1.3 to 1.8 Mbps), so this
@@ -16,16 +17,38 @@ enum VideoCompressor {
     static let temporarySuffix = ".mp4"
 
     struct Settings: Equatable {
-        /// Average video bitrate in bits per second, chosen from the measurements in docs.
-        var videoBitRate = 450_000
-        /// For a stereo track; other layouts get half of it per channel.
-        var stereoAudioBitRate = 128_000
+        /// Average video bitrate in bits per second, used as the low-bitrate skip baseline and as the target when `videoQuality` is nil.
+        var videoBitRate: Int = 450_000 {
+            didSet { videoQuality = nil }
+        }
+        /// Constant Quality HEVC (0.0...1.0) in 10-bit Main10; nil falls back to `videoBitRate` ABR.
+        var videoQuality: Double? = 0.50
+        /// For a stereo track; mono keeps at least 48 kbps for speech clarity.
+        var stereoAudioBitRate = 64_000
         /// Longest gap between key frames, which sets how far a seek has to decode.
-        var keyFrameInterval: TimeInterval = 5
+        var keyFrameInterval: TimeInterval = 20
         var minimumSavings = 0.15
         var durationTolerance: TimeInterval = 1.5
         /// A source already near the target bitrate is left alone: a second lossy pass would cost quality for no space.
         var skipsBelowRatio = 1.25
+
+        init(
+            videoBitRate: Int? = nil,
+            videoQuality: Double? = nil,
+            stereoAudioBitRate: Int = 64_000,
+            keyFrameInterval: TimeInterval = 20,
+            minimumSavings: Double = 0.15,
+            durationTolerance: TimeInterval = 1.5,
+            skipsBelowRatio: Double = 1.25
+        ) {
+            self.videoBitRate = videoBitRate ?? 450_000
+            self.videoQuality = videoQuality ?? (videoBitRate == nil ? 0.50 : nil)
+            self.stereoAudioBitRate = stereoAudioBitRate
+            self.keyFrameInterval = keyFrameInterval
+            self.minimumSavings = minimumSavings
+            self.durationTolerance = durationTolerance
+            self.skipsBelowRatio = skipsBelowRatio
+        }
     }
 
     enum SkipReason: Equatable {
@@ -123,12 +146,14 @@ enum VideoCompressor {
     }
 
     static func isCompressed(_ asset: AVURLAsset) async -> Bool {
-        var items = (try? await asset.load(.metadata)) ?? []
-        for format in (try? await asset.load(.availableMetadataFormats)) ?? [] {
-            items += (try? await asset.loadMetadata(for: format)) ?? []
-        }
-        for item in items {
+        // Check standard metadata first so already-compressed files short-circuit without loading every format.
+        for item in (try? await asset.load(.metadata)) ?? [] {
             if let text = try? await item.load(.stringValue), text.contains(tagPrefix) { return true }
+        }
+        for format in (try? await asset.load(.availableMetadataFormats)) ?? [] {
+            for item in (try? await asset.loadMetadata(for: format)) ?? [] {
+                if let text = try? await item.load(.stringValue), text.contains(tagPrefix) { return true }
+            }
         }
         return false
     }
@@ -162,41 +187,61 @@ enum VideoCompressor {
             }
         }
 
-        let decoded = try await decodeAll(copyVideo[0], in: copy, pixelBuffers: true)
+        // Verify video and audio tracks concurrently using independent AVURLAssets so hardware decoders
+        // overlap without sharing an AVAsset instance, and wait for clean reader teardown on cancel.
+        let audioCount = copyAudio.count
+        async let decodedVideo = decodeAll(url: candidate, mediaType: .video, trackIndex: 0, pixelBuffers: true)
+        async let decodedAudio: Void = withThrowingTaskGroup(of: Void.self) { group in
+            for idx in 0..<audioCount {
+                group.addTask { _ = try await decodeAll(url: candidate, mediaType: .audio, trackIndex: idx, pixelBuffers: false) }
+            }
+            try await group.waitForAll()
+        }
+        let decoded = try await decodedVideo
+        try await decodedAudio
         guard decoded == frames else { throw fail("\(decoded) frames decode, expected \(frames)") }
-        for track in copyAudio { _ = try await decodeAll(track, in: copy, pixelBuffers: false) }
     }
 
     /// How many video frames of a file decode without error.
     static func frameCount(of recording: URL) async throws -> Int {
         let asset = AVURLAsset(url: recording)
-        guard let track = try await asset.loadTracks(withMediaType: .video).first else { return 0 }
-        return try await decodeAll(track, in: asset, pixelBuffers: true)
+        guard try await !asset.loadTracks(withMediaType: .video).isEmpty else { return 0 }
+        return try await decodeAll(url: recording, mediaType: .video, trackIndex: 0, pixelBuffers: true)
     }
 
     /// Reads every sample of a track through its decoder; a corrupt frame ends the read with an error.
-    private static func decodeAll(_ track: AVAssetTrack, in asset: AVAsset, pixelBuffers: Bool) async throws -> Int {
-        let reader = try AVAssetReader(asset: asset)
-        let settings: [String: Any] = pixelBuffers
-            ? [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
-            : pcmSettings
-        let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
-        output.alwaysCopiesSampleData = false
-        guard reader.canAdd(output) else { throw Failure.verification("a track cannot be read") }
-        reader.add(output)
-        guard reader.startReading() else { throw Failure.verification(reader.error?.localizedDescription ?? "unreadable") }
-        var count = 0
-        while let sample = output.copyNextSampleBuffer() {
-            try Task.checkCancellation()
-            if pixelBuffers {
-                guard CMSampleBufferGetImageBuffer(sample) != nil else {
-                    throw Failure.verification("a video frame did not decode")
+    /// Uses an independent AVURLAsset and finishes cancelling the reader before returning.
+    private static func decodeAll(
+        url: URL, mediaType: AVMediaType, trackIndex: Int, pixelBuffers: Bool
+    ) async throws -> Int {
+        let work = Task.detached(priority: .utility) { () throws -> Int in
+            let asset = AVURLAsset(url: url)
+            let tracks = try await asset.loadTracks(withMediaType: mediaType)
+            guard trackIndex < tracks.count else { throw Failure.verification("a track is missing") }
+            let reader = try AVAssetReader(asset: asset)
+            let settings: [String: Any] = pixelBuffers
+                ? [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
+                : pcmSettings
+            let output = AVAssetReaderTrackOutput(track: tracks[trackIndex], outputSettings: settings)
+            output.alwaysCopiesSampleData = false
+            guard reader.canAdd(output) else { throw Failure.verification("a track cannot be read") }
+            reader.add(output)
+            guard reader.startReading() else { throw Failure.verification(reader.error?.localizedDescription ?? "unreadable") }
+            defer { if reader.status == .reading { reader.cancelReading() } }
+            var count = 0
+            while let sample = output.copyNextSampleBuffer() {
+                try Task.checkCancellation()
+                if pixelBuffers {
+                    guard CMSampleBufferGetImageBuffer(sample) != nil else {
+                        throw Failure.verification("a video frame did not decode")
+                    }
                 }
+                count += 1
             }
-            count += 1
+            if reader.status == .failed { throw Failure.verification(reader.error?.localizedDescription ?? "decode error") }
+            return count
         }
-        if reader.status == .failed { throw Failure.verification(reader.error?.localizedDescription ?? "decode error") }
-        return count
+        return try await work.cancellableValue()
     }
 
     private static let pcmSettings: [String: Any] = [
@@ -210,9 +255,15 @@ enum VideoCompressor {
         width: Int, height: Int, frameRate: Float, colour: [String: String]?, settings: Settings
     ) -> [String: Any] {
         var compression: [String: Any] = [
-            AVVideoAverageBitRateKey: settings.videoBitRate,
             AVVideoMaxKeyFrameIntervalDurationKey: settings.keyFrameInterval,
+            AVVideoAllowFrameReorderingKey: true,
         ]
+        if let quality = settings.videoQuality {
+            compression[AVVideoQualityKey] = quality
+            compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main10_AutoLevel as String
+        } else {
+            compression[AVVideoAverageBitRateKey] = settings.videoBitRate
+        }
         if frameRate > 0 { compression[AVVideoExpectedSourceFrameRateKey] = frameRate }
         var output: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.hevc, AVVideoWidthKey: width, AVVideoHeightKey: height,
@@ -225,10 +276,13 @@ enum VideoCompressor {
     }
 
     static func audioSettings(channels: Int, sampleRate: Double, layout: Data, settings: Settings) -> [String: Any] {
-        [
+        let bitRate = channels == 1
+            ? max(48_000, settings.stereoAudioBitRate / 2)
+            : (channels == 2 ? settings.stereoAudioBitRate : channels * settings.stereoAudioBitRate / 2)
+        return [
             AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: sampleRate, AVNumberOfChannelsKey: channels,
             AVChannelLayoutKey: layout,
-            AVEncoderBitRateKey: channels == 2 ? settings.stereoAudioBitRate : channels * settings.stereoAudioBitRate / 2,
+            AVEncoderBitRateKey: bitRate,
         ]
     }
 

@@ -394,8 +394,8 @@ enum MeetingArtifacts {
     /// Marker counts for a scan, by standardized folder; folders without a marker are left out.
     static func attemptCounts(of meetings: [MeetingHistoryItem]) -> [URL: Int] {
         meetings.reduce(into: [:]) { counts, meeting in
-            // Most meetings have no marker. Avoid constructing a file-read error for each of them.
-            guard FileManager.default.fileExists(atPath: meeting.folderURL.path + "/" + attemptMarkerName) else { return }
+            // Most meetings have no marker. A direct POSIX access() avoids URL/FileManager overhead per folder.
+            guard access(meeting.folderURL.path + "/" + attemptMarkerName, F_OK) == 0 else { return }
             let count = attempts(in: meeting.folderURL)
             if count > 0 { counts[meeting.folderURL.standardizedFileURL] = count }
         }
@@ -425,14 +425,22 @@ enum MeetingArtifacts {
     }
 
     static func meeting(in folder: URL, measuringSize: Bool = true) -> MeetingHistoryItem? {
-        transcriptLock.lock()
-        defer { transcriptLock.unlock() }
         guard (try? folder.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true else { return nil }
-        var recoveryFolder: URL?
-        do { try recoverTranscript(in: folder) }
-        catch MeetingActionError.transcriptRecovery(let backup) { recoveryFolder = backup }
-        catch { recoveryFolder = folder }
-        return savedMeeting(in: folder, recoveryFolder: recoveryFolder, measuringSize: measuringSize)
+        let found: MeetingHistoryItem? = transcriptLock.withLock {
+            var recoveryFolder: URL?
+            do { try recoverTranscript(in: folder) }
+            catch MeetingActionError.transcriptRecovery(let backup) { recoveryFolder = backup }
+            catch { recoveryFolder = folder }
+            return savedMeeting(in: folder, recoveryFolder: recoveryFolder, measuringSize: false)
+        }
+        // Measure folder size outside the global lock so parallel library scans run across all cores.
+        guard let found, measuringSize else { return found }
+        return MeetingHistoryItem(
+            title: found.title, recordedAt: found.recordedAt, duration: found.duration,
+            folderURL: found.folderURL, needsTranscription: found.needsTranscription,
+            titleWasProvided: found.titleWasProvided, totalBytes: LocalTranscriber.sizeOnDisk(of: folder),
+            recoveryFolder: found.recoveryFolder, hasTranscript: found.hasTranscript
+        )
     }
 
     /// Reads a meeting folder and changes nothing in it. The MCP server runs in its own process, so it must not

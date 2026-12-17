@@ -807,24 +807,22 @@ final class RecoveryTests: XCTestCase {
     func testScreenCaptureStopCallbacksFinishOnceAndAllowAnotherRecording() async throws {
         let root = temporaryRoot()
         let recorder = MeetingRecorder()
-        recorder.startCapture = { _ in
-            recorder.recordingOutputDidStartRecording(try XCTUnwrap(recorder.recordingOutput))
-        }
-        let captureStopped = expectation(description: "finished output releases capture")
-        recorder.stopCapture = { _ in captureStopped.fulfill() }
+        recorder.startCapture = { _ in }
+        recorder.stopCapture = { _ in }
         let first = SCStream(filter: SCContentFilter(), configuration: SCStreamConfiguration(), delegate: nil)
         try await recorder.begin(first, to: root.appendingPathComponent("first.mp4"), microphone: nil, mode: .screen)
-        let oldOutput = try XCTUnwrap(recorder.recordingOutput)
+        XCTAssertTrue(recorder.isRecording)
         var stops = 0
-        let externallyStopped = expectation(description: "macOS stop finishes without an output callback")
+        let externallyStopped = expectation(description: "macOS stop finishes the screen recording cleanly")
         recorder.onUnexpectedStop = { error in
-            XCTAssertNil(error)
+            // No audio/video frames were fed here, so ScreenRecording reports noAudio; the recorder still settles once.
+            XCTAssertNotNil(error)
             stops += 1
             externallyStopped.fulfill()
         }
         recorder.stream(first, didStopWithError: NSError(domain: SCStreamErrorDomain, code: SCStreamError.Code.userStopped.rawValue))
         await fulfillment(of: [externallyStopped], timeout: 5)
-        XCTAssertNil(recorder.recordingOutput)
+        XCTAssertFalse(recorder.isRecording)
         do {
             try await recorder.stop().value
             XCTFail("A stream stopped by macOS must no longer be recording")
@@ -832,23 +830,22 @@ final class RecoveryTests: XCTestCase {
 
         let second = SCStream(filter: SCContentFilter(), configuration: SCStreamConfiguration(), delegate: nil)
         try await recorder.begin(second, to: root.appendingPathComponent("second.mp4"), microphone: nil, mode: .screen)
-        let output = try XCTUnwrap(recorder.recordingOutput)
-        let staleStop = expectation(description: "old output must not stop the current recording")
+        XCTAssertTrue(recorder.isRecording)
+        let staleStop = expectation(description: "old stream must not stop the current recording")
         staleStop.isInverted = true
         recorder.onUnexpectedStop = { _ in staleStop.fulfill() }
-        recorder.recordingOutputDidFinishRecording(oldOutput)
+        recorder.stream(first, didStopWithError: NSError(domain: SCStreamErrorDomain, code: SCStreamError.Code.userStopped.rawValue))
         await fulfillment(of: [staleStop], timeout: 0.1)
-        XCTAssertTrue(recorder.recordingOutput === output)
-        let outputFinished = expectation(description: "next recording finishes once")
-        recorder.onUnexpectedStop = { error in
-            XCTAssertNil(error)
+        XCTAssertTrue(recorder.isRecording)
+        let secondStopped = expectation(description: "next recording finishes once")
+        recorder.onUnexpectedStop = { _ in
             stops += 1
-            outputFinished.fulfill()
+            secondStopped.fulfill()
         }
-        recorder.recordingOutputDidFinishRecording(output)
-        await fulfillment(of: [outputFinished, captureStopped], timeout: 5)
-        XCTAssertEqual(stops, 2, "A late callback from the old output must not finish the next recording")
-        XCTAssertNil(recorder.recordingOutput)
+        recorder.stream(second, didStopWithError: NSError(domain: SCStreamErrorDomain, code: SCStreamError.Code.userStopped.rawValue))
+        await fulfillment(of: [secondStopped], timeout: 5)
+        XCTAssertEqual(stops, 2, "A late callback from the old stream must not finish the next recording")
+        XCTAssertFalse(recorder.isRecording)
     }
 
     @MainActor

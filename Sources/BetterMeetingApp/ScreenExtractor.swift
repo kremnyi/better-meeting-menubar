@@ -31,10 +31,10 @@ enum ScreenExtractor {
         let recognitionLanguages = try recognitionLanguages(for: languages)
         var previousSignature: [UInt8]?
         var previousTime = -90.0
-        var previousText: [String] = []
-        var keyframes: [ScreenEvent] = []
+        var keptTimes: [CMTime] = []
         var decoded = 0
         let times = stride(from: 0.0, to: duration, by: 2.0).map { CMTime(seconds: $0, preferredTimescale: 600) }
+        // Phase 1: scan lightweight 320 px thumbnails without stalling the hardware video decoder on Vision OCR.
         for await sample in thumbnails.images(for: times) {
             try Task.checkCancellation()
             let timestamp = sample.requestedTime
@@ -44,37 +44,106 @@ enum ScreenExtractor {
             decoded += 1
             let signature = try signature(of: thumbnail)
             if shouldKeep(signature, previous: previousSignature, gap: time - previousTime) {
-                let lines: [String]
-                do {
-                    let image = try await frames.image(at: timestamp).image
-                    lines = try recognizeText(in: image, recognitionLanguages: recognitionLanguages)
-                } catch {
-                    // Same rule as the thumbnail: one bad frame must not discard hours of work.
-                    try Task.checkCancellation()
-                    continue
-                }
-                keyframes.append(ScreenEvent(time: time, added: addedLines(lines, previous: previousText)))
-                previousText = lines
+                keptTimes.append(timestamp)
                 previousSignature = signature
                 previousTime = time
             }
-            progress(0.9 * min((time + 2) / duration, 1))
+            progress(0.25 * min((time + 2) / duration, 1))
         }
         try Task.checkCancellation()
         // A video that yields no frame at all is broken, not merely shorter than its audio.
         guard decoded > 0 else { throw ScreenExtractionError.invalidVideo }
+
+        // Phase 2: stream full-resolution keyframes chronologically (avoiding random-access seeks) and run
+        // Vision OCR concurrently across up to 4 workers while bounding in-flight CGImages to cap memory.
+        var ocrResults = [(time: Double, lines: [String])?](repeating: nil, count: keptTimes.count)
+        if !keptTimes.isEmpty {
+            let maxInFlight = 4
+            try await withThrowingTaskGroup(of: (Int, Double, [String]?).self) { group in
+                var inFlight = 0
+                var completed = 0
+                var nextIndex = 0
+                for await sample in frames.images(for: keptTimes) {
+                    try Task.checkCancellation()
+                    let index = nextIndex
+                    nextIndex += 1
+                    let time = sample.requestedTime.seconds
+                    guard let image = try? sample.image else {
+                        completed += 1
+                        progress(0.25 + 0.65 * Double(completed) / Double(keptTimes.count))
+                        continue
+                    }
+                    if inFlight >= maxInFlight, let (doneIdx, doneTime, doneLines) = try await group.next() {
+                        inFlight -= 1
+                        completed += 1
+                        if let doneLines { ocrResults[doneIdx] = (doneTime, doneLines) }
+                        progress(0.25 + 0.65 * Double(completed) / Double(keptTimes.count))
+                    }
+                    inFlight += 1
+                    group.addTask {
+                        do {
+                            let lines = try recognizeText(in: image, recognitionLanguages: recognitionLanguages)
+                            return (index, time, lines)
+                        } catch {
+                            try Task.checkCancellation()
+                            return (index, time, nil)
+                        }
+                    }
+                }
+                while let (doneIdx, doneTime, doneLines) = try await group.next() {
+                    completed += 1
+                    if let doneLines { ocrResults[doneIdx] = (doneTime, doneLines) }
+                    progress(0.25 + 0.65 * Double(completed) / Double(keptTimes.count))
+                }
+            }
+        }
+        var previousText: [String] = []
+        var keyframes: [ScreenEvent] = []
+        keyframes.reserveCapacity(ocrResults.count)
+        for item in ocrResults {
+            guard let item else { continue }
+            keyframes.append(ScreenEvent(time: item.time, added: addedLines(item.lines, previous: previousText)))
+            previousText = item.lines
+        }
+        try Task.checkCancellation()
         let screens = folder.appendingPathComponent("screens", isDirectory: true)
         try FileManager.default.createDirectory(at: screens, withIntermediateDirectories: true)
         let selected = selectedIndices(in: keyframes, duration: duration, limit: 30)
-        frames.maximumSize = CGSize(width: 1400, height: 1400)
-        for (number, index) in selected.enumerated() {
-            try Task.checkCancellation()
-            let event = keyframes[index]
-            let image = try await frames.image(at: CMTime(seconds: event.time, preferredTimescale: 600)).image
-            let name = String(format: "%03d_", number + 1) + Timecode.string(event.time).replacingOccurrences(of: ":", with: "-") + ".jpg"
-            try writeJPEG(image, to: screens.appendingPathComponent(name))
-            keyframes[index].screenshot = "screens/" + name
-            progress(0.9 + 0.1 * Double(number + 1) / Double(selected.count))
+        if !selected.isEmpty {
+            frames.maximumSize = CGSize(width: 1400, height: 1400)
+            let selectedTimes = selected.map { CMTime(seconds: keyframes[$0].time, preferredTimescale: 600) }
+            // Phase 3: decode selected screenshots chronologically and encode JPEGs in parallel.
+            try await withThrowingTaskGroup(of: (Int, String).self) { group in
+                var inFlight = 0
+                var written = 0
+                var position = 0
+                for await sample in frames.images(for: selectedTimes) {
+                    try Task.checkCancellation()
+                    let number = position
+                    position += 1
+                    let keyframeIndex = selected[number]
+                    let image = try sample.image
+                    let name = String(format: "%03d_", number + 1)
+                        + Timecode.string(keyframes[keyframeIndex].time).replacingOccurrences(of: ":", with: "-") + ".jpg"
+                    let destination = screens.appendingPathComponent(name)
+                    if inFlight >= 4, let (doneIdx, doneName) = try await group.next() {
+                        inFlight -= 1
+                        written += 1
+                        keyframes[doneIdx].screenshot = "screens/" + doneName
+                        progress(0.9 + 0.1 * Double(written) / Double(selected.count))
+                    }
+                    inFlight += 1
+                    group.addTask {
+                        try writeJPEG(image, to: destination)
+                        return (keyframeIndex, name)
+                    }
+                }
+                while let (doneIdx, doneName) = try await group.next() {
+                    written += 1
+                    keyframes[doneIdx].screenshot = "screens/" + doneName
+                    progress(0.9 + 0.1 * Double(written) / Double(selected.count))
+                }
+            }
         }
         try Task.checkCancellation()
         let events = keyframes.filter { !$0.added.isEmpty || $0.screenshot != nil }
@@ -94,12 +163,14 @@ enum ScreenExtractor {
         return generator
     }
 
+    private static let grayColorSpace = CGColorSpaceCreateDeviceGray()
+
     static func signature(of image: CGImage) throws -> [UInt8] {
         var pixels = [UInt8](repeating: 0, count: 256)
         try pixels.withUnsafeMutableBytes { bytes in
             guard let context = CGContext(data: bytes.baseAddress, width: 16, height: 16,
                                           bitsPerComponent: 8, bytesPerRow: 16,
-                                          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0) else {
+                                          space: grayColorSpace, bitmapInfo: 0) else {
                 throw ScreenExtractionError.imageEncoding
             }
             context.interpolationQuality = .low
@@ -110,8 +181,17 @@ enum ScreenExtractor {
 
     static func shouldKeep(_ signature: [UInt8], previous: [UInt8]?, gap: Double) -> Bool {
         guard let previous else { return true }
-        let changes = zip(signature, previous).map { abs(Int($0) - Int($1)) }
-        return gap >= 90 || changes.count(where: { $0 > 14 }) >= 3 || (changes.max() ?? 0) > 60
+        if gap >= 90 { return true }
+        var changed = 0
+        for (a, b) in zip(signature, previous) {
+            let diff = abs(Int(a) - Int(b))
+            if diff > 60 { return true }
+            if diff > 14 {
+                changed += 1
+                if changed >= 3 { return true }
+            }
+        }
+        return false
     }
 
     static func recognitionLanguages(for languages: [String]) throws -> [String] {
