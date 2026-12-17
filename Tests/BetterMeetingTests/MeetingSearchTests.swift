@@ -148,6 +148,24 @@ final class MeetingSearchTests: XCTestCase {
         XCTAssertLessThan(warm, .seconds(1.5), "Seven keystrokes over a cached index; a re-tokenizing search takes seconds")
     }
 
+    /// The index uses the fast byte scanner and queries use forEachToken: both must make the same words.
+    func testIndexScannerMakesTheSameWordsAsQueries() {
+        let samples = [
+            "Зустріч о 5 µs", "Ёлка Йод Їжак Ґанок Єва ЎЪЫЭ", "п'ять 'quoted' rock'", "café naïve Ärger straße",
+            "100 \u{2126}, 300 \u{212A}, 1 \u{212B}", "«Привіт» — так… “ok”\u{A0}x", "emoji 😀 中文 e\u{301}",
+            "ǅµʼ ЄЅé", "MIXEDcase Zoom-call_2026 ½ ² ª", "[00:02:05] [uk] Ще раз",
+        ]
+        for text in samples {
+            var indexed: [String] = []
+            var scratch: [UInt8] = []
+            var copy = text
+            copy.withUTF8 { MeetingSearch.scanUTF8($0, scratch: &scratch) { indexed.append(String(decoding: $0, as: UTF8.self)) } }
+            var queried: [String] = []
+            MeetingSearch.forEachToken(in: text) { queried.append(String(decoding: $0, as: UTF8.self)) }
+            XCTAssertEqual(indexed, queried, text)
+        }
+    }
+
     func testParallelLibraryScanAndBackgroundSearchWarmup() throws {
         var created: [MeetingHistoryItem] = []
         for index in 0..<12 {

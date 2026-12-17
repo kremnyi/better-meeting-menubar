@@ -90,6 +90,23 @@ final class MeetingActionTests: XCTestCase {
     }
 
     @MainActor
+    func testSavedTranscriptShowsItsActionsWhenHistoryPredatesIt() async throws {
+        let (defaults, suite, root) = try makeTempDefaults("BetterMeetingSavedActions")
+        defer { removeTempDefaults(defaults, suite: suite, root: root) }
+        let folder = try MeetingArtifacts.createDirectory(in: root, title: "Typed title", recordedAt: Date())
+        try Data(count: 10).write(to: folder.appendingPathComponent("audio.m4a"))
+        let model = makeModel(defaults)
+        model.compressesVideo = false
+        await model.historyRefreshTask?.value
+        let item = try XCTUnwrap(model.transcriptionHistory.first)
+        XCTAssertFalse(item.hasTranscript)
+        // A retry with a typed title keeps the folder, so the history item still says "no transcript".
+        try "# Typed title".write(to: folder.appendingPathComponent("transcript.md"), atomically: true, encoding: .utf8)
+        model.transcriptSaved(in: item.folderURL)
+        XCTAssertTrue(model.hasCompletedTranscript, "Open Transcript must show for the transcript just saved")
+    }
+
+    @MainActor
     func testRetranscriptionPreservesSavedFilesOnCancellationAndFailure() async throws {
         let (defaults, suite, root) = try makeTempDefaults("BetterMeetingReplace")
         let fm = FileManager.default

@@ -37,15 +37,10 @@ final class AppModel: ObservableObject {
     @Published private(set) var transcriptionError: Error?
     @Published var completedFolder: URL? {
         didSet {
-            if let folder = completedFolder {
-                if let cached = meetingsByRecency.first(where: { $0.folderURL == folder }) {
-                    hasCompletedTranscript = cached.hasTranscript
-                } else {
-                    hasCompletedTranscript = access(folder.appendingPathComponent("transcript.md").path, F_OK) == 0
-                }
-            } else {
-                hasCompletedTranscript = false
-            }
+            // Read the disk: the history scan can predate the transcript this job just wrote.
+            hasCompletedTranscript = completedFolder.map {
+                access($0.appendingPathComponent("transcript.md").path, F_OK) == 0
+            } ?? false
             updateRetryableMeeting()
         }
     }

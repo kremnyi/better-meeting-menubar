@@ -216,13 +216,8 @@ final class MeetingRecorder: NSObject, SCStreamDelegate, SCStreamOutput {
         try stream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: audioQueue)
         if mode == .screen {
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
-            var screenSettings = ScreenRecording.Settings()
-            screenSettings.frameRate = frameRate
             screenWriter = try ScreenRecording(
-                to: outputURL,
-                width: Int(videoSize.width),
-                height: Int(videoSize.height),
-                settings: screenSettings
+                to: outputURL, width: Int(videoSize.width), height: Int(videoSize.height), frameRate: frameRate
             ) { [weak self] error in
                 Task { @MainActor [weak self] in
                     guard self?.stream.map(ObjectIdentifier.init) == streamID else { return }
@@ -453,17 +448,27 @@ final class MeetingRecorder: NSObject, SCStreamDelegate, SCStreamOutput {
         }
     }
 
+    /// Both stops close files the same way. Capture queues can still hold their last buffers when capture ends, so
+    /// drain them first. The microphone sidecar only gives the You label: its failure never overrides the recording's.
+    private nonisolated static func finishFiles(
+        screen: ScreenRecording?, writer: AudioOnlyRecording?, audioQueue: DispatchQueue, videoQueue: DispatchQueue
+    ) async throws {
+        await withCheckedContinuation { continuation in videoQueue.async { continuation.resume() } }
+        await withCheckedContinuation { continuation in audioQueue.async { continuation.resume() } }
+        if let screen {
+            if let writer { try? await writer.finish() }
+            try await screen.finish()
+        } else if let writer {
+            try await writer.finish()
+        }
+    }
+
     private func finishScreenFiles(
         screen: ScreenRecording?, microphone: AudioOnlyRecording?, timeout: Duration
     ) -> Task<Void, Error> {
-        let audioQueue = self.audioQueue
-        let videoQueue = self.videoQueue
-        return Task {
+        return Task { [audioQueue, videoQueue] in
             let work = Task {
-                await withCheckedContinuation { continuation in videoQueue.async { continuation.resume() } }
-                await withCheckedContinuation { continuation in audioQueue.async { continuation.resume() } }
-                if let microphone { try? await microphone.finish() }
-                if let screen { try await screen.finish() }
+                try await Self.finishFiles(screen: screen, writer: microphone, audioQueue: audioQueue, videoQueue: videoQueue)
             }
             switch await Self.wait(for: work, atMost: timeout) {
             case .success: return
@@ -487,22 +492,9 @@ final class MeetingRecorder: NSObject, SCStreamDelegate, SCStreamOutput {
                 // Clean-up retries a stop that failed here.
                 do { try await stopCapture(stream) } catch { captureStopped = Self.isAlreadyStopped(error) }
             }
-            // Capture queues can still hold their last buffers when capture ends. A writer or queue that never
-            // answers must not hold the stop forever.
+            // A writer or queue that never answers must not hold the stop forever.
             let finishTask = Task { [audioQueue, videoQueue] in
-                await withCheckedContinuation { continuation in
-                    videoQueue.async { continuation.resume() }
-                }
-                await withCheckedContinuation { continuation in
-                    audioQueue.async { continuation.resume() }
-                }
-                if let screenWriter {
-                    // Sidecar failure only loses the You label; never override the primary video result.
-                    if let writer { try? await writer.finish() }
-                    try await screenWriter.finish()
-                } else if let writer {
-                    try await writer.finish()
-                }
+                try await Self.finishFiles(screen: screenWriter, writer: writer, audioQueue: audioQueue, videoQueue: videoQueue)
             }
             var failure = error
             switch await Self.wait(for: finishTask, atMost: stopTimeout) {

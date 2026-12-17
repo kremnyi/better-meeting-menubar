@@ -24,9 +24,7 @@ final class ScreenRecordingTests: XCTestCase {
     func testDirectVFRScreenRecordingDropsStaticFramesMixesAudioAndSkipsReencode() async throws {
         let url = root.appendingPathComponent("recording.mp4")
         let width = 640, height = 360
-        var settings = ScreenRecording.Settings()
-        settings.frameRate = 10
-        let writer = try ScreenRecording(to: url, width: width, height: height, settings: settings) { error in
+        let writer = try ScreenRecording(to: url, width: width, height: height, frameRate: 10) { error in
             XCTFail("Unexpected writer failure: \(error)")
         }
 

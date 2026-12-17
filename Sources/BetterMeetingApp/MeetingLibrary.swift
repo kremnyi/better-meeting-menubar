@@ -492,7 +492,7 @@ enum MeetingSearch {
     /// Single-pass zero-copy UTF-8 folding scanner for ASCII and Ukrainian/Russian Cyrillic.
     /// Falls back to Foundation's `.folding` only for words containing accented Latin or rare Unicode scalars,
     /// preserving identical folding behavior while eliminating NSString/UTF-16 overhead on 99.9% of text.
-    fileprivate static func scanUTF8(
+    static func scanUTF8(
         _ bytes: UnsafeBufferPointer<UInt8>,
         scratch: inout [UInt8],
         emit: (UnsafeBufferPointer<UInt8>) -> Void
@@ -605,6 +605,11 @@ enum MeetingSearch {
                     }
                 }
                 i += 2
+            } else if Self.foldsToLetter(bytes, at: i) {
+                // µ and the Ω, K, Å signs fold to letters, so they stay in the word like forEachToken keeps them.
+                if scratch.isEmpty && !needsSlowFold { wordRawStart = i }
+                needsSlowFold = true
+                i += b == 0xC2 ? 2 : 3
             } else if b == 0xC2 {
                 // Latin-1 punctuation block («, », NBSP) splits words.
                 flushWord(at: i)
@@ -623,10 +628,20 @@ enum MeetingSearch {
         flushWord(at: count)
     }
 
+    /// The only scalars in the two splitting blocks that Foundation's folding turns into letters:
+    /// µ (C2 B5) becomes μ, and the Ω, K, Å signs (E2 84 A6, AA, AB) become ω, k, a.
+    private static func foldsToLetter(_ bytes: UnsafeBufferPointer<UInt8>, at i: Int) -> Bool {
+        switch bytes[i] {
+        case 0xC2: i + 1 < bytes.count && bytes[i + 1] == 0xB5
+        case 0xE2: i + 2 < bytes.count && bytes[i + 1] == 0x84 && [0xA6, 0xAA, 0xAB].contains(bytes[i + 2])
+        default: false
+        }
+    }
+
     /// Lowercase words without accents; letters and digits only. An apostrophe joins a word, as in "п'ять".
     /// Works on UTF-8 bytes, about six times faster than walking Unicode scalars over a whole transcript.
     /// Any non-ASCII letter counts as a word byte; only the Latin-1 and general punctuation blocks ("«", "—", "…") split.
-    fileprivate static func forEachToken(in text: String, _ emit: (Data) -> Void, newline: () -> Void = {}) {
+    static func forEachToken(in text: String, _ emit: (Data) -> Void, newline: () -> Void = {}) {
         // Foundation returns an NSString. Convert it in bulk instead of copying one Unicode scalar at a time.
         let folded = text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil) as NSString
         guard let data = folded.data(using: String.Encoding.utf8.rawValue) else { return }

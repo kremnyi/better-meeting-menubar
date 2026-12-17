@@ -20,21 +20,13 @@ final class ScreenRecording: @unchecked Sendable {
     /// Metadata description recognized by `VideoCompressor.isCompressed` so direct VFR recordings are not re-encoded.
     static let tag = "bm-reencode-direct-hevc-vfr"
 
-    struct Settings: Sendable, Equatable {
-        /// Hardware HEVC Constant Quality (0.0...1.0). 0.50 in 10-bit Main10 beats 450 kbps 8-bit ABR by ~3 dB PSNR
-        /// while cutting meeting video size by 2x-5x.
-        var videoQuality: Double = 0.50
-        /// Longest gap between forced key frames; the hardware encoder still inserts I-frames on scene changes.
-        var keyFrameInterval: TimeInterval = 20
-        /// Stereo AAC bitrate for the mixed call track (64 kbps ≈ 28.8 MB/hr).
-        var audioBitRate: Int = 64_000
-        /// Expected capture cadence (5 / 10 / 30 fps) to guide VideoToolbox rate control.
-        var frameRate: Float = 10
-        /// Use 10-bit HEVC Main10 when hardware-supported for ~5 dB higher text sharpness at the same bitrate.
-        var preferMain10: Bool = true
-        /// Skip writing consecutive frames whose pixel planes are byte-identical.
-        var dropDuplicateFrames: Bool = true
-    }
+    /// Hardware HEVC Constant Quality (0.0...1.0). 0.50 in 10-bit Main10 beats 450 kbps 8-bit ABR by ~3 dB PSNR
+    /// while cutting meeting video size by 2x-5x.
+    static let videoQuality = 0.50
+    /// Longest gap between forced key frames; the hardware encoder still inserts I-frames on scene changes.
+    static let keyFrameInterval: TimeInterval = 20
+    /// Stereo AAC bitrate for the mixed call track (64 kbps ≈ 28.8 MB/hr).
+    static let audioBitRate = 64_000
 
     struct Stats: Sendable, Equatable {
         var receivedVideoFrames = 0
@@ -48,7 +40,8 @@ final class ScreenRecording: @unchecked Sendable {
     private let videoInput: AVAssetWriterInput
     private let audioInput: AVAssetWriterInput
     private let writerQueue: DispatchQueue
-    private let settings: Settings
+    /// Expected capture cadence (5 / 10 / 30 fps) to guide VideoToolbox rate control.
+    private let frameRate: Float
     private let isReady: @Sendable (AVAssetWriterInput) -> Bool
     private let stallLimit: Duration
     private let onFailure: @Sendable (Error) -> Void
@@ -81,14 +74,14 @@ final class ScreenRecording: @unchecked Sendable {
         to url: URL,
         width: Int,
         height: Int,
-        settings: Settings = Settings(),
+        frameRate: Float = 10,
         queue: DispatchQueue = DispatchQueue(label: "com.kremnyi.bettermeeting.screen-writer", qos: .userInitiated),
         isReady: @escaping @Sendable (AVAssetWriterInput) -> Bool = { $0.isReadyForMoreMediaData },
         stallLimit: Duration = .seconds(30),
         onFailure: @escaping @Sendable (Error) -> Void
     ) throws {
         self.writerQueue = queue
-        self.settings = settings
+        self.frameRate = frameRate
         self.isReady = isReady
         self.stallLimit = stallLimit
         self.onFailure = onFailure
@@ -97,7 +90,7 @@ final class ScreenRecording: @unchecked Sendable {
         let evenHeight = max(2, height / 2 * 2)
 
         let (writer, videoInput, audioInput) = try Self.makeWriter(
-            to: url, width: evenWidth, height: evenHeight, settings: settings
+            to: url, width: evenWidth, height: evenHeight, frameRate: frameRate
         )
         self.writer = writer
         self.videoInput = videoInput
@@ -111,18 +104,18 @@ final class ScreenRecording: @unchecked Sendable {
     // MARK: - Writer setup with graceful codec fallback
 
     static func videoSettings(
-        width: Int, height: Int, settings: Settings, codec: AVVideoCodecType,
+        width: Int, height: Int, frameRate: Float, codec: AVVideoCodecType,
         main10: Bool, requireHardware: Bool
     ) -> [String: Any] {
         var compression: [String: Any] = [
-            AVVideoMaxKeyFrameIntervalDurationKey: settings.keyFrameInterval,
+            AVVideoMaxKeyFrameIntervalDurationKey: keyFrameInterval,
             AVVideoAllowFrameReorderingKey: true,
         ]
-        if settings.frameRate > 0 {
-            compression[AVVideoExpectedSourceFrameRateKey] = settings.frameRate
+        if frameRate > 0 {
+            compression[AVVideoExpectedSourceFrameRateKey] = frameRate
         }
         if codec == .hevc {
-            compression[AVVideoQualityKey] = settings.videoQuality
+            compression[AVVideoQualityKey] = videoQuality
             if main10 {
                 compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main10_AutoLevel as String
             }
@@ -143,11 +136,11 @@ final class ScreenRecording: @unchecked Sendable {
     }
 
     private static func makeWriter(
-        to url: URL, width: Int, height: Int, settings: Settings
+        to url: URL, width: Int, height: Int, frameRate: Float
     ) throws -> (AVAssetWriter, AVAssetWriterInput, AVAssetWriterInput) {
-        let candidates: [(codec: AVVideoCodecType, main10: Bool, hw: Bool)] = settings.preferMain10
-            ? [(.hevc, true, true), (.hevc, false, true), (.hevc, false, false), (.h264, false, false)]
-            : [(.hevc, false, true), (.hevc, false, false), (.h264, false, false)]
+        // 10-bit Main10 keeps text sharpest; fall back to 8-bit, software HEVC, then H.264.
+        let candidates: [(codec: AVVideoCodecType, main10: Bool, hw: Bool)] =
+            [(.hevc, true, true), (.hevc, false, true), (.hevc, false, false), (.h264, false, false)]
 
         var lastError: Error = RecorderError.audioWrite
         for candidate in candidates {
@@ -164,7 +157,7 @@ final class ScreenRecording: @unchecked Sendable {
                 let videoInput = AVAssetWriterInput(
                     mediaType: .video,
                     outputSettings: videoSettings(
-                        width: width, height: height, settings: settings,
+                        width: width, height: height, frameRate: frameRate,
                         codec: candidate.codec, main10: candidate.main10, requireHardware: candidate.hw
                     )
                 )
@@ -176,7 +169,7 @@ final class ScreenRecording: @unchecked Sendable {
                         AVFormatIDKey: kAudioFormatMPEG4AAC,
                         AVSampleRateKey: LiveAudioMixer.sampleRate,
                         AVNumberOfChannelsKey: LiveAudioMixer.channels,
-                        AVEncoderBitRateKey: settings.audioBitRate,
+                        AVEncoderBitRateKey: audioBitRate,
                     ]
                 )
                 audioInput.expectsMediaDataInRealTime = true
@@ -239,22 +232,10 @@ final class ScreenRecording: @unchecked Sendable {
         }
     }
 
-    /// Synchronous helper for deterministic unit tests (avoids async timing races).
+    /// For tests: append through the real path, then wait until the writer queue has handled the frame.
     func appendVideoSync(_ sample: CMSampleBuffer) {
-        writerQueue.sync {
-            if let reason = Self.skipReason(for: sample) {
-                statsValue.receivedVideoFrames += 1
-                if reason == .idle {
-                    statsValue.droppedIdleFrames += 1
-                    let pts = sample.presentationTimeStamp
-                    if pts.isNumeric, (!lastObservedVideoPTS.isNumeric || pts > lastObservedVideoPTS) {
-                        lastObservedVideoPTS = pts
-                    }
-                }
-                return
-            }
-            processVideo(sample)
-        }
+        appendVideo(sample)
+        writerQueue.sync {}
     }
 
     /// Called from the audio capture queue for `.audio` (system) and `.microphone` buffers.
@@ -267,14 +248,10 @@ final class ScreenRecording: @unchecked Sendable {
         }
     }
 
-    /// Synchronous helper for deterministic unit tests.
+    /// For tests: append through the real path, then wait until the writer queue has handled the buffer.
     func appendAudioSync(_ sample: CMSampleBuffer, type: SCStreamOutputType) {
-        guard type == .audio || type == .microphone,
-              sample.isValid, CMSampleBufferDataIsReady(sample),
-              sample.formatDescription != nil else { return }
-        writerQueue.sync {
-            processAudio(sample, type: type)
-        }
+        appendAudio(sample, type: type)
+        writerQueue.sync {}
     }
 
     private enum FrameSkip { case idle, nonDisplayable }
@@ -335,7 +312,7 @@ final class ScreenRecording: @unchecked Sendable {
         }
 
         // Exact pixel comparison catches static screens even when ScreenCaptureKit reports `.complete`.
-        if settings.dropDuplicateFrames, let previous = lastFrameCopy,
+        if let previous = lastFrameCopy,
            Self.pixelBuffersEqual(previous, imageBuffer) {
             statsValue.droppedDuplicateFrames += 1
             return
